@@ -1,0 +1,1955 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowLeftRight,
+  Check,
+  Copy,
+  Cpu,
+  Database,
+  Download,
+  Globe,
+  KeyRound,
+  Lock,
+  RefreshCw,
+  Server,
+  Sliders,
+} from 'lucide-react';
+import { apiRequest, downloadAuthenticatedFile, formatBytes } from '../lib/api';
+import type {
+  AiConnectionTestResult,
+  DatabaseConversionReport,
+  DatabasePublicStatus,
+  MariaDbTestResult,
+  SsoProviderRecord,
+  SystemSettingsPayload,
+  SystemVariableEntry,
+  UserGroup,
+} from '../types';
+
+interface SecuritySystemViewProps {
+  groups: UserGroup[];
+  canManageAi: boolean;
+  canManageSettings: boolean;
+  systemSettings: SystemSettingsPayload | null;
+  onRefreshAll: () => void;
+}
+
+type SystemSection = 'ai' | 'sso' | 'database' | 'variables';
+
+export function SecuritySystemView({
+  groups,
+  canManageAi,
+  canManageSettings,
+  systemSettings,
+  onRefreshAll,
+}: SecuritySystemViewProps) {
+  const canEditAi = canManageAi || canManageSettings;
+  const availableSections: Array<{ key: SystemSection; label: string }> = [
+    ...(canEditAi ? [{ key: 'ai' as const, label: 'KI & OCR-Pipeline' }] : []),
+    ...(canManageSettings
+      ? [
+          { key: 'sso' as const, label: 'SSO (OIDC / SAML)' },
+          { key: 'database' as const, label: 'Datenbank (SQLite / MariaDB)' },
+          { key: 'variables' as const, label: 'Systemvariablen' },
+        ]
+      : []),
+  ];
+
+  const [section, setSection] = useState<SystemSection>(
+    () => availableSections[0]?.key ?? 'ai'
+  );
+  const [error, setError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!availableSections.some((s) => s.key === section)) {
+      if (availableSections[0]) {
+        setSection(availableSections[0].key);
+      }
+    }
+  }, [section, canEditAi, canManageSettings]);
+
+  // SSO state
+  const [ssoProviders, setSsoProviders] = useState<SsoProviderRecord[]>([]);
+  const [ssoSecretConfigured, setSsoSecretConfigured] = useState(false);
+  const [ssoName, setSsoName] = useState('');
+  const [ssoType, setSsoType] = useState<'oidc' | 'saml'>('oidc');
+  const [ssoIssuer, setSsoIssuer] = useState('');
+  const [ssoClientId, setSsoClientId] = useState('');
+  const [ssoGroupClaim, setSsoGroupClaim] = useState('groups');
+  const [ssoDefaultGroupId, setSsoDefaultGroupId] = useState<string>('');
+
+  // AI settings state
+  const [aiEnabled, setAiEnabled] = useState(systemSettings?.settings?.ai_enabled ?? true);
+  const [autoVerifyOcr, setAutoVerifyOcr] = useState(
+    systemSettings?.settings?.ai_auto_verify_ocr ?? true
+  );
+  const [autoCategorize, setAutoCategorize] = useState(
+    systemSettings?.settings?.ai_auto_categorize ?? true
+  );
+  const [autoCalendar, setAutoCalendar] = useState(
+    systemSettings?.settings?.ai_auto_calendar ?? true
+  );
+  const [autoEmbed, setAutoEmbed] = useState(systemSettings?.settings?.ai_auto_embed ?? true);
+  const [preferProvider, setPreferProvider] = useState<'auto' | 'openai-compatible' | 'ollama'>(
+    systemSettings?.settings?.ai_prefer_provider ?? 'auto'
+  );
+  const [openaiApiBaseUrl, setOpenaiApiBaseUrl] = useState(
+    systemSettings?.settings?.openai_api_base_url ?? ''
+  );
+  const [openaiLlmModel, setOpenaiLlmModel] = useState(
+    systemSettings?.settings?.openai_llm_model ?? 'gpt-4o-mini'
+  );
+  const [openaiEmbeddingModel, setOpenaiEmbeddingModel] = useState(
+    systemSettings?.settings?.openai_embedding_model ?? 'text-embedding-3-small'
+  );
+  const [ollamaApiBaseUrl, setOllamaApiBaseUrl] = useState(
+    systemSettings?.settings?.ollama_api_base_url ?? ''
+  );
+  const [ollamaLlmModel, setOllamaLlmModel] = useState(
+    systemSettings?.settings?.ollama_llm_model ?? 'llama3.2'
+  );
+  const [ollamaEmbeddingModel, setOllamaEmbeddingModel] = useState(
+    systemSettings?.settings?.ollama_embedding_model ?? 'nomic-embed-text'
+  );
+  const [ocrLanguage, setOcrLanguage] = useState(
+    systemSettings?.settings?.ocr_language ?? 'deu+eng'
+  );
+  const [aiTesting, setAiTesting] = useState<'openai-compatible' | 'ollama' | null>(null);
+  const [aiTestResult, setAiTestResult] = useState<AiConnectionTestResult | null>(null);
+
+  // System variables state
+  const [systemVariables, setSystemVariables] = useState<SystemVariableEntry[]>([]);
+  const [varDrafts, setVarDrafts] = useState<Record<string, string>>({});
+  const [varsLoading, setVarsLoading] = useState(false);
+  const [varsSaving, setVarsSaving] = useState(false);
+
+  // Database (MariaDB configurator, switching & bidirectional conversion) state
+  const [mariaHost, setMariaHost] = useState(systemSettings?.db?.mariadb.host ?? '127.0.0.1');
+  const [mariaPort, setMariaPort] = useState(String(systemSettings?.db?.mariadb.port ?? 3306));
+  const [mariaUser, setMariaUser] = useState(systemSettings?.db?.mariadb.user ?? 'archivium');
+  const [mariaDatabase, setMariaDatabase] = useState(
+    systemSettings?.db?.mariadb.database ?? 'archivium'
+  );
+  const [mariaSsl, setMariaSsl] = useState(systemSettings?.db?.mariadb.ssl ?? false);
+  const [mariaPassword, setMariaPassword] = useState('');
+  const [dbBusy, setDbBusy] = useState<'test' | 'save' | 'switch' | 'convert' | null>(null);
+  const [mariaTestResult, setMariaTestResult] = useState<MariaDbTestResult | null>(null);
+  const [envCopied, setEnvCopied] = useState(false);
+
+  // Bidirectional converter state
+  const [convertDirection, setConvertDirection] = useState<
+    'sqlite_to_mariadb' | 'mariadb_to_sqlite'
+  >(systemSettings?.db?.activeDriver === 'mariadb' ? 'mariadb_to_sqlite' : 'sqlite_to_mariadb');
+  const [targetSqliteFilename, setTargetSqliteFilename] = useState(
+    systemSettings?.db?.sqliteFilename ?? 'archivium.db'
+  );
+  const [truncateTarget, setTruncateTarget] = useState(true);
+  const [switchAfterConvert, setSwitchAfterConvert] = useState(true);
+  const [conversionReport, setConversionReport] = useState<DatabaseConversionReport | null>(null);
+
+  const envLocks = systemSettings?.envLocks || {};
+  const dbEnvLocks = systemSettings?.db?.envLocks;
+
+  useEffect(() => {
+    if (systemSettings?.settings) {
+      setAiEnabled(systemSettings.settings.ai_enabled);
+      setAutoVerifyOcr(systemSettings.settings.ai_auto_verify_ocr);
+      setAutoCategorize(systemSettings.settings.ai_auto_categorize);
+      setAutoCalendar(systemSettings.settings.ai_auto_calendar);
+      setAutoEmbed(systemSettings.settings.ai_auto_embed);
+      setPreferProvider(systemSettings.settings.ai_prefer_provider);
+      setOpenaiApiBaseUrl(systemSettings.settings.openai_api_base_url || '');
+      setOpenaiLlmModel(systemSettings.settings.openai_llm_model);
+      setOpenaiEmbeddingModel(systemSettings.settings.openai_embedding_model);
+      setOllamaApiBaseUrl(systemSettings.settings.ollama_api_base_url || '');
+      setOllamaLlmModel(systemSettings.settings.ollama_llm_model || 'llama3.2');
+      setOllamaEmbeddingModel(
+        systemSettings.settings.ollama_embedding_model || 'nomic-embed-text'
+      );
+      setOcrLanguage(systemSettings.settings.ocr_language || 'deu+eng');
+    }
+    if (systemSettings?.db) {
+      setMariaHost(systemSettings.db.mariadb.host || '127.0.0.1');
+      setMariaPort(String(systemSettings.db.mariadb.port || 3306));
+      setMariaUser(systemSettings.db.mariadb.user || 'archivium');
+      setMariaDatabase(systemSettings.db.mariadb.database || 'archivium');
+      setMariaSsl(Boolean(systemSettings.db.mariadb.ssl));
+      setTargetSqliteFilename(systemSettings.db.sqliteFilename || 'archivium.db');
+      setConvertDirection(
+        systemSettings.db.activeDriver === 'mariadb' ? 'mariadb_to_sqlite' : 'sqlite_to_mariadb'
+      );
+    }
+  }, [systemSettings]);
+
+  async function loadSystemVariables() {
+    if (!canManageSettings) return;
+    setVarsLoading(true);
+    try {
+      const res = await apiRequest<{ variables: SystemVariableEntry[] }>('/api/v1/system/variables');
+      setSystemVariables(res.variables);
+      const nextDrafts: Record<string, string> = {};
+      for (const v of res.variables) {
+        nextDrafts[v.key] = v.value;
+      }
+      setVarDrafts(nextDrafts);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Systemvariablen konnten nicht geladen werden.');
+    } finally {
+      setVarsLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (section === 'variables' && canManageSettings) {
+      void loadSystemVariables();
+    }
+  }, [section, canManageSettings]);
+
+  async function loadSecurityData() {
+    if (!canManageSettings) return;
+    try {
+      const ssoRes = await apiRequest<{
+        providers: SsoProviderRecord[];
+        clientSecretConfigured: boolean;
+      }>('/api/v1/auth/sso/providers');
+      setSsoProviders(ssoRes.providers);
+      setSsoSecretConfigured(ssoRes.clientSecretConfigured);
+    } catch {
+      // ignore initial error
+    }
+  }
+
+  useEffect(() => {
+    void loadSecurityData();
+  }, [canManageSettings]);
+
+
+
+  async function createSsoProvider(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest('/api/v1/auth/sso/providers', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: ssoName,
+          providerType: ssoType,
+          issuerUrl: ssoIssuer,
+          clientId: ssoClientId,
+          groupClaim: ssoGroupClaim,
+          defaultGroupId: ssoDefaultGroupId ? Number(ssoDefaultGroupId) : null,
+        }),
+      });
+      setSsoName('');
+      setSsoIssuer('');
+      setSsoClientId('');
+      setSsoDefaultGroupId('');
+      setFeedback('SSO-Identitätsanbieter gespeichert.');
+      await loadSecurityData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'SSO-Anbieter konnte nicht gespeichert werden.');
+    }
+  }
+
+  async function deleteSsoProvider(id: number) {
+    await apiRequest(`/api/v1/auth/sso/providers/${id}`, { method: 'DELETE' });
+    await loadSecurityData();
+  }
+
+  async function saveAiSettings(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    try {
+      const payload: Record<string, unknown> = {
+        ai_enabled: aiEnabled,
+        ai_auto_verify_ocr: autoVerifyOcr,
+        ai_auto_categorize: autoCategorize,
+        ai_auto_calendar: autoCalendar,
+        ai_auto_embed: autoEmbed,
+        ai_prefer_provider: preferProvider,
+      };
+      if (!envLocks.OPENAI_API_BASE_URL) payload.openai_api_base_url = openaiApiBaseUrl.trim();
+      if (!envLocks.OPENAI_LLM_MODEL) payload.openai_llm_model = openaiLlmModel.trim();
+      if (!envLocks.OPENAI_EMBEDDING_MODEL)
+        payload.openai_embedding_model = openaiEmbeddingModel.trim();
+      if (!envLocks.OLLAMA_API_BASE_URL) payload.ollama_api_base_url = ollamaApiBaseUrl.trim();
+      if (!envLocks.OLLAMA_LLM_MODEL) payload.ollama_llm_model = ollamaLlmModel.trim();
+      if (!envLocks.OLLAMA_EMBEDDING_MODEL)
+        payload.ollama_embedding_model = ollamaEmbeddingModel.trim();
+      if (!envLocks.OCR_LANGUAGE) payload.ocr_language = ocrLanguage.trim();
+
+      await apiRequest('/api/v1/system/settings', {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      setFeedback('KI- und OCR-Pipeline-Einstellungen gespeichert.');
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Einstellungen konnten nicht gespeichert werden.');
+    }
+  }
+
+  async function handleTestAiConnection(provider: 'openai-compatible' | 'ollama') {
+    setError(null);
+    setFeedback(null);
+    setAiTestResult(null);
+    setAiTesting(provider);
+    try {
+      const baseUrl =
+        provider === 'ollama' ? ollamaApiBaseUrl.trim() : openaiApiBaseUrl.trim();
+      const res = await apiRequest<AiConnectionTestResult>('/api/v1/system/ai/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          provider,
+          baseUrl: baseUrl || undefined,
+        }),
+      });
+      setAiTestResult(res);
+      setFeedback(
+        `${provider === 'ollama' ? 'Ollama API' : 'OpenAI-kompatible API'} erreichbar (${
+          res.latencyMs
+        } ms, ${res.models.length} Modelle gefunden).`
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'KI-Verbindungstest fehlgeschlagen.');
+    } finally {
+      setAiTesting(null);
+    }
+  }
+
+  async function saveSystemVariables(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setVarsSaving(true);
+    try {
+      const values: Record<string, string | boolean | number | null> = {};
+      for (const entry of systemVariables) {
+        if (entry.readOnly || entry.lockedByEnv || entry.inputType === 'server_secret_only') {
+          continue;
+        }
+        const draft = varDrafts[entry.key] ?? '';
+        if (entry.inputType === 'runtime_secret') {
+          if (draft.length > 0) {
+            values[entry.key] = draft;
+          }
+          continue;
+        }
+        if (entry.inputType === 'boolean') {
+          values[entry.key] = draft === 'true';
+          continue;
+        }
+        if (entry.inputType === 'number') {
+          values[entry.key] = Number(draft) || Number(entry.defaultValue) || 0;
+          continue;
+        }
+        values[entry.key] = draft;
+      }
+
+      const res = await apiRequest<{
+        ok: true;
+        variables: SystemVariableEntry[];
+        skippedEnvLocked: string[];
+        dbSwitched: boolean;
+      }>('/api/v1/system/variables', {
+        method: 'PATCH',
+        body: JSON.stringify({ values }),
+      });
+
+      setSystemVariables(res.variables);
+      const nextDrafts: Record<string, string> = {};
+      for (const v of res.variables) {
+        nextDrafts[v.key] = v.value;
+      }
+      setVarDrafts(nextDrafts);
+      setFeedback(
+        res.dbSwitched
+          ? 'Systemvariablen gespeichert und aktive Datenbank entsprechend umgeschaltet.'
+          : 'Systemvariablen erfolgreich gespeichert.'
+      );
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Systemvariablen konnten nicht gespeichert werden.'
+      );
+    } finally {
+      setVarsSaving(false);
+    }
+  }
+
+  function buildMariaDbPayload() {
+    return {
+      host: mariaHost.trim(),
+      port: Number(mariaPort) || 3306,
+      user: mariaUser.trim(),
+      database: mariaDatabase.trim(),
+      ssl: mariaSsl,
+    };
+  }
+
+  async function handleTestMariaDb() {
+    setError(null);
+    setFeedback(null);
+    setMariaTestResult(null);
+    setDbBusy('test');
+    try {
+      const res = await apiRequest<MariaDbTestResult>('/api/v1/system/database/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...buildMariaDbPayload(),
+          ...(mariaPassword ? { password: mariaPassword } : {}),
+        }),
+      });
+      setMariaTestResult(res);
+      setFeedback(
+        `MariaDB erreichbar (${res.version}, ${res.latencyMs} ms). ${
+          res.databaseExists
+            ? `Datenbank vorhanden (${res.existingTables.length} Tabellen).`
+            : 'Datenbank wird beim Umschalten oder Konvertieren automatisch angelegt.'
+        }`
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'MariaDB-Verbindungstest fehlgeschlagen.');
+    } finally {
+      setDbBusy(null);
+    }
+  }
+
+  async function handleSaveMariaDbConfig(e: React.FormEvent, switchNow = false) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setDbBusy(switchNow ? 'switch' : 'save');
+    try {
+      await apiRequest<{ ok: true; db: DatabasePublicStatus }>(
+        '/api/v1/system/database/configure',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            ...buildMariaDbPayload(),
+            ...(mariaPassword ? { password: mariaPassword } : {}),
+            switchNow,
+          }),
+        }
+      );
+      setFeedback(
+        switchNow
+          ? 'MariaDB-Konfiguration gespeichert und sofort als aktive Datenbank umgeschaltet.'
+          : 'MariaDB-Verbindungsprofil gespeichert (Passwort wird ausschließlich im Arbeitsspeicher gehalten).'
+      );
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'MariaDB-Konfiguration fehlgeschlagen.');
+    } finally {
+      setDbBusy(null);
+    }
+  }
+
+  async function handleSwitchDriver(driver: 'sqlite' | 'mariadb') {
+    setError(null);
+    setFeedback(null);
+    setDbBusy('switch');
+    try {
+      await apiRequest<{ ok: true; db: DatabasePublicStatus }>('/api/v1/system/database/switch', {
+        method: 'POST',
+        body: JSON.stringify({
+          driver,
+          sqliteFilename: targetSqliteFilename.trim() || undefined,
+          ...(driver === 'mariadb' && mariaPassword ? { mariadbPassword: mariaPassword } : {}),
+        }),
+      });
+      setFeedback(
+        driver === 'mariadb'
+          ? 'Aktiv auf MariaDB umgeschaltet.'
+          : 'Aktiv auf lokale SQLite-Datenbank umgeschaltet.'
+      );
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Datenbank-Wechsel fehlgeschlagen.');
+    } finally {
+      setDbBusy(null);
+    }
+  }
+
+  async function handleConvertDatabase(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setConversionReport(null);
+    setDbBusy('convert');
+    try {
+      const res = await apiRequest<{ ok: true; report: DatabaseConversionReport }>(
+        '/api/v1/system/database/convert',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            direction: convertDirection,
+            mariadb: buildMariaDbPayload(),
+            ...(mariaPassword ? { mariadbPassword: mariaPassword } : {}),
+            sqliteFilename: targetSqliteFilename.trim() || undefined,
+            truncateTarget,
+            switchAfterConvert,
+          }),
+        }
+      );
+      setConversionReport(res.report);
+      const dirLabel =
+        res.report.direction === 'sqlite_to_mariadb'
+          ? 'SQLite → MariaDB'
+          : 'MariaDB → SQLite';
+      setFeedback(
+        `Konvertierung (${dirLabel}) abgeschlossen: ${res.report.totalRowsMigrated} Datensätze in ${res.report.durationMs} ms übertragen.${
+          res.report.switchedDriver ? ' Aktiver Treiber wurde umgeschaltet.' : ''
+        }`
+      );
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Datenbank-Konvertierung fehlgeschlagen.');
+    } finally {
+      setDbBusy(null);
+    }
+  }
+
+  async function handleCopyEnvSnippet() {
+    const snippet = [
+      `DB_DRIVER=mariadb`,
+      `MARIADB_HOST=${mariaHost.trim() || '127.0.0.1'}`,
+      `MARIADB_PORT=${Number(mariaPort) || 3306}`,
+      `MARIADB_USER=${mariaUser.trim() || 'archivium'}`,
+      `MARIADB_PASSWORD=<sicheres-passwort>`,
+      `MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}`,
+      ...(mariaSsl ? ['MARIADB_SSL=true'] : []),
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(snippet);
+      setEnvCopied(true);
+      setTimeout(() => setEnvCopied(false), 2000);
+    } catch {
+      setError('Konnte .env-Vorlage nicht in die Zwischenablage kopieren.');
+    }
+  }
+
+  async function handleDownloadExport(url: string, filename: string) {
+    setError(null);
+    try {
+      await downloadAuthenticatedFile(url, filename);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Download fehlgeschlagen.');
+    }
+  }
+
+  return (
+    <div className="space-y-6 max-w-5xl">
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg w-fit">
+        {availableSections.map(({ key, label }) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => {
+              setSection(key);
+              setError(null);
+              setFeedback(null);
+            }}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+              section === key
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {error && (
+        <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-sm text-red-700 dark:text-red-300">
+          {error}
+        </div>
+      )}
+      {feedback && (
+        <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-sm text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+          <Check className="w-4 h-4 shrink-0" />
+          {feedback}
+        </div>
+      )}
+
+      {section === 'sso' && canManageSettings && (
+        <div className="space-y-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Globe className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                  Single Sign-On (OpenID Connect / OAuth2 / SAML)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Verbinden Sie Authentik, Keycloak, Microsoft Entra ID oder Google Workspace. Das
+                  Client-Secret wird sicher über die Server-Umgebungsvariable{' '}
+                  <code className="font-mono">SSO_CLIENT_SECRET</code> eingebunden.
+                </p>
+              </div>
+              <span
+                className={`text-xs font-medium shrink-0 ${
+                  ssoSecretConfigured ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'
+                }`}
+              >
+                {ssoSecretConfigured ? 'Secret konfiguriert' : 'SSO_CLIENT_SECRET ausstehend'}
+              </span>
+            </div>
+
+            {ssoProviders.length === 0 ? (
+              <p className="text-xs text-slate-500 py-3 border-t border-slate-200 dark:border-slate-800">
+                Bisher kein SSO-Anbieter eingerichtet.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800 border-t border-slate-200 dark:border-slate-800">
+                {ssoProviders.map((p) => (
+                  <div key={p.id} className="py-3.5 flex items-center justify-between gap-4">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                        {p.name}{' '}
+                        <span className="text-xs font-mono text-slate-500">
+                          ({p.provider_type.toUpperCase()})
+                        </span>
+                      </p>
+                      <p className="text-xs text-slate-500 font-mono truncate">
+                        {p.issuer_url} · Client-ID: {p.client_id} · Gruppen-Claim: {p.group_claim}
+                        {p.default_group_id
+                          ? ` · Standardgruppe: ${
+                              groups.find((g) => g.id === p.default_group_id)?.name ||
+                              `#${p.default_group_id}`
+                            }`
+                          : ''}
+                      </p>
+                    </div>
+                    {canManageSettings && (
+                      <button
+                        type="button"
+                        onClick={() => void deleteSsoProvider(p.id)}
+                        className="text-xs text-red-600 dark:text-red-400 hover:underline cursor-pointer shrink-0"
+                      >
+                        Entfernen
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {canManageSettings && (
+            <form
+              onSubmit={createSsoProvider}
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4"
+            >
+              <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                SSO-Anbieter hinzufügen
+              </h4>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    Anzeigename
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={ssoName}
+                    onChange={(e) => setSsoName(e.target.value)}
+                    placeholder="z.B. Firmen-Keycloak"
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    Protokoll
+                  </label>
+                  <select
+                    value={ssoType}
+                    onChange={(e) => setSsoType(e.target.value as 'oidc' | 'saml')}
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  >
+                    <option value="oidc">OpenID Connect (OIDC)</option>
+                    <option value="saml">SAML 2.0</option>
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    Issuer-URL (https://…)
+                  </label>
+                  <input
+                    type="url"
+                    required
+                    value={ssoIssuer}
+                    onChange={(e) => setSsoIssuer(e.target.value)}
+                    placeholder="https://auth.beispiel.de/realms/archivium"
+                    className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    Client-ID
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={ssoClientId}
+                    onChange={(e) => setSsoClientId(e.target.value)}
+                    placeholder="archivium-web"
+                    className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      Gruppen-Claim
+                    </label>
+                    <input
+                      type="text"
+                      value={ssoGroupClaim}
+                      onChange={(e) => setSsoGroupClaim(e.target.value)}
+                      className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      Standardgruppe (optional)
+                    </label>
+                    <select
+                      value={ssoDefaultGroupId}
+                      onChange={(e) => setSsoDefaultGroupId(e.target.value)}
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                    >
+                      <option value="">Keine Standardgruppe</option>
+                      {groups.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  className="px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                >
+                  SSO-Anbieter speichern
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+
+      {section === 'ai' && canEditAi && (
+        <form onSubmit={saveAiSettings} className="space-y-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Cpu className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                  KI-Anbindung (OpenAI-kompatible API &amp; Ollama API)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  KI-Funktionen sind ausschließlich aktiv, wenn eine OpenAI-kompatible API oder eine
+                  Ollama API eingerichtet ist. Ohne konfigurierte API läuft nur die lokale OCR.
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
+                  Status:{' '}
+                  <span
+                    className={`font-mono font-medium ${
+                      systemSettings?.ai.enabled
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {systemSettings?.ai.enabled
+                      ? systemSettings.ai.provider === 'ollama'
+                        ? 'Aktiv (Ollama API)'
+                        : 'Aktiv (OpenAI-kompatibel)'
+                      : 'Inaktiv (keine KI-API eingerichtet)'}
+                  </span>
+                  {systemSettings?.ai.llmModel && (
+                    <>
+                      {' '}
+                      · LLM:{' '}
+                      <span className="font-mono text-slate-900 dark:text-slate-100">
+                        {systemSettings.ai.llmModel}
+                      </span>
+                    </>
+                  )}
+                  {systemSettings?.ai.embeddingModel && (
+                    <>
+                      {' '}
+                      · Embedding:{' '}
+                      <span className="font-mono text-slate-900 dark:text-slate-100">
+                        {systemSettings.ai.embeddingModel}
+                      </span>
+                    </>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3 text-sm">
+              {(
+                [
+                  [aiEnabled, setAiEnabled, 'KI-Pipeline aktivieren (sobald eine API eingerichtet ist)'],
+                  [autoVerifyOcr, setAutoVerifyOcr, 'Automatische KI-Überprüfung von OCR-Ergebnissen'],
+                  [autoCategorize, setAutoCategorize, 'Automatisierte Kategorisierung (Typ, Absender, Schlagwörter)'],
+                  [autoEmbed, setAutoEmbed, 'Automatische Vektor-Embeddings für KI-Suche berechnen'],
+                  [autoCalendar, setAutoCalendar, 'Termine & Fristen automatisch in den Kalender vorschlagen'],
+                ] as const
+              ).map(([checked, setter, label]) => (
+                <label key={label} className="flex items-center gap-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!canEditAi}
+                    checked={checked}
+                    onChange={(e) => setter(e.target.checked)}
+                    className="rounded border-slate-300 text-teal-700"
+                  />
+                  <span className="text-slate-700 dark:text-slate-300">{label}</span>
+                </label>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4 border-t border-slate-200 dark:border-slate-800">
+              <div>
+                <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  Aktiver KI-API-Provider
+                </label>
+                <select
+                  disabled={!canEditAi}
+                  value={preferProvider}
+                  onChange={(e) =>
+                    setPreferProvider(e.target.value as 'auto' | 'openai-compatible' | 'ollama')
+                  }
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                >
+                  <option value="auto">Automatisch (OpenAI-komp. wenn gesetzt, sonst Ollama)</option>
+                  <option value="openai-compatible">Nur OpenAI-kompatible API</option>
+                  <option value="ollama">Nur Ollama API</option>
+                </select>
+              </div>
+              <div>
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>OCR-Sprachpakete (Tesseract)</span>
+                  {envLocks.OCR_LANGUAGE && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" />
+                      ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="text"
+                  disabled={!canEditAi || Boolean(envLocks.OCR_LANGUAGE)}
+                  readOnly={Boolean(envLocks.OCR_LANGUAGE)}
+                  value={ocrLanguage}
+                  onChange={(e) => setOcrLanguage(e.target.value)}
+                  placeholder="deu+eng"
+                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                    envLocks.OCR_LANGUAGE
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Native Ollama API Konfiguration */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Ollama API (nativ: <code className="font-mono text-xs">/api/chat</code> &amp;{' '}
+                  <code className="font-mono text-xs">/api/embed</code>)
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Verbinden Sie einen Ollama-Server ohne API-Schlüssel (oder optional mit{' '}
+                  <code className="font-mono">OLLAMA_API_KEY</code> über Server-ENV bei Reverse-Proxy).
+                </p>
+              </div>
+              {canEditAi && (
+                <button
+                  type="button"
+                  disabled={aiTesting !== null}
+                  onClick={() => void handleTestAiConnection('ollama')}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
+                >
+                  {aiTesting === 'ollama' ? 'Teste Ollama…' : 'Ollama testen & Modelle laden'}
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="sm:col-span-2">
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>Ollama Endpunkt-URL (OLLAMA_API_BASE_URL)</span>
+                  {envLocks.OLLAMA_API_BASE_URL && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" />
+                      ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="url"
+                  disabled={!canEditAi || Boolean(envLocks.OLLAMA_API_BASE_URL)}
+                  readOnly={Boolean(envLocks.OLLAMA_API_BASE_URL)}
+                  value={ollamaApiBaseUrl}
+                  onChange={(e) => setOllamaApiBaseUrl(e.target.value)}
+                  placeholder="https://ollama.meine-domain.de"
+                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                    envLocks.OLLAMA_API_BASE_URL
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+              </div>
+              <div>
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>Ollama LLM-Modell (OLLAMA_LLM_MODEL)</span>
+                  {envLocks.OLLAMA_LLM_MODEL && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" />
+                      ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="text"
+                  disabled={!canEditAi || Boolean(envLocks.OLLAMA_LLM_MODEL)}
+                  readOnly={Boolean(envLocks.OLLAMA_LLM_MODEL)}
+                  value={ollamaLlmModel}
+                  onChange={(e) => setOllamaLlmModel(e.target.value)}
+                  placeholder="llama3.2"
+                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                    envLocks.OLLAMA_LLM_MODEL
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+              </div>
+              <div>
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>Ollama Embedding-Modell (OLLAMA_EMBEDDING_MODEL)</span>
+                  {envLocks.OLLAMA_EMBEDDING_MODEL && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" />
+                      ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="text"
+                  disabled={!canEditAi || Boolean(envLocks.OLLAMA_EMBEDDING_MODEL)}
+                  readOnly={Boolean(envLocks.OLLAMA_EMBEDDING_MODEL)}
+                  value={ollamaEmbeddingModel}
+                  onChange={(e) => setOllamaEmbeddingModel(e.target.value)}
+                  placeholder="nomic-embed-text"
+                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                    envLocks.OLLAMA_EMBEDDING_MODEL
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+              </div>
+            </div>
+
+            {aiTestResult?.provider === 'ollama' && (
+              <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs space-y-2">
+                <p className="font-medium text-emerald-700 dark:text-emerald-400">
+                  Ollama erreichbar ({aiTestResult.latencyMs} ms) · {aiTestResult.models.length}{' '}
+                  installierte Modelle
+                </p>
+                {aiTestResult.models.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {aiTestResult.models.slice(0, 12).map((modelName) => (
+                      <button
+                        key={modelName}
+                        type="button"
+                        disabled={Boolean(envLocks.OLLAMA_LLM_MODEL)}
+                        onClick={() => {
+                          if (/embed/i.test(modelName)) {
+                            if (!envLocks.OLLAMA_EMBEDDING_MODEL) setOllamaEmbeddingModel(modelName);
+                          } else {
+                            if (!envLocks.OLLAMA_LLM_MODEL) setOllamaLlmModel(modelName);
+                          }
+                        }}
+                        className="px-2 py-1 font-mono text-[11px] text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-900 rounded cursor-pointer"
+                      >
+                        {modelName}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* OpenAI-kompatible API Konfiguration */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  OpenAI-kompatible API (<code className="font-mono text-xs">/v1/chat/completions</code>{' '}
+                  &amp; <code className="font-mono text-xs">/v1/embeddings</code>)
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Für OpenAI, LiteLLM, vLLM oder kompatible Gateways.{' '}
+                  <code className="font-mono">OPENAI_API_KEY</code>:{' '}
+                  <span
+                    className={
+                      systemSettings?.ai.openaiApiKeyConfigured
+                        ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                        : 'text-amber-700 dark:text-amber-400'
+                    }
+                  >
+                    {systemSettings?.ai.openaiApiKeyConfigured
+                      ? 'über Server-ENV gesetzt'
+                      : 'nicht in Server-ENV gesetzt'}
+                  </span>
+                </p>
+              </div>
+              {canEditAi && (
+                <button
+                  type="button"
+                  disabled={aiTesting !== null}
+                  onClick={() => void handleTestAiConnection('openai-compatible')}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
+                >
+                  {aiTesting === 'openai-compatible' ? 'Teste API…' : 'OpenAI-API testen'}
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="sm:col-span-2">
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>OpenAI-kompatible Endpunkt-URL (OPENAI_API_BASE_URL)</span>
+                  {envLocks.OPENAI_API_BASE_URL && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" />
+                      ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="url"
+                  disabled={!canEditAi || Boolean(envLocks.OPENAI_API_BASE_URL)}
+                  readOnly={Boolean(envLocks.OPENAI_API_BASE_URL)}
+                  value={openaiApiBaseUrl}
+                  onChange={(e) => setOpenaiApiBaseUrl(e.target.value)}
+                  placeholder="https://api.openai.com/v1"
+                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                    envLocks.OPENAI_API_BASE_URL
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+              </div>
+              <div>
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>OpenAI-kompatibles LLM-Modell</span>
+                  {envLocks.OPENAI_LLM_MODEL && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" />
+                      ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="text"
+                  disabled={!canEditAi || Boolean(envLocks.OPENAI_LLM_MODEL)}
+                  readOnly={Boolean(envLocks.OPENAI_LLM_MODEL)}
+                  value={openaiLlmModel}
+                  onChange={(e) => setOpenaiLlmModel(e.target.value)}
+                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                    envLocks.OPENAI_LLM_MODEL
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+              </div>
+              <div>
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>OpenAI-kompatibles Embedding-Modell</span>
+                  {envLocks.OPENAI_EMBEDDING_MODEL && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" />
+                      ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="text"
+                  disabled={!canEditAi || Boolean(envLocks.OPENAI_EMBEDDING_MODEL)}
+                  readOnly={Boolean(envLocks.OPENAI_EMBEDDING_MODEL)}
+                  value={openaiEmbeddingModel}
+                  onChange={(e) => setOpenaiEmbeddingModel(e.target.value)}
+                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                    envLocks.OPENAI_EMBEDDING_MODEL
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+              </div>
+            </div>
+
+            {aiTestResult?.provider === 'openai-compatible' && (
+              <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-emerald-700 dark:text-emerald-400 font-medium">
+                OpenAI-kompatible API erreichbar ({aiTestResult.latencyMs} ms) ·{' '}
+                {aiTestResult.models.length} Modelle verfügbar
+              </div>
+            )}
+
+            <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2 pt-1">
+              <KeyRound className="w-3.5 h-3.5 shrink-0" />
+              API-Schlüssel (<code className="font-mono">OPENAI_API_KEY</code>, optional{' '}
+              <code className="font-mono">OLLAMA_API_KEY</code>) bleiben ausschließlich serverseitig
+              in den Umgebungsvariablen. Über ENV gesetzte Felder haben stets Priorität und sind
+              schreibgeschützt.
+            </p>
+
+            {canEditAi && (
+              <div className="flex justify-end pt-1">
+                <button
+                  type="submit"
+                  className="px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                >
+                  KI-Einstellungen speichern
+                </button>
+              </div>
+            )}
+          </div>
+        </form>
+      )}
+
+      {section === 'database' && canManageSettings && (
+        <div className="space-y-6">
+          {/* 1. Aktiver Status & Schnellwechsel */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Database className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                  Datenbank-Status &amp; Live-Umschaltung (SQLite &amp; MariaDB)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Wechseln Sie im laufenden Betrieb zwischen eingebetteter SQLite-Datei (WAL-Modus)
+                  und einem MariaDB-Server (10.11 / 11.x) oder konvertieren Sie den kompletten
+                  Datenbestand bidirektional.
+                </p>
+              </div>
+              <div className="text-right shrink-0">
+                <p className="text-[11px] text-slate-500">Aktiver Treiber</p>
+                <p className="font-mono text-sm font-semibold text-teal-700 dark:text-teal-400">
+                  {systemSettings?.db?.activeDriver === 'mariadb' ? 'MariaDB' : 'SQLite'}
+                </p>
+              </div>
+            </div>
+
+            <dl className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-200 dark:border-slate-800 text-xs">
+              <div>
+                <dt className="text-slate-500">SQLite-Datei</dt>
+                <dd className="font-mono text-slate-900 dark:text-slate-100 mt-1 break-all">
+                  {systemSettings?.db?.sqliteFilename || 'archivium.db'}
+                </dd>
+                <dd className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
+                  {systemSettings?.db?.sqliteExists
+                    ? `Vorhanden · ${formatBytes(systemSettings.db.sqliteSizeBytes)}`
+                    : 'Noch nicht erstellt'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-500">MariaDB-Zielserver</dt>
+                <dd className="font-mono text-slate-900 dark:text-slate-100 mt-1 break-all">
+                  {systemSettings?.db?.mariadb.host || '127.0.0.1'}:
+                  {systemSettings?.db?.mariadb.port || 3306}/{systemSettings?.db?.mariadb.database || 'archivium'}
+                </dd>
+                <dd className="text-[11px] text-slate-500 mt-0.5">
+                  Benutzer: {systemSettings?.db?.mariadb.user || 'archivium'}
+                  {systemSettings?.db?.mariadb.ssl ? ' · TLS/SSL' : ''}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-500">MariaDB-Passwortstatus</dt>
+                <dd
+                  className={`font-medium mt-1 ${
+                    systemSettings?.db?.mariadbPasswordSet
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  {systemSettings?.db?.mariadbPasswordFromEnv
+                    ? 'Aus Server-Umgebung (MARIADB_PASSWORD)'
+                    : systemSettings?.db?.mariadbPasswordSet
+                      ? 'Im Arbeitsspeicher aktiv (Laufzeit)'
+                      : 'Nicht hinterlegt'}
+                </dd>
+                <dd className="text-[11px] text-slate-500 mt-0.5">
+                  Passwörter werden niemals unverschlüsselt auf Festplatte gespeichert.
+                </dd>
+              </div>
+            </dl>
+
+            {canManageSettings && (
+              <div className="flex flex-wrap items-center gap-3 pt-4 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={
+                    dbBusy !== null ||
+                    systemSettings?.db?.activeDriver === 'sqlite' ||
+                    Boolean(dbEnvLocks?.DB_DRIVER)
+                  }
+                  onClick={() => void handleSwitchDriver('sqlite')}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Auf SQLite umschalten
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    dbBusy !== null ||
+                    systemSettings?.db?.activeDriver === 'mariadb' ||
+                    Boolean(dbEnvLocks?.DB_DRIVER)
+                  }
+                  onClick={() => void handleSwitchDriver('mariadb')}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Server className="w-3.5 h-3.5" />
+                  Auf MariaDB umschalten
+                </button>
+                {dbEnvLocks?.DB_DRIVER ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                    <Lock className="w-3 h-3" />
+                    DB_DRIVER ist durch Server-ENV vorgegeben (Schreibgeschützt)
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-slate-500">
+                    Hinweis: Zum Übertragen vorhandener Daten zuerst die Konvertierung unten ausführen.
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 2. MariaDB einfach konfigurieren */}
+          <form
+            onSubmit={(e) => void handleSaveMariaDbConfig(e, false)}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5"
+          >
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <Server className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                MariaDB-Verbindung konfigurieren
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Host, Port, Datenbankname und Benutzer werden lokal in{' '}
+                <code className="font-mono">data/db-config.json</code> gespeichert. Werte aus
+                Server-Umgebungsvariablen haben stets Vorrang und sind schreibgeschützt.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-6 gap-4">
+              <div className="sm:col-span-3">
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>MariaDB-Host / IP</span>
+                  {dbEnvLocks?.MARIADB_HOST && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" /> ENV
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="text"
+                  required
+                  disabled={!canManageSettings || Boolean(dbEnvLocks?.MARIADB_HOST)}
+                  readOnly={Boolean(dbEnvLocks?.MARIADB_HOST)}
+                  value={mariaHost}
+                  onChange={(e) => setMariaHost(e.target.value)}
+                  placeholder="127.0.0.1 oder db.intern.local"
+                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                    dbEnvLocks?.MARIADB_HOST
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+              </div>
+              <div className="sm:col-span-1">
+                <label className="flex items-center justify-between gap-1 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>Port</span>
+                  {dbEnvLocks?.MARIADB_PORT && (
+                    <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                  )}
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  required
+                  disabled={!canManageSettings || Boolean(dbEnvLocks?.MARIADB_PORT)}
+                  readOnly={Boolean(dbEnvLocks?.MARIADB_PORT)}
+                  value={mariaPort}
+                  onChange={(e) => setMariaPort(e.target.value)}
+                  className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg ${
+                    dbEnvLocks?.MARIADB_PORT
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>Datenbankname</span>
+                  {dbEnvLocks?.MARIADB_DATABASE && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" /> ENV
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="text"
+                  required
+                  disabled={!canManageSettings || Boolean(dbEnvLocks?.MARIADB_DATABASE)}
+                  readOnly={Boolean(dbEnvLocks?.MARIADB_DATABASE)}
+                  value={mariaDatabase}
+                  onChange={(e) => setMariaDatabase(e.target.value)}
+                  placeholder="archivium"
+                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                    dbEnvLocks?.MARIADB_DATABASE
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>Benutzername</span>
+                  {dbEnvLocks?.MARIADB_USER && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" /> ENV
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="text"
+                  required
+                  disabled={!canManageSettings || Boolean(dbEnvLocks?.MARIADB_USER)}
+                  readOnly={Boolean(dbEnvLocks?.MARIADB_USER)}
+                  value={mariaUser}
+                  onChange={(e) => setMariaUser(e.target.value)}
+                  placeholder="archivium"
+                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                    dbEnvLocks?.MARIADB_USER
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>
+                    Laufzeit-Passwort{' '}
+                    {!dbEnvLocks?.MARIADB_PASSWORD && (
+                      <span className="text-slate-400">
+                        {systemSettings?.db?.mariadbPasswordSet
+                          ? '(leer lassen zum Beibehalten)'
+                          : '(nur im Arbeitsspeicher)'}
+                      </span>
+                    )}
+                  </span>
+                  {dbEnvLocks?.MARIADB_PASSWORD && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" /> ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="password"
+                  disabled={!canManageSettings || Boolean(dbEnvLocks?.MARIADB_PASSWORD)}
+                  readOnly={Boolean(dbEnvLocks?.MARIADB_PASSWORD)}
+                  value={mariaPassword}
+                  onChange={(e) => setMariaPassword(e.target.value)}
+                  placeholder={
+                    dbEnvLocks?.MARIADB_PASSWORD
+                      ? 'Durch MARIADB_PASSWORD (ENV) gesetzt'
+                      : '••••••••'
+                  }
+                  autoComplete="new-password"
+                  className={`w-full px-3 py-2 text-sm border rounded-lg ${
+                    dbEnvLocks?.MARIADB_PASSWORD
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+              </div>
+            </div>
+
+            <label
+              className={`flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300 w-fit ${
+                dbEnvLocks?.MARIADB_SSL ? 'cursor-not-allowed opacity-75' : 'cursor-pointer'
+              }`}
+            >
+              <input
+                type="checkbox"
+                disabled={!canManageSettings || Boolean(dbEnvLocks?.MARIADB_SSL)}
+                checked={mariaSsl}
+                onChange={(e) => setMariaSsl(e.target.checked)}
+                className="rounded border-slate-300 text-teal-700"
+              />
+              <span>TLS / SSL-Verschlüsselung für MariaDB-Verbindung erzwingen</span>
+              {dbEnvLocks?.MARIADB_SSL && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
+                  <Lock className="w-3 h-3" /> ENV
+                </span>
+              )}
+            </label>
+
+            {mariaTestResult && (
+              <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <p className="font-medium text-emerald-700 dark:text-emerald-400">
+                    Verbindung erfolgreich · Server {mariaTestResult.version} ·{' '}
+                    <span className="font-mono tabular-nums">{mariaTestResult.latencyMs} ms</span>
+                  </p>
+                  <p className="text-slate-500 font-mono tabular-nums">
+                    Datenbank: {mariaTestResult.databaseExists ? 'vorhanden' : 'wird erstellt'} ·
+                    Tabellen: {mariaTestResult.existingTables.length} · Benutzer:{' '}
+                    {mariaTestResult.userCount}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {canManageSettings && (
+              <div className="flex flex-wrap items-center gap-3 pt-2">
+                <button
+                  type="button"
+                  disabled={dbBusy !== null}
+                  onClick={() => void handleTestMariaDb()}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  {dbBusy === 'test' ? 'Prüfe Verbindung…' : 'Verbindung testen'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={dbBusy !== null}
+                  className="px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  {dbBusy === 'save' ? 'Speichere…' : 'Konfiguration speichern'}
+                </button>
+                <button
+                  type="button"
+                  disabled={dbBusy !== null}
+                  onClick={(e) => void handleSaveMariaDbConfig(e, true)}
+                  className="px-3.5 py-2 text-xs font-medium text-teal-800 dark:text-teal-300 border border-teal-300 dark:border-teal-800 hover:bg-teal-50 dark:hover:bg-teal-950/40 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  Speichern &amp; sofort umschalten
+                </button>
+              </div>
+            )}
+
+            <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Server-Umgebungsvariablen für dauerhafte MariaDB-Nutzung (.env / Secrets)
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyEnvSnippet()}
+                  className="text-xs text-teal-700 dark:text-teal-400 hover:underline flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  {envCopied ? 'Kopiert' : 'Vorlage kopieren'}
+                </button>
+              </div>
+              <pre className="text-xs font-mono text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 overflow-x-auto leading-relaxed">
+{`DB_DRIVER=mariadb
+MARIADB_HOST=${mariaHost.trim() || '127.0.0.1'}
+MARIADB_PORT=${Number(mariaPort) || 3306}
+MARIADB_USER=${mariaUser.trim() || 'archivium'}
+MARIADB_PASSWORD=<sicheres-passwort>
+MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_SSL=true' : ''}`}
+              </pre>
+            </div>
+          </form>
+
+          {/* 3. Bidirektionale Live-Konvertierung SQLite ↔ MariaDB */}
+          <form
+            onSubmit={handleConvertDatabase}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5"
+          >
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <ArrowLeftRight className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                Bidirektionale Live-Konvertierung (SQLite ↔ MariaDB)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Überträgt alle 15 Archivium-Tabellen (Benutzer, Gruppen, Berechtigungen, Dokumente,
+                OCR-Texte, Embeddings, Termine, 2FA/Passkeys, SSO &amp; aktive Sitzungen) inkl.
+                Fremdschlüssel-Reihenfolge und automatischem SQLite-Backup vor dem Schreiben.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                disabled={!canManageSettings}
+                onClick={() => setConvertDirection('sqlite_to_mariadb')}
+                className={`p-4 rounded-lg border text-left transition-colors cursor-pointer ${
+                  convertDirection === 'sqlite_to_mariadb'
+                    ? 'border-teal-700 dark:border-teal-500 bg-teal-50/60 dark:bg-teal-950/30'
+                    : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                }`}
+              >
+                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 font-mono">
+                  SQLite → MariaDB
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Lokale SQLite-Datei vollständig in die konfigurierte MariaDB-Datenbank migrieren.
+                </p>
+              </button>
+              <button
+                type="button"
+                disabled={!canManageSettings}
+                onClick={() => setConvertDirection('mariadb_to_sqlite')}
+                className={`p-4 rounded-lg border text-left transition-colors cursor-pointer ${
+                  convertDirection === 'mariadb_to_sqlite'
+                    ? 'border-teal-700 dark:border-teal-500 bg-teal-50/60 dark:bg-teal-950/30'
+                    : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                }`}
+              >
+                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 font-mono">
+                  MariaDB → SQLite
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  MariaDB-Datenbestand zurück in eine lokale SQLite-Datei konvertieren (inkl.
+                  Sicherungskopie).
+                </p>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+              <div>
+                <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  {convertDirection === 'sqlite_to_mariadb'
+                    ? 'SQLite-Quelldatei (in ./data/)'
+                    : 'SQLite-Zieldatei (in ./data/)'}
+                </label>
+                <input
+                  type="text"
+                  disabled={!canManageSettings}
+                  value={targetSqliteFilename}
+                  onChange={(e) => setTargetSqliteFilename(e.target.value)}
+                  placeholder="archivium.db"
+                  className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                />
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                MariaDB-Endpunkt:{' '}
+                <span className="font-mono text-slate-800 dark:text-slate-200">
+                  {mariaUser.trim() || 'archivium'}@{mariaHost.trim() || '127.0.0.1'}:
+                  {Number(mariaPort) || 3306}/{mariaDatabase.trim() || 'archivium'}
+                </span>
+              </div>
+            </div>
+
+            <div className="space-y-2.5 text-xs">
+              <label className="flex items-center gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!canManageSettings}
+                  checked={truncateTarget}
+                  onChange={(e) => setTruncateTarget(e.target.checked)}
+                  className="rounded border-slate-300 text-teal-700"
+                />
+                <span className="text-slate-700 dark:text-slate-300">
+                  Zieldatenbank vor der Übertragung bereinigen (empfohlen für saubere 1:1-Kopie)
+                </span>
+              </label>
+              <label className="flex items-center gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!canManageSettings}
+                  checked={switchAfterConvert}
+                  onChange={(e) => setSwitchAfterConvert(e.target.checked)}
+                  className="rounded border-slate-300 text-teal-700"
+                />
+                <span className="text-slate-700 dark:text-slate-300">
+                  Nach erfolgreicher Konvertierung automatisch auf den Ziel-Treiber umschalten
+                </span>
+              </label>
+            </div>
+
+            {canManageSettings && (
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <button
+                  type="submit"
+                  disabled={dbBusy !== null}
+                  className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap cursor-pointer"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5" />
+                  {dbBusy === 'convert'
+                    ? 'Konvertierung läuft…'
+                    : convertDirection === 'sqlite_to_mariadb'
+                      ? 'Jetzt live von SQLite → MariaDB konvertieren'
+                      : 'Jetzt live von MariaDB → SQLite konvertieren'}
+                </button>
+              </div>
+            )}
+
+            {conversionReport && (
+              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <p className="font-semibold text-slate-900 dark:text-slate-100">
+                    Prüfbericht:{' '}
+                    {conversionReport.direction === 'sqlite_to_mariadb'
+                      ? 'SQLite → MariaDB'
+                      : 'MariaDB → SQLite'}
+                  </p>
+                  <p className="font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                    Gesamt: {conversionReport.totalRowsMigrated} Zeilen ·{' '}
+                    {conversionReport.durationMs} ms
+                    {conversionReport.backupFile
+                      ? ` · Backup: ${conversionReport.backupFile}`
+                      : ''}
+                  </p>
+                </div>
+                <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                      <tr>
+                        <th className="py-2 px-3 font-medium">Tabelle</th>
+                        <th className="py-2 px-3 font-medium text-right">Quelle</th>
+                        <th className="py-2 px-3 font-medium text-right">Übertragen</th>
+                        <th className="py-2 px-3 font-medium text-right">Ziel</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono tabular-nums">
+                      {conversionReport.tables.map((row) => (
+                        <tr key={row.table}>
+                          <td className="py-1.5 px-3 text-slate-800 dark:text-slate-200">
+                            {row.table}
+                          </td>
+                          <td className="py-1.5 px-3 text-right text-slate-600 dark:text-slate-400">
+                            {row.sourceRows}
+                          </td>
+                          <td className="py-1.5 px-3 text-right text-teal-700 dark:text-teal-400">
+                            {row.migratedRows}
+                          </td>
+                          <td className="py-1.5 px-3 text-right text-slate-800 dark:text-slate-200">
+                            {row.targetRows}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </form>
+
+          {/* 4. Offline-SQL-Migrationsexporte & Rust-Starter */}
+          {canManageSettings && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Offline-SQL-Exporte &amp; Rust-Backend-Referenz
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Für Air-Gap-Migrationen oder externe Datenbankserver ohne direkten Netzwerkzugriff
+                  können vollständige SQL-Dumps in beide Richtungen heruntergeladen werden.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleDownloadExport(
+                      '/api/v1/system/export/mariadb-dump',
+                      'archivium-sqlite-zu-mariadb.sql'
+                    )
+                  }
+                  className="px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Dump: SQLite → MariaDB (.sql)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleDownloadExport(
+                      '/api/v1/system/export/sqlite-dump',
+                      'archivium-mariadb-zu-sqlite.sql'
+                    )
+                  }
+                  className="px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Dump: MariaDB → SQLite (.sql)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleDownloadExport(
+                      '/api/v1/system/export/mariadb-schema',
+                      'archivium-mariadb-schema.sql'
+                    )
+                  }
+                  className="px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  MariaDB-Schema (.sql)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleDownloadExport(
+                      '/api/v1/system/export/rust-starter',
+                      'archivium-rust-axum-starter.txt'
+                    )
+                  }
+                  className="px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Rust / Axum + SQLx Starter
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {section === 'variables' && canManageSettings && (
+        <form onSubmit={saveSystemVariables} className="space-y-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Sliders className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                  Systemvariablen &amp; Umgebungsvariablen-Priorität
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-2xl">
+                  Hier können Administratoren alle konfigurierbaren Systemvariablen zentral
+                  verwalten. Ist eine Variable über die Server-Umgebung (<code className="font-mono">ENV</code>)
+                  gesetzt, hat die Umgebungsvariable stets Vorrang und das entsprechende Feld wird
+                  automatisch schreibgeschützt.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={varsLoading}
+                onClick={() => void loadSystemVariables()}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${varsLoading ? 'animate-spin' : ''}`} />
+                Aktualisieren
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1 pt-2 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-medium">
+                <Lock className="w-3 h-3" /> ENV · Schreibgeschützt (höchste Priorität)
+              </span>
+              <span>·</span>
+              <span className="text-teal-700 dark:text-teal-400 font-medium">
+                Systemvariable (Admin-konfigurierbar)
+              </span>
+              <span>·</span>
+              <span>Standardwert (Fallback)</span>
+            </div>
+          </div>
+
+          {(
+            [
+              ['app', 'Anwendung & Endpunkte'],
+              ['database', 'Datenbank (SQLite & MariaDB)'],
+              ['ai_ocr', 'KI & OCR-Konfiguration'],
+              ['secrets', 'API-Schlüssel & Server-Secrets (ausschließlich Server-ENV)'],
+            ] as const
+          ).map(([catKey, catTitle]) => {
+            const items = systemVariables.filter((v) => v.category === catKey);
+            if (items.length === 0) return null;
+            return (
+              <div
+                key={catKey}
+                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden"
+              >
+                <div className="px-6 py-3.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                  <h4 className="text-xs font-semibold tracking-wide text-slate-700 dark:text-slate-300 uppercase">
+                    {catTitle}
+                  </h4>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                    {items.length} Einträge
+                  </span>
+                </div>
+                <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {items.map((item) => {
+                    const isLocked = item.readOnly || item.lockedByEnv;
+                    const draftValue = varDrafts[item.key] ?? item.value;
+                    return (
+                      <div
+                        key={item.key}
+                        className="px-6 py-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center"
+                      >
+                        <div className="lg:col-span-6 space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                            <code className="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100">
+                              {item.key}
+                            </code>
+                            <span className="text-xs text-slate-400">·</span>
+                            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                              {item.label}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                            {item.description}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
+                            {item.lockedByEnv ? (
+                              <span className="inline-flex items-center gap-1 font-medium text-amber-700 dark:text-amber-400">
+                                <Lock className="w-3 h-3" />
+                                Quelle: ENV (Priorität · Schreibgeschützt)
+                              </span>
+                            ) : item.inputType === 'server_secret_only' ? (
+                              <span className="inline-flex items-center gap-1 font-medium text-slate-500 dark:text-slate-400">
+                                <Lock className="w-3 h-3" />
+                                Nur Server-ENV (Secret) · nicht gesetzt
+                              </span>
+                            ) : item.source === 'system' ? (
+                              <span className="font-medium text-teal-700 dark:text-teal-400">
+                                Quelle: Systemvariable (Admin)
+                              </span>
+                            ) : item.source === 'default' ? (
+                              <span className="text-slate-500">
+                                Quelle: Standardwert ({item.defaultValue})
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">Quelle: Nicht konfiguriert</span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="lg:col-span-6">
+                          {item.inputType === 'server_secret_only' ? (
+                            <div className="px-3.5 py-2 text-xs font-mono bg-slate-100 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-600 dark:text-slate-300 flex items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1.5">
+                                <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                {item.isSet
+                                  ? '•••••••• (über Server-ENV aktiv)'
+                                  : 'Nicht gesetzt — bitte in Server-Secrets / .env pflegen'}
+                              </span>
+                            </div>
+                          ) : item.inputType === 'select' && item.options ? (
+                            <select
+                              disabled={isLocked}
+                              value={draftValue}
+                              onChange={(e) =>
+                                setVarDrafts((prev) => ({ ...prev, [item.key]: e.target.value }))
+                              }
+                              className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                                isLocked
+                                  ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                                  : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                              }`}
+                            >
+                              {item.options.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                          ) : item.inputType === 'boolean' ? (
+                            <select
+                              disabled={isLocked}
+                              value={draftValue === 'true' ? 'true' : 'false'}
+                              onChange={(e) =>
+                                setVarDrafts((prev) => ({ ...prev, [item.key]: e.target.value }))
+                              }
+                              className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                                isLocked
+                                  ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                                  : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                              }`}
+                            >
+                              <option value="false">false (Deaktiviert)</option>
+                              <option value="true">true (Aktiviert)</option>
+                            </select>
+                          ) : item.inputType === 'runtime_secret' ? (
+                            <input
+                              type="password"
+                              disabled={isLocked}
+                              readOnly={isLocked}
+                              value={draftValue}
+                              onChange={(e) =>
+                                setVarDrafts((prev) => ({ ...prev, [item.key]: e.target.value }))
+                              }
+                              autoComplete="new-password"
+                              placeholder={
+                                isLocked
+                                  ? '•••••••• (über Server-ENV gesperrt)'
+                                  : item.placeholder || '••••••••'
+                              }
+                              className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                                isLocked
+                                  ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                                  : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                              }`}
+                            />
+                          ) : (
+                            <input
+                              type={
+                                item.inputType === 'number'
+                                  ? 'number'
+                                  : item.inputType === 'url'
+                                    ? 'url'
+                                    : 'text'
+                              }
+                              disabled={isLocked}
+                              readOnly={isLocked}
+                              value={draftValue}
+                              onChange={(e) =>
+                                setVarDrafts((prev) => ({ ...prev, [item.key]: e.target.value }))
+                              }
+                              placeholder={item.placeholder || item.defaultValue || ''}
+                              className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                                isLocked
+                                  ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                                  : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                              }`}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+
+          <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Schreibgeschützte ENV-Variablen werden beim Speichern automatisch unverändert
+              beibehalten.
+            </p>
+            <button
+              type="submit"
+              disabled={varsSaving || varsLoading}
+              className="px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              {varsSaving ? 'Speichere Systemvariablen…' : 'Systemvariablen speichern'}
+            </button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}

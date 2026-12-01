@@ -1,0 +1,6 @@
+{
+  "name": "Archivium — Dokumentenverwaltung",
+  "description": "Dokumentenverwaltung mit SQLite- & MariaDB-Unterstützung, integrierter OCR-Engine, KI-OCR-Prüfung, semantischer Suche, KI-Kalender sowie RBAC, 2FA, Passkey und SSO.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

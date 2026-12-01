@@ -1,0 +1,417 @@
+export interface AuthUser {
+  id: number;
+  username: string;
+  email: string | null;
+  display_name: string;
+  permissions: string[];
+  direct_permissions?: string[];
+  group_ids: number[];
+  group_names?: string[];
+  totp_enabled: boolean;
+  is_active: boolean;
+}
+
+export interface DirectoryUser {
+  id: number;
+  username: string;
+  email: string | null;
+  display_name: string;
+  is_active: boolean;
+  totp_enabled?: boolean;
+  permissions?: string[];
+  effective_permissions?: string[];
+  group_ids: number[];
+  created_at?: string;
+  last_login_at?: string | null;
+}
+
+export interface UserGroup {
+  id: number;
+  name: string;
+  description: string;
+  permissions: string[];
+  member_ids: number[];
+  created_at: string;
+}
+
+export interface TagItem {
+  id: number;
+  name: string;
+  color: string;
+}
+
+export interface TaxonomyItem {
+  id: number;
+  name: string;
+  description?: string;
+}
+
+export interface DocumentPermission {
+  id?: number;
+  principal_type: 'user' | 'group';
+  principal_id: number;
+  access_level?: 'read' | 'write' | 'admin';
+  can_read: boolean;
+  can_write: boolean;
+  can_delete: boolean;
+}
+
+export interface DocumentAccess {
+  canRead: boolean;
+  canDownload: boolean;
+  canWrite: boolean;
+  canDelete: boolean;
+  canShare: boolean;
+  canChangeOwner: boolean;
+  isOwner: boolean;
+}
+
+export interface DocumentRecord {
+  id: number;
+  archive_serial_number: string;
+  title: string;
+  original_filename: string;
+  stored_filename: string | null;
+  mime_type: string;
+  file_size: number;
+  checksum: string;
+  owner_id: number | null;
+  owner_name: string;
+  owner_username?: string | null;
+  owner_email: string | null;
+  correspondent_id: number | null;
+  correspondent_name: string | null;
+  document_type_id: number | null;
+  document_type_name: string | null;
+  document_date: string | null;
+  ocr_raw_text: string;
+  ocr_verified_text: string;
+  ocr_status: 'pending' | 'extracted' | 'ai_verified' | 'needs_review';
+  ocr_verification_notes: string;
+  ocr_confidence: number;
+  ai_summary: string;
+  ai_categorized: number;
+  has_embedding: boolean;
+  tags: TagItem[];
+  permissions: DocumentPermission[];
+  access?: DocumentAccess;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CalendarEventRecord {
+  id: number;
+  document_id: number | null;
+  document_title: string | null;
+  document_asn: string | null;
+  owner_id: number | null;
+  title: string;
+  description: string;
+  event_date: string;
+  event_time: string | null;
+  category: string;
+  ai_extracted: number;
+  status: 'pending_review' | 'confirmed' | 'dismissed';
+  reminder_days: number;
+  external_uid?: string | null;
+  sync_source_id?: number | null;
+  external_source_name?: string | null;
+  sync_source_color?: string | null;
+  created_at: string;
+}
+
+export interface CalendarSyncSource {
+  id: number;
+  owner_id: number;
+  name: string;
+  source_type: 'ics_url' | 'caldav';
+  url: string;
+  sync_direction: 'pull' | 'push' | 'bidirectional';
+  auth_username: string;
+  color: string;
+  auto_sync_minutes: number;
+  enabled: boolean;
+  last_synced_at: string | null;
+  last_sync_status: string;
+  last_sync_message: string;
+  last_event_count: number;
+  has_password: boolean;
+  password_from_env: boolean;
+  created_at: string;
+}
+
+export interface CalendarFeedSettings {
+  active: boolean;
+  includeExternal: boolean;
+  includePending: boolean;
+  createdAt: string | null;
+  lastAccessedAt: string | null;
+  publicBaseUrl: string | null;
+}
+
+export type ImapSecurityMode = 'tls' | 'starttls' | 'none';
+export type MailPostAction = 'mark_read' | 'none' | 'move_folder' | 'delete';
+
+export interface EmailAccountRecord {
+  id: number;
+  owner_id: number;
+  owner_username: string;
+  owner_name: string;
+  name: string;
+  email_address: string;
+  imap_host: string;
+  imap_port: number;
+  imap_security: ImapSecurityMode;
+  imap_username: string;
+  folder: string;
+  only_unread: boolean;
+  sender_filter: string;
+  subject_filter: string;
+  attachment_only: boolean;
+  post_action: MailPostAction;
+  move_to_folder: string;
+  auto_poll_minutes: number;
+  run_ai_pipeline: boolean;
+  default_tag_id: number | null;
+  default_tag_name: string | null;
+  default_tag_color: string | null;
+  enabled: boolean;
+  last_polled_at: string | null;
+  last_poll_status: 'idle' | 'ok' | 'error' | string;
+  last_poll_message: string;
+  total_imported_docs: number;
+  has_password: boolean;
+  password_from_env: boolean;
+  created_at: string;
+}
+
+export interface EmailImportLogRecord {
+  id: number;
+  account_id: number;
+  account_name: string;
+  owner_id: number;
+  message_uid: string;
+  message_subject: string;
+  message_from: string;
+  message_date: string | null;
+  attachments_imported: number;
+  document_ids: number[];
+  status: 'imported' | 'skipped' | 'error';
+  notes: string;
+  created_at: string;
+}
+
+export interface ImapFolderInfo {
+  path: string;
+  name: string;
+  specialUse: string | null;
+}
+
+export interface ImapTestResult {
+  ok: true;
+  latencyMs: number;
+  folders: ImapFolderInfo[];
+  selectedFolder: string;
+  totalMessages: number;
+  unseenMessages: number;
+}
+
+export interface MailPollResult {
+  accountId: number;
+  accountName: string;
+  ownerId: number;
+  scannedMessages: number;
+  importedDocuments: number;
+  skippedMessages: number;
+  duplicateAttachments: number;
+  createdDocumentIds: number[];
+  message: string;
+  polledAt: string;
+}
+
+export interface AsyncJobRecord {
+  id: number;
+  document_id: number | null;
+  document_title: string | null;
+  document_asn: string | null;
+  job_type: 'ocr_extract' | 'ai_ocr_verify' | 'ai_categorize' | 'ai_embed' | 'ai_calendar_extract';
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  attempts: number;
+  max_attempts: number;
+  result_summary: string;
+  error_message: string;
+  duration_ms: number;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface PasskeyRecord {
+  id: number;
+  credential_id: string;
+  device_name: string;
+  sign_count: number;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface ApiKeyRecord {
+  id: number;
+  name: string;
+  key_prefix: string;
+  scopes: string[];
+  expires_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface SsoProviderRecord {
+  id: number;
+  name: string;
+  provider_type: 'oidc' | 'saml';
+  issuer_url: string;
+  client_id: string;
+  scopes: string;
+  group_claim: string;
+  auto_provision: number;
+  default_group_id: number | null;
+  enabled: number;
+}
+
+export interface MariaDbConfig {
+  host: string;
+  port: number;
+  user: string;
+  database: string;
+  ssl: boolean;
+}
+
+export interface DatabasePublicStatus {
+  activeDriver: 'sqlite' | 'mariadb';
+  sqliteFilename: string;
+  sqlitePath: string;
+  sqliteExists: boolean;
+  sqliteSizeBytes: number;
+  mariadb: MariaDbConfig;
+  mariadbConfigured: boolean;
+  mariadbPasswordSet: boolean;
+  mariadbPasswordFromEnv: boolean;
+  envLocks?: {
+    DB_DRIVER: boolean;
+    SQLITE_PATH: boolean;
+    MARIADB_HOST: boolean;
+    MARIADB_PORT: boolean;
+    MARIADB_USER: boolean;
+    MARIADB_DATABASE: boolean;
+    MARIADB_SSL: boolean;
+    MARIADB_PASSWORD: boolean;
+  };
+}
+
+export interface SystemVariableEntry {
+  key: string;
+  label: string;
+  description: string;
+  category: 'app' | 'database' | 'ai_ocr' | 'secrets';
+  inputType:
+    | 'text'
+    | 'url'
+    | 'number'
+    | 'boolean'
+    | 'select'
+    | 'runtime_secret'
+    | 'server_secret_only';
+  options?: string[];
+  value: string;
+  isSet: boolean;
+  source: 'env' | 'system' | 'default' | 'unset';
+  lockedByEnv: boolean;
+  readOnly: boolean;
+  readOnlyReason: string | null;
+  defaultValue: string;
+  placeholder?: string;
+}
+
+export interface MariaDbTestResult {
+  ok: true;
+  version: string;
+  latencyMs: number;
+  databaseExists: boolean;
+  existingTables: string[];
+  userCount: number;
+}
+
+export interface DatabaseConversionReport {
+  direction: 'sqlite_to_mariadb' | 'mariadb_to_sqlite';
+  durationMs: number;
+  totalRowsMigrated: number;
+  switchedDriver: boolean;
+  backupFile: string | null;
+  status: DatabasePublicStatus;
+  tables: Array<{
+    table: string;
+    sourceRows: number;
+    migratedRows: number;
+    targetRows: number;
+  }>;
+}
+
+export interface AiConnectionTestResult {
+  ok: true;
+  provider: 'openai-compatible' | 'ollama';
+  endpoint: string;
+  latencyMs: number;
+  models: string[];
+}
+
+export interface SystemSettingsPayload {
+  restricted?: boolean;
+  db?: DatabasePublicStatus;
+  envLocks?: Record<string, boolean>;
+  ai: {
+    enabled: boolean;
+    provider: 'openai-compatible' | 'ollama' | 'unconfigured';
+    llmModel: string;
+    embeddingModel: string;
+    openaiBaseUrlConfigured: boolean;
+    openaiApiKeyConfigured?: boolean;
+    ollamaBaseUrlConfigured?: boolean;
+    ollamaApiKeyConfigured?: boolean;
+    autoVerifyOcr: boolean;
+    autoCategorize: boolean;
+    autoCalendarExtract: boolean;
+    autoEmbed: boolean;
+  };
+  settings?: {
+    ai_enabled: boolean;
+    ai_auto_verify_ocr: boolean;
+    ai_auto_categorize: boolean;
+    ai_auto_calendar: boolean;
+    ai_auto_embed: boolean;
+    ai_prefer_provider: 'auto' | 'openai-compatible' | 'ollama';
+    ocr_language: string;
+    openai_api_base_url?: string;
+    openai_llm_model: string;
+    openai_embedding_model: string;
+    ollama_api_base_url?: string;
+    ollama_llm_model?: string;
+    ollama_embedding_model?: string;
+    app_url?: string;
+  };
+}
+
+export const PERMISSION_LABELS: Record<string, string> = {
+  'documents.read': 'Eigene & freigegebene Dokumente lesen',
+  'documents.read_all': 'Alle Dokumente im Archiv sehen (z.B. Buchhaltung)',
+  'documents.write': 'Dokumente hochladen & bearbeiten',
+  'documents.delete': 'Eigene Dokumente löschen',
+  'documents.share': 'Eigene Dokumente freigeben (Benutzer & Gruppen)',
+  'documents.assign': 'Dokument-Eigentümer zuweisen & Freigaben verwalten',
+  'documents.manage_all': 'Alle Dokumente & Kalender verwalten (Vollzugriff)',
+  'calendar.read': 'Kalender einsehen',
+  'calendar.write': 'Kalendertermine verwalten',
+  'users.manage': 'Benutzer verwalten',
+  'groups.manage': 'Gruppen verwalten',
+  'ai.manage': 'KI-Pipeline steuern',
+  'settings.manage': 'System & SSO konfigurieren',
+};

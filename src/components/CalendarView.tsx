@@ -1,0 +1,1663 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  Globe,
+  Link2,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  apiRequest,
+  downloadAuthenticatedFile,
+  formatDateDe,
+  formatDateTimeDe,
+} from '../lib/api';
+import type {
+  CalendarEventRecord,
+  CalendarFeedSettings,
+  CalendarSyncSource,
+  DocumentRecord,
+} from '../types';
+
+interface CalendarViewProps {
+  events: CalendarEventRecord[];
+  documents: DocumentRecord[];
+  canWrite: boolean;
+  onRefresh: () => void;
+  onSelectDocument: (id: number) => void;
+}
+
+const WEEKDAYS = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
+const MONTHS = [
+  'Januar',
+  'Februar',
+  'März',
+  'April',
+  'Mai',
+  'Juni',
+  'Juli',
+  'August',
+  'September',
+  'Oktober',
+  'November',
+  'Dezember',
+];
+
+const SOURCE_COLOR_OPTIONS = [
+  {
+    hex: '#4f46e5',
+    label: 'Indigo',
+    swatchClass: 'bg-indigo-600',
+    cellClass:
+      'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-900 dark:text-indigo-200 border border-indigo-200/80 dark:border-indigo-800',
+  },
+  {
+    hex: '#0284c7',
+    label: 'Blau',
+    swatchClass: 'bg-sky-600',
+    cellClass:
+      'bg-sky-50 dark:bg-sky-950/50 text-sky-900 dark:text-sky-200 border border-sky-200/80 dark:border-sky-800',
+  },
+  {
+    hex: '#7c3aed',
+    label: 'Violett',
+    swatchClass: 'bg-violet-600',
+    cellClass:
+      'bg-violet-50 dark:bg-violet-950/50 text-violet-900 dark:text-violet-200 border border-violet-200/80 dark:border-violet-800',
+  },
+  {
+    hex: '#d97706',
+    label: 'Bernstein',
+    swatchClass: 'bg-amber-600',
+    cellClass:
+      'bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200 border border-amber-200/80 dark:border-amber-800',
+  },
+  {
+    hex: '#059669',
+    label: 'Smaragd',
+    swatchClass: 'bg-emerald-600',
+    cellClass:
+      'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-900 dark:text-emerald-200 border border-emerald-200/80 dark:border-emerald-800',
+  },
+];
+
+function getSourceColorMeta(hex?: string | null) {
+  return (
+    SOURCE_COLOR_OPTIONS.find((c) => c.hex.toLowerCase() === (hex || '').toLowerCase()) ||
+    SOURCE_COLOR_OPTIONS[0]
+  );
+}
+
+function formatSyncInterval(minutes: number): string {
+  if (!minutes || minutes <= 0) return 'Manuell';
+  if (minutes < 60) return `Alle ${minutes} Min.`;
+  if (minutes === 60) return 'Stündlich';
+  if (minutes < 1440) return `Alle ${Math.round(minutes / 60)} Std.`;
+  return 'Täglich';
+}
+
+function formatDirectionLabel(dir: CalendarSyncSource['sync_direction'], type: CalendarSyncSource['source_type']): string {
+  if (type === 'ics_url') return 'ICS-Abo (Extern → Lokal)';
+  if (dir === 'bidirectional') return 'CalDAV (Lokal ↔ Extern)';
+  if (dir === 'push') return 'CalDAV (Lokal → Extern)';
+  return 'CalDAV (Extern → Lokal)';
+}
+
+export function CalendarView({
+  events,
+  documents,
+  canWrite,
+  onRefresh,
+  onSelectDocument,
+}: CalendarViewProps) {
+  const today = new Date();
+  const [viewYear, setViewYear] = useState(today.getFullYear());
+  const [viewMonth, setViewMonth] = useState(today.getMonth());
+  const [showCreate, setShowCreate] = useState(false);
+  const [showSyncPanel, setShowSyncPanel] = useState(false);
+  const [syncTab, setSyncTab] = useState<'external' | 'export_feed'>('external');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'local' | 'external'>('all');
+
+  // New local event form
+  const [title, setTitle] = useState('');
+  const [eventDate, setEventDate] = useState(today.toISOString().slice(0, 10));
+  const [eventTime, setEventTime] = useState('09:00');
+  const [category, setCategory] = useState('Zahlungsfrist');
+  const [documentId, setDocumentId] = useState<string>('');
+  const [description, setDescription] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  // ICS Export & Import state
+  const [exportIncludePending, setExportIncludePending] = useState(true);
+  const [exportIncludeExternal, setExportIncludeExternal] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const icsInputRef = useRef<HTMLInputElement | null>(null);
+
+  // ICS Subscription Feed state
+  const [feedSettings, setFeedSettings] = useState<CalendarFeedSettings | null>(null);
+  const [freshFeedPath, setFreshFeedPath] = useState<string | null>(null);
+  const [feedBusy, setFeedBusy] = useState(false);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+
+  // External Sync Sources state
+  const [syncSources, setSyncSources] = useState<CalendarSyncSource[]>([]);
+  const [envCaldavConfigured, setEnvCaldavConfigured] = useState(false);
+  const [syncLoading, setSyncLoading] = useState(false);
+  const [runningSourceId, setRunningSourceId] = useState<number | 'all' | null>(null);
+
+  // Add external source form
+  const [srcName, setSrcName] = useState('');
+  const [srcType, setSrcType] = useState<'ics_url' | 'caldav'>('ics_url');
+  const [srcDirection, setSrcDirection] = useState<'pull' | 'push' | 'bidirectional'>('bidirectional');
+  const [srcUrl, setSrcUrl] = useState('');
+  const [srcUsername, setSrcUsername] = useState('');
+  const [srcPassword, setSrcPassword] = useState('');
+  const [srcColor, setSrcColor] = useState(SOURCE_COLOR_OPTIONS[0].hex);
+  const [srcInterval, setSrcInterval] = useState(60);
+  const [addingSource, setAddingSource] = useState(false);
+
+  const loadSyncMetadata = useCallback(async () => {
+    setSyncLoading(true);
+    try {
+      const [sourcesRes, feedRes] = await Promise.all([
+        apiRequest<{ sources: CalendarSyncSource[]; envCaldavConfigured: boolean }>(
+          '/api/v1/calendar/sync/sources'
+        ),
+        apiRequest<CalendarFeedSettings>('/api/v1/calendar/feed-settings'),
+      ]);
+      setSyncSources(sourcesRes.sources);
+      setEnvCaldavConfigured(Boolean(sourcesRes.envCaldavConfigured));
+      setFeedSettings(feedRes);
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Synchronisationsdaten konnten nicht geladen werden.'
+      );
+    } finally {
+      setSyncLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSyncMetadata();
+  }, [loadSyncMetadata]);
+
+  const hasExternalEvents = useMemo(
+    () => events.some((e) => e.sync_source_id !== null && e.sync_source_id !== undefined),
+    [events]
+  );
+
+  const activeEvents = useMemo(
+    () =>
+      events.filter((e) => {
+        if (e.status === 'dismissed') return false;
+        const isExt = e.sync_source_id !== null && e.sync_source_id !== undefined;
+        if (sourceFilter === 'local' && isExt) return false;
+        if (sourceFilter === 'external' && !isExt) return false;
+        return true;
+      }),
+    [events, sourceFilter]
+  );
+
+  const pendingAiEvents = useMemo(
+    () => events.filter((e) => e.ai_extracted === 1 && e.status === 'pending_review'),
+    [events]
+  );
+
+  const eventsByDate = useMemo(() => {
+    const map = new Map<string, CalendarEventRecord[]>();
+    for (const ev of activeEvents) {
+      const list = map.get(ev.event_date) || [];
+      list.push(ev);
+      map.set(ev.event_date, list);
+    }
+    return map;
+  }, [activeEvents]);
+
+  const calendarCells = useMemo(() => {
+    const firstOfMonth = new Date(viewYear, viewMonth, 1);
+    const startOffset = (firstOfMonth.getDay() + 6) % 7; // Monday = 0
+    const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+    const cells: Array<{ iso: string | null; day: number | null }> = [];
+    for (let i = 0; i < startOffset; i++) cells.push({ iso: null, day: null });
+    for (let d = 1; d <= daysInMonth; d++) {
+      const iso = `${viewYear}-${String(viewMonth + 1).padStart(2, '0')}-${String(d).padStart(
+        2,
+        '0'
+      )}`;
+      cells.push({ iso, day: d });
+    }
+    while (cells.length % 7 !== 0) cells.push({ iso: null, day: null });
+    return cells;
+  }, [viewYear, viewMonth]);
+
+  function prevMonth() {
+    if (viewMonth === 0) {
+      setViewYear((y) => y - 1);
+      setViewMonth(11);
+    } else {
+      setViewMonth((m) => m - 1);
+    }
+  }
+
+  function nextMonth() {
+    if (viewMonth === 11) {
+      setViewYear((y) => y + 1);
+      setViewMonth(0);
+    } else {
+      setViewMonth((m) => m + 1);
+    }
+  }
+
+  async function handleUpdateStatus(id: number, status: 'confirmed' | 'dismissed') {
+    setError(null);
+    try {
+      await apiRequest(`/api/v1/calendar/events/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Status konnte nicht aktualisiert werden.');
+    }
+  }
+
+  async function handleDelete(id: number) {
+    setError(null);
+    try {
+      await apiRequest(`/api/v1/calendar/events/${id}`, { method: 'DELETE' });
+      onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Termin konnte nicht gelöscht werden.');
+    }
+  }
+
+  async function handleCreate(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    setSaving(true);
+    try {
+      await apiRequest('/api/v1/calendar/events', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: title.trim(),
+          eventDate,
+          eventTime: eventTime || null,
+          category,
+          documentId: documentId ? Number(documentId) : null,
+          description: description.trim(),
+        }),
+      });
+      setShowCreate(false);
+      setTitle('');
+      setDescription('');
+      setDocumentId('');
+      setNotice('Termin wurde im lokalen Kalender gespeichert.');
+      onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Termin konnte nicht erstellt werden.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleExportIcs(singleEventId?: number) {
+    setError(null);
+    setExporting(true);
+    try {
+      const params = new URLSearchParams();
+      if (singleEventId) {
+        params.set('eventId', String(singleEventId));
+      } else {
+        params.set('includePending', exportIncludePending ? 'true' : 'false');
+        params.set('includeExternal', exportIncludeExternal ? 'true' : 'false');
+      }
+      const filename = singleEventId
+        ? `archivium-termin-${singleEventId}.ics`
+        : 'archivium-kalender.ics';
+      await downloadAuthenticatedFile(`/api/v1/calendar/export.ics?${params.toString()}`, filename);
+      setNotice(
+        singleEventId
+          ? 'Einzeltermin als .ics-Datei heruntergeladen.'
+          : 'Kalender erfolgreich als archivium-kalender.ics exportiert.'
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'ICS-Export fehlgeschlagen.');
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  async function handleImportIcsFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    setNotice(null);
+    if (file.size > 2 * 1024 * 1024) {
+      setError('Die ausgewählte .ics-Datei ist größer als 2 MB.');
+      return;
+    }
+    setImporting(true);
+    try {
+      const icsContent = await file.text();
+      const res = await apiRequest<{
+        ok: boolean;
+        importedTotal: number;
+        created: number;
+        updated: number;
+      }>('/api/v1/calendar/import-ics', {
+        method: 'POST',
+        body: JSON.stringify({ icsContent }),
+      });
+      setNotice(
+        `ICS-Import abgeschlossen: ${res.created} neue Termine angelegt, ${res.updated} aktualisiert.`
+      );
+      onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'ICS-Datei konnte nicht importiert werden.');
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function handleGenerateFeedToken() {
+    setError(null);
+    setNotice(null);
+    setFeedBusy(true);
+    try {
+      const res = await apiRequest<{
+        active: boolean;
+        feedPath: string;
+        publicBaseUrl: string | null;
+        includeExternal: boolean;
+        includePending: boolean;
+      }>('/api/v1/calendar/feed-token', {
+        method: 'POST',
+        body: JSON.stringify({
+          includeExternal: feedSettings?.includeExternal ?? false,
+          includePending: feedSettings?.includePending ?? true,
+        }),
+      });
+      setFreshFeedPath(res.feedPath);
+      setFeedSettings({
+        active: true,
+        includeExternal: res.includeExternal,
+        includePending: res.includePending,
+        createdAt: new Date().toISOString(),
+        lastAccessedAt: null,
+        publicBaseUrl: res.publicBaseUrl,
+      });
+      setNotice('Persönlicher ICS-Abo-Link wurde erzeugt. Bitte jetzt kopieren und speichern.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Abo-Link konnte nicht erstellt werden.');
+    } finally {
+      setFeedBusy(false);
+    }
+  }
+
+  async function handleUpdateFeedOptions(patch: {
+    includeExternal?: boolean;
+    includePending?: boolean;
+  }) {
+    setError(null);
+    setFeedBusy(true);
+    try {
+      const res = await apiRequest<{
+        active: boolean;
+        includeExternal: boolean;
+        includePending: boolean;
+      }>('/api/v1/calendar/feed-settings', {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      setFeedSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              includeExternal: res.includeExternal,
+              includePending: res.includePending,
+            }
+          : prev
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Feed-Option konnte nicht gespeichert werden.');
+    } finally {
+      setFeedBusy(false);
+    }
+  }
+
+  async function handleRevokeFeedToken() {
+    setError(null);
+    setNotice(null);
+    setFeedBusy(true);
+    try {
+      await apiRequest('/api/v1/calendar/feed-token', { method: 'DELETE' });
+      setFreshFeedPath(null);
+      setFeedSettings((prev) =>
+        prev ? { ...prev, active: false, createdAt: null, lastAccessedAt: null } : null
+      );
+      setNotice('ICS-Abo-Link wurde widerrufen und ist ab sofort ungültig.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Abo-Link konnte nicht widerrufen werden.');
+    } finally {
+      setFeedBusy(false);
+    }
+  }
+
+  async function handleAddSyncSource(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    setAddingSource(true);
+    try {
+      const res = await apiRequest<{
+        source: CalendarSyncSource;
+        syncResult: { message: string } | null;
+        syncError: string | null;
+      }>('/api/v1/calendar/sync/sources', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: srcName.trim(),
+          sourceType: srcType,
+          url: srcUrl.trim(),
+          syncDirection: srcType === 'ics_url' ? 'pull' : srcDirection,
+          authUsername: srcUsername.trim(),
+          authPassword: srcPassword || undefined,
+          color: srcColor,
+          autoSyncMinutes: srcInterval,
+          enabled: true,
+          syncNow: true,
+        }),
+      });
+      setSyncSources((prev) => [res.source, ...prev]);
+      setSrcName('');
+      setSrcUrl('');
+      setSrcUsername('');
+      setSrcPassword('');
+      if (res.syncError) {
+        setError(
+          `Kalenderquelle „${res.source.name}“ gespeichert, aber der erste Abruf meldete: ${res.syncError}`
+        );
+      } else {
+        setNotice(
+          `Externer Kalender „${res.source.name}“ verbunden${
+            res.syncResult ? ` (${res.syncResult.message})` : ''
+          }.`
+        );
+      }
+      onRefresh();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Externe Kalenderquelle konnte nicht angelegt werden.'
+      );
+    } finally {
+      setAddingSource(false);
+    }
+  }
+
+  async function handleRunSourceSync(id: number) {
+    setError(null);
+    setNotice(null);
+    setRunningSourceId(id);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        result: { sourceName: string; message: string };
+        source: CalendarSyncSource | null;
+      }>(`/api/v1/calendar/sync/sources/${id}/run`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res.source) {
+        setSyncSources((prev) => prev.map((s) => (s.id === id ? res.source! : s)));
+      }
+      setNotice(`Synchronisation „${res.result.sourceName}“: ${res.result.message}`);
+      onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Synchronisation fehlgeschlagen.');
+      void loadSyncMetadata();
+    } finally {
+      setRunningSourceId(null);
+    }
+  }
+
+  async function handleRunAllSyncs() {
+    setError(null);
+    setNotice(null);
+    setRunningSourceId('all');
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        results: Array<{ sourceName: string; message: string }>;
+        errors: Array<{ name: string; error: string }>;
+        sources: CalendarSyncSource[];
+      }>('/api/v1/calendar/sync/run-all', { method: 'POST' });
+      setSyncSources(res.sources);
+      if (res.errors.length > 0) {
+        setError(
+          `Synchronisation teilweise fehlgeschlagen: ${res.errors
+            .map((e) => `${e.name}: ${e.error}`)
+            .join(' | ')}`
+        );
+      } else {
+        setNotice(
+          `${res.results.length} externe Kalender erfolgreich synchronisiert.`
+        );
+      }
+      onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Synchronisation fehlgeschlagen.');
+    } finally {
+      setRunningSourceId(null);
+    }
+  }
+
+  async function handleToggleSourceEnabled(src: CalendarSyncSource) {
+    setError(null);
+    try {
+      const res = await apiRequest<{ source: CalendarSyncSource | null }>(
+        `/api/v1/calendar/sync/sources/${src.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ enabled: !src.enabled }),
+        }
+      );
+      if (res.source) {
+        setSyncSources((prev) => prev.map((s) => (s.id === src.id ? res.source! : s)));
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Status konnte nicht geändert werden.');
+    }
+  }
+
+  async function handleDeleteSource(src: CalendarSyncSource) {
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/v1/calendar/sync/sources/${src.id}`, { method: 'DELETE' });
+      setSyncSources((prev) => prev.filter((s) => s.id !== src.id));
+      setNotice(`Kalenderquelle „${src.name}“ und zugehörige externe Termine wurden entfernt.`);
+      onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Kalenderquelle konnte nicht gelöscht werden.');
+    }
+  }
+
+  async function copyToClipboard(text: string, fieldKey: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedField(fieldKey);
+      setTimeout(() => setCopiedField((cur) => (cur === fieldKey ? null : cur)), 2000);
+    } catch {
+      setError('Kopieren in die Zwischenablage nicht möglich.');
+    }
+  }
+
+  const resolvedBaseUrl =
+    feedSettings?.publicBaseUrl ||
+    (typeof window !== 'undefined' ? window.location.origin : '');
+  const fullHttpsFeedUrl = freshFeedPath ? `${resolvedBaseUrl}${freshFeedPath}` : null;
+  const fullWebcalFeedUrl = fullHttpsFeedUrl
+    ? fullHttpsFeedUrl.replace(/^https:\/\//i, 'webcals://').replace(/^http:\/\//i, 'webcal://')
+    : null;
+
+  const todayIso = today.toISOString().slice(0, 10);
+
+  return (
+    <div className="space-y-6">
+      <input
+        ref={icsInputRef}
+        type="file"
+        accept=".ics,text/calendar"
+        className="hidden"
+        onChange={(e) => void handleImportIcsFile(e)}
+      />
+
+      {error && (
+        <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-sm text-red-700 dark:text-red-300 flex items-start justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="text-red-500 hover:text-red-700 cursor-pointer shrink-0"
+            aria-label="Meldung schließen"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {notice && (
+        <div className="p-3 rounded-lg bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-900 text-sm text-teal-800 dark:text-teal-200 flex items-start justify-between gap-3">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="text-teal-600 hover:text-teal-800 cursor-pointer shrink-0"
+            aria-label="Hinweis schließen"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Collapsible ICS Export / Feed & External Calendar Sync Drawer */}
+      {showSyncPanel && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-950/40">
+            <div className="flex items-center gap-1 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-lg p-1">
+              <button
+                type="button"
+                onClick={() => setSyncTab('external')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  syncTab === 'external'
+                    ? 'bg-teal-700 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Globe className="w-3.5 h-3.5" />
+                Externe Kalender synchronisieren ({syncSources.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setSyncTab('export_feed')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  syncTab === 'export_feed'
+                    ? 'bg-teal-700 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                ICS-Export &amp; Abo-Feed
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowSyncPanel(false)}
+              className="p-1.5 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+              aria-label="Synchronisationsbereich schließen"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {syncTab === 'external' ? (
+            <div className="p-5 grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Connected External Sources */}
+              <div className="lg:col-span-7 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Verbundene externe Kalender
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Synchronisieren Sie Google Kalender, Apple iCloud, Nextcloud, Outlook oder
+                      CalDAV-Server mit Ihrem lokalen Archivium-Kalender.
+                    </p>
+                  </div>
+                  {canWrite && syncSources.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={runningSourceId !== null}
+                      onClick={() => void handleRunAllSyncs()}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${runningSourceId === 'all' ? 'animate-spin' : ''}`}
+                      />
+                      Alle synchronisieren
+                    </button>
+                  )}
+                </div>
+
+                {syncLoading ? (
+                  <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
+                    Lade Kalenderquellen…
+                  </div>
+                ) : syncSources.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
+                    Noch kein externer Kalender verbunden. Fügen Sie rechts eine ICS-/Webcal-URL
+                    oder einen CalDAV-Kalender hinzu.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                    {syncSources.map((src) => {
+                      const colorMeta = getSourceColorMeta(src.color);
+                      const isRunning = runningSourceId === src.id || runningSourceId === 'all';
+                      return (
+                        <div key={src.id} className="p-3.5 bg-white dark:bg-slate-900 space-y-2">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`w-2.5 h-2.5 rounded-sm shrink-0 ${colorMeta.swatchClass}`}
+                                />
+                                <span className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                                  {src.name}
+                                </span>
+                                {!src.enabled && (
+                                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                    (Pausiert)
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-slate-500 dark:text-slate-400">
+                                {formatDirectionLabel(src.sync_direction, src.source_type)} ·{' '}
+                                {formatSyncInterval(src.auto_sync_minutes)}
+                                {src.last_event_count > 0 && ` · ${src.last_event_count} Termine`}
+                              </p>
+                              <p className="text-[11px] font-mono text-slate-400 dark:text-slate-500 truncate">
+                                {src.url}
+                              </p>
+                            </div>
+
+                            {canWrite && (
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={isRunning}
+                                  onClick={() => void handleRunSourceSync(src.id)}
+                                  className="px-2.5 py-1 text-xs font-medium text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800 hover:bg-teal-50 dark:hover:bg-teal-950/50 rounded-md flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                >
+                                  <RefreshCw
+                                    className={`w-3 h-3 ${isRunning ? 'animate-spin' : ''}`}
+                                  />
+                                  Sync
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleToggleSourceEnabled(src)}
+                                  className="px-2 py-1 text-xs text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                                >
+                                  {src.enabled ? 'Pause' : 'Aktiv'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteSource(src)}
+                                  className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-md cursor-pointer"
+                                  aria-label="Kalenderquelle entfernen"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] pt-1 border-t border-slate-100 dark:border-slate-800/80">
+                            <span
+                              className={
+                                src.last_sync_status === 'error'
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : src.last_sync_status === 'ok'
+                                    ? 'text-teal-700 dark:text-teal-400'
+                                    : 'text-slate-500'
+                              }
+                            >
+                              {src.last_sync_message || 'Noch nicht synchronisiert'}
+                            </span>
+                            {src.last_synced_at && (
+                              <span className="font-mono text-slate-400">
+                                Stand: {formatDateTimeDe(src.last_synced_at)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Add External Sync Source Form */}
+              <div className="lg:col-span-5">
+                {canWrite ? (
+                  <form
+                    onSubmit={handleAddSyncSource}
+                    className="p-4 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-3"
+                  >
+                    <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+                      Externen Kalender verbinden
+                    </h4>
+
+                    <div>
+                      <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                        Bezeichnung
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={srcName}
+                        onChange={(e) => setSrcName(e.target.value)}
+                        placeholder="z.B. Nextcloud Büro oder Google Kalender"
+                        className="w-full px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                          Protokoll / Typ
+                        </label>
+                        <select
+                          value={srcType}
+                          onChange={(e) => setSrcType(e.target.value as 'ics_url' | 'caldav')}
+                          className="w-full px-2.5 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                        >
+                          <option value="ics_url">ICS / Webcal-URL</option>
+                          <option value="caldav">CalDAV (Nextcloud / iCloud)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                          Auto-Sync Intervall
+                        </label>
+                        <select
+                          value={srcInterval}
+                          onChange={(e) => setSrcInterval(Number(e.target.value))}
+                          className="w-full px-2.5 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                        >
+                          <option value={0}>Nur manuell</option>
+                          <option value={15}>Alle 15 Minuten</option>
+                          <option value={60}>Stündlich</option>
+                          <option value={360}>Alle 6 Stunden</option>
+                          <option value={1440}>Täglich</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {srcType === 'caldav' && (
+                      <div>
+                        <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                          Synchronisationsrichtung
+                        </label>
+                        <select
+                          value={srcDirection}
+                          onChange={(e) =>
+                            setSrcDirection(e.target.value as 'pull' | 'push' | 'bidirectional')
+                          }
+                          className="w-full px-2.5 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                        >
+                          <option value="bidirectional">Bidirektional (Lokal ↔ Extern)</option>
+                          <option value="pull">Nur abrufen (Extern → Lokal)</option>
+                          <option value="push">Nur senden (Lokal → Extern)</option>
+                        </select>
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                        {srcType === 'caldav' ? 'CalDAV-Kalender-URL' : 'ICS / Webcal-URL'}
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={srcUrl}
+                        onChange={(e) => setSrcUrl(e.target.value)}
+                        placeholder={
+                          srcType === 'caldav'
+                            ? 'https://cloud.firma.de/remote.php/dav/calendars/user/personal/'
+                            : 'https://.../calendar.ics oder webcal://...'
+                        }
+                        className="w-full px-3 py-1.5 text-sm font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                          Benutzername (optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={srcUsername}
+                          onChange={(e) => setSrcUsername(e.target.value)}
+                          placeholder="CalDAV / Basic-Auth User"
+                          className="w-full px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                          App-Passwort (Laufzeit)
+                        </label>
+                        <input
+                          type="password"
+                          value={srcPassword}
+                          onChange={(e) => setSrcPassword(e.target.value)}
+                          placeholder={
+                            envCaldavConfigured ? 'Über CALDAV_PASSWORD aktiv' : 'Optional (nur RAM)'
+                          }
+                          className="w-full px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                        />
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Passwörter werden niemals in der Datenbank gespeichert (nur im Arbeitsspeicher
+                      oder serverseitig via <span className="font-mono">CALDAV_PASSWORD</span>).
+                    </p>
+
+                    <div className="flex items-center justify-between pt-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs text-slate-500 dark:text-slate-400 mr-1">
+                          Farbe:
+                        </span>
+                        {SOURCE_COLOR_OPTIONS.map((c) => (
+                          <button
+                            key={c.hex}
+                            type="button"
+                            onClick={() => setSrcColor(c.hex)}
+                            aria-label={c.label}
+                            className={`w-5 h-5 rounded-md ${c.swatchClass} cursor-pointer ${
+                              srcColor === c.hex
+                                ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white dark:ring-offset-slate-900'
+                                : 'opacity-70 hover:opacity-100'
+                            }`}
+                          />
+                        ))}
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={addingSource}
+                        className="px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer disabled:opacity-50"
+                      >
+                        {addingSource ? 'Verbindet…' : 'Verbinden & Sync'}
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+                    Zum Hinzufügen oder Synchronisieren externer Kalender benötigen Sie die
+                    Berechtigung „Kalendertermine verwalten“.
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="p-5 grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Direct ICS File Export & Import */}
+              <div className="lg:col-span-5 space-y-4">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Kalender als .ics-Datei exportieren
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    RFC-5545-konforme iCalendar-Datei inklusive Erinnerungen und verknüpften
+                    Dokumenten-Referenzen für Apple Kalender, Outlook, Google &amp; Thunderbird.
+                  </p>
+                </div>
+
+                <div className="space-y-2 p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={exportIncludePending}
+                      onChange={(e) => setExportIncludePending(e.target.checked)}
+                      className="rounded border-slate-300 text-teal-700"
+                    />
+                    Unbestätigte KI-Terminvorschläge einschließen
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={exportIncludeExternal}
+                      onChange={(e) => setExportIncludeExternal(e.target.checked)}
+                      className="rounded border-slate-300 text-teal-700"
+                    />
+                    Synchronisierte externe Termine einschließen
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={exporting}
+                    onClick={() => void handleExportIcs()}
+                    className="px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {exporting ? 'Exportiert…' : 'archivium-kalender.ics herunterladen'}
+                  </button>
+
+                  {canWrite && (
+                    <button
+                      type="button"
+                      disabled={importing}
+                      onClick={() => icsInputRef.current?.click()}
+                      className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      {importing ? 'Importiert…' : '.ics-Datei importieren'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Live ICS Subscription Feed */}
+              <div className="lg:col-span-7 space-y-4 lg:border-l lg:border-slate-200 lg:dark:border-slate-800 lg:pl-6">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Live-Abo-Feed (Lokal → Externe Kalender-Apps)
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Abonnieren Sie Ihren Archivium-Kalender direkt in Apple Kalender, Google
+                      Kalender, Outlook oder Nextcloud. Neue Fristen erscheinen automatisch.
+                    </p>
+                  </div>
+                </div>
+
+                {!feedSettings?.active ? (
+                  <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <p className="text-xs text-slate-600 dark:text-slate-400">
+                      Kein aktiver Abo-Link vorhanden. Erzeugen Sie einen persönlichen, jederzeit
+                      widerrufbaren Token-Link.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={feedBusy}
+                      onClick={() => void handleGenerateFeedToken()}
+                      className="px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg whitespace-nowrap cursor-pointer disabled:opacity-50"
+                    >
+                      Abo-Link erzeugen
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-3 p-4 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-teal-700 dark:text-teal-400">
+                        Persönlicher ICS-Abo-Feed aktiv
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500">
+                        {feedSettings.lastAccessedAt
+                          ? `Zuletzt abgerufen: ${formatDateTimeDe(feedSettings.lastAccessedAt)}`
+                          : 'Noch nicht extern abgerufen'}
+                      </span>
+                    </div>
+
+                    {fullHttpsFeedUrl ? (
+                      <div className="space-y-2">
+                        <div className="space-y-1">
+                          <span className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                            HTTPS-Abo-URL (Google Kalender, Nextcloud, Outlook Web):
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              readOnly
+                              value={fullHttpsFeedUrl}
+                              className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-800 dark:text-slate-200"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void copyToClipboard(fullHttpsFeedUrl, 'https')}
+                              className="px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md flex items-center gap-1 cursor-pointer"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                              {copiedField === 'https' ? 'Kopiert' : 'Kopieren'}
+                            </button>
+                          </div>
+                        </div>
+
+                        {fullWebcalFeedUrl && (
+                          <div className="space-y-1">
+                            <span className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                              Webcal-URL (Apple Kalender / macOS / iOS / Thunderbird):
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                readOnly
+                                value={fullWebcalFeedUrl}
+                                className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-800 dark:text-slate-200"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void copyToClipboard(fullWebcalFeedUrl, 'webcal')}
+                                className="px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md flex items-center gap-1 cursor-pointer"
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                                {copiedField === 'webcal' ? 'Kopiert' : 'Kopieren'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                          Hinweis: Der vollständige Token wird aus Sicherheitsgründen nur einmalig
+                          angezeigt (serverseitig wird nur ein kryptografischer Hash gespeichert).
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Der aktuelle Token ist sicher gehasht hinterlegt. Falls Sie die URL erneut
+                        benötigen, können Sie jederzeit einen neuen Link erzeugen (der alte wird
+                        dabei ungültig).
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-4 pt-1">
+                      <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          disabled={feedBusy}
+                          checked={feedSettings.includePending}
+                          onChange={(e) =>
+                            void handleUpdateFeedOptions({ includePending: e.target.checked })
+                          }
+                          className="rounded border-slate-300 text-teal-700"
+                        />
+                        KI-Vorschläge im Feed
+                      </label>
+                      <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          disabled={feedBusy}
+                          checked={feedSettings.includeExternal}
+                          onChange={(e) =>
+                            void handleUpdateFeedOptions({ includeExternal: e.target.checked })
+                          }
+                          className="rounded border-slate-300 text-teal-700"
+                        />
+                        Externe Termine im Feed
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                      <button
+                        type="button"
+                        disabled={feedBusy}
+                        onClick={() => void handleGenerateFeedToken()}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                        Neuen Link erzeugen
+                      </button>
+                      <button
+                        type="button"
+                        disabled={feedBusy}
+                        onClick={() => void handleRevokeFeedToken()}
+                        className="px-3 py-1.5 text-xs font-medium text-red-700 dark:text-red-400 border border-red-200 dark:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-md cursor-pointer disabled:opacity-50"
+                      >
+                        Abo-Link widerrufen
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* AI Proposed Events Review Bar */}
+      {pendingAiEvents.length > 0 && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                KI-Terminvorschläge aus Dokumenten ({pendingAiEvents.length})
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Automatisch aus Fristen, Rechnungen und Verträgen erkannt — bitte bestätigen oder
+                verwerfen.
+              </p>
+            </div>
+          </div>
+          <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            {pendingAiEvents.map((ev) => (
+              <div
+                key={ev.id}
+                className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                    {ev.title}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <span className="font-mono tabular-nums text-amber-700 dark:text-amber-400 font-medium">
+                      {formatDateDe(ev.event_date)} {ev.event_time || ''}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{ev.category}</span>
+                    {ev.document_id && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <button
+                          type="button"
+                          onClick={() => onSelectDocument(ev.document_id!)}
+                          className="text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                        >
+                          {ev.document_asn} ({ev.document_title})
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+                {canWrite && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleUpdateStatus(ev.id, 'confirmed')}
+                      className="px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      Übernehmen
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleUpdateStatus(ev.id, 'dismissed')}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      Verwerfen
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        {/* Monthly Calendar */}
+        <div className="xl:col-span-8 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {MONTHS[viewMonth]} {viewYear}
+              </h2>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={prevMonth}
+                  className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                  aria-label="Vorheriger Monat"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewYear(today.getFullYear());
+                    setViewMonth(today.getMonth());
+                  }}
+                  className="px-2.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                >
+                  Heute
+                </button>
+                <button
+                  type="button"
+                  onClick={nextMonth}
+                  className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                  aria-label="Nächster Monat"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {hasExternalEvents && (
+                <select
+                  aria-label="Terminquelle filtern"
+                  value={sourceFilter}
+                  onChange={(e) =>
+                    setSourceFilter(e.target.value as 'all' | 'local' | 'external')
+                  }
+                  className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-300"
+                >
+                  <option value="all">Alle Quellen</option>
+                  <option value="local">Nur lokal</option>
+                  <option value="external">Nur extern</option>
+                </select>
+              )}
+
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={() => void handleExportIcs()}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                title="Kalender als .ics-Datei exportieren"
+              >
+                <Download className="w-3.5 h-3.5" />
+                .ics Export
+              </button>
+
+              {canWrite && (
+                <button
+                  type="button"
+                  disabled={importing}
+                  onClick={() => icsInputRef.current?.click()}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  title="Termine aus .ics-Datei importieren"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  .ics Import
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowSyncPanel((v) => !v)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer border ${
+                  showSyncPanel
+                    ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                    : 'text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Sync &amp; Abo{syncSources.length > 0 ? ` (${syncSources.length})` : ''}
+              </button>
+
+              {canWrite && (
+                <button
+                  type="button"
+                  onClick={() => setShowCreate((v) => !v)}
+                  className="px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Termin eintragen
+                </button>
+              )}
+            </div>
+          </div>
+
+          {showCreate && (
+            <form
+              onSubmit={handleCreate}
+              className="p-5 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-6 gap-3"
+            >
+              <div className="sm:col-span-3">
+                <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  Titel
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="z.B. Steuerberater-Abgabe Q4"
+                  className="w-full px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  Datum
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={eventDate}
+                  onChange={(e) => setEventDate(e.target.value)}
+                  className="w-full px-3 py-1.5 text-sm font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                />
+              </div>
+              <div className="sm:col-span-1">
+                <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  Uhrzeit
+                </label>
+                <input
+                  type="time"
+                  value={eventTime}
+                  onChange={(e) => setEventTime(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-sm font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  Kategorie
+                </label>
+                <select
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value)}
+                  className="w-full px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                >
+                  <option value="Zahlungsfrist">Zahlungsfrist</option>
+                  <option value="Kündigungsfrist">Kündigungsfrist</option>
+                  <option value="Behördenfrist">Behördenfrist</option>
+                  <option value="Termin">Termin</option>
+                  <option value="Wiedervorlage">Wiedervorlage</option>
+                </select>
+              </div>
+              <div className="sm:col-span-4">
+                <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  Verknüpftes Dokument (optional)
+                </label>
+                <select
+                  value={documentId}
+                  onChange={(e) => setDocumentId(e.target.value)}
+                  className="w-full px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                >
+                  <option value="">Kein Dokument verknüpft</option>
+                  {documents.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.archive_serial_number} — {d.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="sm:col-span-6">
+                <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  Notiz / Beschreibung (optional)
+                </label>
+                <input
+                  type="text"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Optionale Details für den Termin & ICS-Export"
+                  className="w-full px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                />
+              </div>
+              <div className="sm:col-span-6 flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowCreate(false)}
+                  className="px-3 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:underline cursor-pointer"
+                >
+                  Abbrechen
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-4 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                >
+                  {saving ? 'Speichert…' : 'Speichern'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="grid grid-cols-7 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60">
+            {WEEKDAYS.map((wd) => (
+              <div
+                key={wd}
+                className="py-2 px-2 text-center text-xs font-medium text-slate-500 dark:text-slate-400"
+              >
+                {wd}
+              </div>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-7 divide-x divide-y divide-slate-200 dark:divide-slate-800">
+            {calendarCells.map((cell, idx) => {
+              const dayEvents = cell.iso ? eventsByDate.get(cell.iso) || [] : [];
+              const isToday = cell.iso === todayIso;
+              return (
+                <div
+                  key={idx}
+                  className={`min-h-[96px] p-2 ${
+                    cell.day === null
+                      ? 'bg-slate-50/50 dark:bg-slate-950/30'
+                      : 'bg-white dark:bg-slate-900'
+                  }`}
+                >
+                  {cell.day !== null && (
+                    <>
+                      <div className="flex items-center justify-between mb-1">
+                        <span
+                          className={`text-xs font-mono tabular-nums ${
+                            isToday
+                              ? 'font-bold text-teal-700 dark:text-teal-400 underline underline-offset-4'
+                              : 'text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          {cell.day}
+                        </span>
+                      </div>
+                      <div className="space-y-1">
+                        {dayEvents.map((ev) => {
+                          const isExternal =
+                            ev.sync_source_id !== null && ev.sync_source_id !== undefined;
+                          const extStyle = isExternal
+                            ? getSourceColorMeta(ev.sync_source_color).cellClass
+                            : ev.status === 'pending_review'
+                              ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200 border border-amber-200 dark:border-amber-800'
+                              : 'bg-teal-50 dark:bg-teal-950/50 text-teal-900 dark:text-teal-200 border border-teal-200/80 dark:border-teal-800';
+                          return (
+                            <button
+                              key={ev.id}
+                              type="button"
+                              onClick={() => {
+                                if (ev.document_id) onSelectDocument(ev.document_id);
+                              }}
+                              className={`w-full text-left px-1.5 py-1 rounded text-[11px] leading-tight truncate block transition-colors ${extStyle} ${
+                                ev.document_id ? 'cursor-pointer hover:opacity-80' : 'cursor-default'
+                              }`}
+                              title={
+                                isExternal && ev.external_source_name
+                                  ? `${ev.title} (${ev.external_source_name})`
+                                  : ev.title
+                              }
+                            >
+                              {ev.title}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Upcoming Agenda List */}
+        <div className="xl:col-span-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Anstehende Fristen &amp; Termine ({activeEvents.length})
+            </h3>
+            {canWrite && syncSources.length > 0 && (
+              <button
+                type="button"
+                disabled={runningSourceId !== null}
+                onClick={() => void handleRunAllSyncs()}
+                className="p-1.5 text-slate-500 hover:text-teal-700 dark:hover:text-teal-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer disabled:opacity-50"
+                title="Externe Kalender jetzt synchronisieren"
+                aria-label="Externe Kalender jetzt synchronisieren"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${runningSourceId !== null ? 'animate-spin' : ''}`}
+                />
+              </button>
+            )}
+          </div>
+          {activeEvents.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-500">
+              Keine anstehenden Termine im Kalender eingetragen.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+              {activeEvents.map((ev) => {
+                const isExternal =
+                  ev.sync_source_id !== null && ev.sync_source_id !== undefined;
+                const extColor = isExternal ? getSourceColorMeta(ev.sync_source_color) : null;
+                return (
+                  <div key={ev.id} className="p-4 space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2 min-w-0">
+                        {extColor && (
+                          <span
+                            className={`w-2 h-2 rounded-sm mt-1.5 shrink-0 ${extColor.swatchClass}`}
+                            title={ev.external_source_name || 'Externer Kalender'}
+                          />
+                        )}
+                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100 leading-snug">
+                          {ev.title}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleExportIcs(ev.id)}
+                          className="text-slate-400 hover:text-teal-700 dark:hover:text-teal-400 p-0.5 cursor-pointer"
+                          title="Diesen Termin als .ics herunterladen"
+                          aria-label="Termin als .ics exportieren"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </button>
+                        {canWrite && !isExternal && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDelete(ev.id)}
+                            className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 p-0.5 cursor-pointer"
+                            aria-label="Termin löschen"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                        {formatDateDe(ev.event_date)} {ev.event_time || ''}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{ev.category}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {isExternal
+                          ? `Extern: ${ev.external_source_name || 'Sync'}`
+                          : ev.ai_extracted
+                            ? 'KI-erkannt'
+                            : 'Lokal'}
+                      </span>
+                    </div>
+                    {ev.description && (
+                      <p className="text-xs text-slate-600 dark:text-slate-400 whitespace-pre-line">
+                        {ev.description}
+                      </p>
+                    )}
+                    {ev.document_id && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectDocument(ev.document_id!)}
+                        className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                      >
+                        Dokument öffnen: {ev.document_asn}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,756 @@
+import type { DbAdapter, DbDriver } from '../db/adapter.ts';
+import {
+  getDatabasePublicStatus,
+  getDbEnvLocks,
+  isEnvVarSet,
+  loadPersistedDbConfig,
+  resolveSafeSqlitePath,
+  savePersistedDbConfig,
+  setRuntimeMariaDbPassword,
+  switchActiveDatabase,
+  validateMariaDbConfig,
+} from '../db/adapter.ts';
+import { assertSafeExternalUrl } from './security.ts';
+
+export type SystemVarCategory = 'app' | 'database' | 'ai_ocr' | 'secrets';
+export type SystemVarInputType =
+  | 'text'
+  | 'url'
+  | 'number'
+  | 'boolean'
+  | 'select'
+  | 'runtime_secret'
+  | 'server_secret_only';
+
+export type SystemVarSource = 'env' | 'system' | 'default' | 'unset';
+
+export interface SystemVariableEntry {
+  key: string;
+  label: string;
+  description: string;
+  category: SystemVarCategory;
+  inputType: SystemVarInputType;
+  options?: string[];
+  /** Effective value (empty string for secrets — secrets are NEVER returned to the browser) */
+  value: string;
+  /** True for secret fields when a value is configured (via ENV or runtime RAM) */
+  isSet: boolean;
+  source: SystemVarSource;
+  lockedByEnv: boolean;
+  readOnly: boolean;
+  readOnlyReason: string | null;
+  defaultValue: string;
+  placeholder?: string;
+}
+
+export type AppSettingEnvKey =
+  | 'APP_URL'
+  | 'OPENAI_API_BASE_URL'
+  | 'OPENAI_LLM_MODEL'
+  | 'OPENAI_EMBEDDING_MODEL'
+  | 'OLLAMA_API_BASE_URL'
+  | 'OLLAMA_LLM_MODEL'
+  | 'OLLAMA_EMBEDDING_MODEL'
+  | 'OCR_LANGUAGE';
+
+const APP_SETTING_KEY_MAP: Record<AppSettingEnvKey, { dbKey: string; defaultValue: string }> = {
+  APP_URL: { dbKey: 'app_url', defaultValue: '' },
+  OPENAI_API_BASE_URL: { dbKey: 'openai_api_base_url', defaultValue: '' },
+  OPENAI_LLM_MODEL: { dbKey: 'openai_llm_model', defaultValue: 'gpt-4o-mini' },
+  OPENAI_EMBEDDING_MODEL: { dbKey: 'openai_embedding_model', defaultValue: 'text-embedding-3-small' },
+  OLLAMA_API_BASE_URL: { dbKey: 'ollama_api_base_url', defaultValue: '' },
+  OLLAMA_LLM_MODEL: { dbKey: 'ollama_llm_model', defaultValue: 'llama3.2' },
+  OLLAMA_EMBEDDING_MODEL: { dbKey: 'ollama_embedding_model', defaultValue: 'nomic-embed-text' },
+  OCR_LANGUAGE: { dbKey: 'ocr_language', defaultValue: 'deu+eng' },
+};
+
+const SERVER_SECRET_ONLY_KEYS = new Set([
+  'OPENAI_API_KEY',
+  'OLLAMA_API_KEY',
+  'SSO_CLIENT_SECRET',
+  'ADMIN_INITIAL_PASSWORD',
+  'CALDAV_PASSWORD',
+  'IMAP_PASSWORD',
+]);
+
+export function resolveEffectiveAppSetting(
+  envKey: AppSettingEnvKey,
+  settings: Record<string, string>
+): { value: string; source: SystemVarSource; lockedByEnv: boolean } {
+  const meta = APP_SETTING_KEY_MAP[envKey];
+  if (isEnvVarSet(envKey)) {
+    return {
+      value: process.env[envKey]!.trim(),
+      source: 'env',
+      lockedByEnv: true,
+    };
+  }
+  const dbVal = (settings[meta.dbKey] || '').trim();
+  if (dbVal.length > 0) {
+    return {
+      value: dbVal,
+      source: 'system',
+      lockedByEnv: false,
+    };
+  }
+  return {
+    value: meta.defaultValue,
+    source: meta.defaultValue ? 'default' : 'unset',
+    lockedByEnv: false,
+  };
+}
+
+export function getAllEnvLocks(): Record<string, boolean> {
+  const dbLocks = getDbEnvLocks();
+  return {
+    APP_URL: isEnvVarSet('APP_URL'),
+    ...dbLocks,
+    OPENAI_API_BASE_URL: isEnvVarSet('OPENAI_API_BASE_URL'),
+    OPENAI_LLM_MODEL: isEnvVarSet('OPENAI_LLM_MODEL'),
+    OPENAI_EMBEDDING_MODEL: isEnvVarSet('OPENAI_EMBEDDING_MODEL'),
+    OLLAMA_API_BASE_URL: isEnvVarSet('OLLAMA_API_BASE_URL'),
+    OLLAMA_LLM_MODEL: isEnvVarSet('OLLAMA_LLM_MODEL'),
+    OLLAMA_EMBEDDING_MODEL: isEnvVarSet('OLLAMA_EMBEDDING_MODEL'),
+    OCR_LANGUAGE: isEnvVarSet('OCR_LANGUAGE'),
+    OPENAI_API_KEY: isEnvVarSet('OPENAI_API_KEY'),
+    OLLAMA_API_KEY: isEnvVarSet('OLLAMA_API_KEY'),
+    SSO_CLIENT_SECRET: isEnvVarSet('SSO_CLIENT_SECRET'),
+    ADMIN_INITIAL_PASSWORD: isEnvVarSet('ADMIN_INITIAL_PASSWORD'),
+  };
+}
+
+async function getSettingMapRaw(db: DbAdapter): Promise<Record<string, string>> {
+  const rows = await db.query<{ key: string; value: string }>('SELECT key, value FROM app_settings');
+  const map: Record<string, string> = {};
+  for (const r of rows) {
+    map[r.key] = r.value;
+  }
+  return map;
+}
+
+async function upsertAppSetting(db: DbAdapter, key: string, value: string): Promise<void> {
+  const existing = await db.get<{ key: string }>('SELECT key FROM app_settings WHERE key = ?', [key]);
+  if (existing) {
+    await db.run('UPDATE app_settings SET value = ? WHERE key = ?', [value, key]);
+  } else {
+    await db.run('INSERT INTO app_settings (key, value) VALUES (?, ?)', [key, value]);
+  }
+}
+
+export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemVariableEntry[]> {
+  const settings = await getSettingMapRaw(db);
+  const dbStatus = getDatabasePublicStatus();
+  const dbLocks = dbStatus.envLocks;
+
+  const appUrl = resolveEffectiveAppSetting('APP_URL', settings);
+  const openaiBase = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings);
+  const openaiLlm = resolveEffectiveAppSetting('OPENAI_LLM_MODEL', settings);
+  const openaiEmbed = resolveEffectiveAppSetting('OPENAI_EMBEDDING_MODEL', settings);
+  const ollamaBase = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings);
+  const ollamaLlm = resolveEffectiveAppSetting('OLLAMA_LLM_MODEL', settings);
+  const ollamaEmbed = resolveEffectiveAppSetting('OLLAMA_EMBEDDING_MODEL', settings);
+  const ocrLang = resolveEffectiveAppSetting('OCR_LANGUAGE', settings);
+
+  const envLockReason = 'Über Server-Umgebungsvariable (ENV) vorgegeben — schreibgeschützt.';
+  const secretOnlyReason =
+    'API-Schlüssel und Server-Secrets werden aus Sicherheitsgründen ausschließlich über Server-Umgebungsvariablen (Secrets / .env) verwaltet.';
+
+  const entries: SystemVariableEntry[] = [
+    // --- Anwendung ---
+    {
+      key: 'APP_URL',
+      label: 'Öffentliche Anwendungs-URL',
+      description: 'Basis-URL dieser Archivium-Instanz für OIDC-/SSO-Callbacks und Weiterleitungen.',
+      category: 'app',
+      inputType: 'url',
+      value: appUrl.value,
+      isSet: Boolean(appUrl.value),
+      source: appUrl.source,
+      lockedByEnv: appUrl.lockedByEnv,
+      readOnly: appUrl.lockedByEnv,
+      readOnlyReason: appUrl.lockedByEnv ? envLockReason : null,
+      defaultValue: '',
+      placeholder: 'https://archiv.firma.de',
+    },
+
+    // --- Datenbank ---
+    {
+      key: 'DB_DRIVER',
+      label: 'Aktiver Datenbank-Treiber',
+      description: 'Bestimmt, ob Archivium mit lokalem SQLite oder einem MariaDB-Server arbeitet.',
+      category: 'database',
+      inputType: 'select',
+      options: ['sqlite', 'mariadb'],
+      value: dbStatus.activeDriver,
+      isSet: true,
+      source: dbLocks.DB_DRIVER ? 'env' : 'system',
+      lockedByEnv: dbLocks.DB_DRIVER,
+      readOnly: dbLocks.DB_DRIVER,
+      readOnlyReason: dbLocks.DB_DRIVER ? envLockReason : null,
+      defaultValue: 'sqlite',
+    },
+    {
+      key: 'SQLITE_PATH',
+      label: 'SQLite-Dateiname',
+      description: 'Dateiname der lokalen SQLite-Datenbank innerhalb von ./data/ (z. B. archivium.db).',
+      category: 'database',
+      inputType: 'text',
+      value: dbStatus.sqliteFilename,
+      isSet: Boolean(dbStatus.sqliteFilename),
+      source: dbLocks.SQLITE_PATH
+        ? 'env'
+        : dbStatus.sqliteFilename === 'archivium.db'
+          ? 'default'
+          : 'system',
+      lockedByEnv: dbLocks.SQLITE_PATH,
+      readOnly: dbLocks.SQLITE_PATH,
+      readOnlyReason: dbLocks.SQLITE_PATH ? envLockReason : null,
+      defaultValue: 'archivium.db',
+      placeholder: 'archivium.db',
+    },
+    {
+      key: 'MARIADB_HOST',
+      label: 'MariaDB-Host / IP',
+      description: 'Hostname oder IP-Adresse des MariaDB-Datenbankservers.',
+      category: 'database',
+      inputType: 'text',
+      value: dbStatus.mariadb.host,
+      isSet: Boolean(dbStatus.mariadb.host),
+      source: dbLocks.MARIADB_HOST ? 'env' : dbStatus.mariadb.host ? 'system' : 'unset',
+      lockedByEnv: dbLocks.MARIADB_HOST,
+      readOnly: dbLocks.MARIADB_HOST,
+      readOnlyReason: dbLocks.MARIADB_HOST ? envLockReason : null,
+      defaultValue: '',
+      placeholder: '127.0.0.1',
+    },
+    {
+      key: 'MARIADB_PORT',
+      label: 'MariaDB-Port',
+      description: 'TCP-Port des MariaDB-Servers (Standard: 3306).',
+      category: 'database',
+      inputType: 'number',
+      value: String(dbStatus.mariadb.port),
+      isSet: true,
+      source: dbLocks.MARIADB_PORT
+        ? 'env'
+        : dbStatus.mariadb.port === 3306
+          ? 'default'
+          : 'system',
+      lockedByEnv: dbLocks.MARIADB_PORT,
+      readOnly: dbLocks.MARIADB_PORT,
+      readOnlyReason: dbLocks.MARIADB_PORT ? envLockReason : null,
+      defaultValue: '3306',
+      placeholder: '3306',
+    },
+    {
+      key: 'MARIADB_USER',
+      label: 'MariaDB-Benutzername',
+      description: 'Datenbankbenutzer für den Zugriff auf MariaDB.',
+      category: 'database',
+      inputType: 'text',
+      value: dbStatus.mariadb.user,
+      isSet: Boolean(dbStatus.mariadb.user),
+      source: dbLocks.MARIADB_USER ? 'env' : dbStatus.mariadb.user ? 'system' : 'unset',
+      lockedByEnv: dbLocks.MARIADB_USER,
+      readOnly: dbLocks.MARIADB_USER,
+      readOnlyReason: dbLocks.MARIADB_USER ? envLockReason : null,
+      defaultValue: '',
+      placeholder: 'archivium',
+    },
+    {
+      key: 'MARIADB_DATABASE',
+      label: 'MariaDB-Datenbankname',
+      description: 'Name des Schemas bzw. der Datenbank auf dem MariaDB-Server.',
+      category: 'database',
+      inputType: 'text',
+      value: dbStatus.mariadb.database,
+      isSet: Boolean(dbStatus.mariadb.database),
+      source: dbLocks.MARIADB_DATABASE
+        ? 'env'
+        : dbStatus.mariadb.database === 'archivium'
+          ? 'default'
+          : 'system',
+      lockedByEnv: dbLocks.MARIADB_DATABASE,
+      readOnly: dbLocks.MARIADB_DATABASE,
+      readOnlyReason: dbLocks.MARIADB_DATABASE ? envLockReason : null,
+      defaultValue: 'archivium',
+      placeholder: 'archivium',
+    },
+    {
+      key: 'MARIADB_SSL',
+      label: 'MariaDB TLS/SSL erzwingen',
+      description: 'Aktiviert verschlüsselte TLS-Verbindungen zum MariaDB-Server.',
+      category: 'database',
+      inputType: 'boolean',
+      value: dbStatus.mariadb.ssl ? 'true' : 'false',
+      isSet: true,
+      source: dbLocks.MARIADB_SSL ? 'env' : dbStatus.mariadb.ssl ? 'system' : 'default',
+      lockedByEnv: dbLocks.MARIADB_SSL,
+      readOnly: dbLocks.MARIADB_SSL,
+      readOnlyReason: dbLocks.MARIADB_SSL ? envLockReason : null,
+      defaultValue: 'false',
+    },
+    {
+      key: 'MARIADB_PASSWORD',
+      label: 'MariaDB-Passwort (Laufzeit / ENV)',
+      description:
+        'Wird bei Eingabe über das Webinterface ausschließlich im Arbeitsspeicher gehalten und niemals auf Festplatte gespeichert.',
+      category: 'database',
+      inputType: 'runtime_secret',
+      value: '',
+      isSet: dbStatus.mariadbPasswordSet,
+      source: dbLocks.MARIADB_PASSWORD
+        ? 'env'
+        : dbStatus.mariadbPasswordSet
+          ? 'system'
+          : 'unset',
+      lockedByEnv: dbLocks.MARIADB_PASSWORD,
+      readOnly: dbLocks.MARIADB_PASSWORD,
+      readOnlyReason: dbLocks.MARIADB_PASSWORD ? envLockReason : null,
+      defaultValue: '',
+      placeholder: dbStatus.mariadbPasswordSet ? '•••••••• (gesetzt)' : 'Passwort für Laufzeit setzen',
+    },
+
+    // --- KI & OCR ---
+    {
+      key: 'OPENAI_API_BASE_URL',
+      label: 'OpenAI-kompatible Endpunkt-URL',
+      description:
+        'Basis-URL für OpenAI, LiteLLM, vLLM oder einen erreichbaren OpenAI-kompatiblen API-Server (https://…).',
+      category: 'ai_ocr',
+      inputType: 'url',
+      value: openaiBase.value,
+      isSet: Boolean(openaiBase.value),
+      source: openaiBase.source,
+      lockedByEnv: openaiBase.lockedByEnv,
+      readOnly: openaiBase.lockedByEnv,
+      readOnlyReason: openaiBase.lockedByEnv ? envLockReason : null,
+      defaultValue: '',
+      placeholder: 'https://api.openai.com/v1',
+    },
+    {
+      key: 'OPENAI_LLM_MODEL',
+      label: 'OpenAI-kompatibles LLM-Modell',
+      description: 'Modellname für OCR-Prüfung, Kategorisierung, Kalender-Extraktion und KI-Suche.',
+      category: 'ai_ocr',
+      inputType: 'text',
+      value: openaiLlm.value,
+      isSet: Boolean(openaiLlm.value),
+      source: openaiLlm.source,
+      lockedByEnv: openaiLlm.lockedByEnv,
+      readOnly: openaiLlm.lockedByEnv,
+      readOnlyReason: openaiLlm.lockedByEnv ? envLockReason : null,
+      defaultValue: 'gpt-4o-mini',
+      placeholder: 'gpt-4o-mini',
+    },
+    {
+      key: 'OPENAI_EMBEDDING_MODEL',
+      label: 'OpenAI-kompatibles Embedding-Modell',
+      description: 'Modellname für die semantische Vektor-Suche über OpenAI-kompatible APIs.',
+      category: 'ai_ocr',
+      inputType: 'text',
+      value: openaiEmbed.value,
+      isSet: Boolean(openaiEmbed.value),
+      source: openaiEmbed.source,
+      lockedByEnv: openaiEmbed.lockedByEnv,
+      readOnly: openaiEmbed.lockedByEnv,
+      readOnlyReason: openaiEmbed.lockedByEnv ? envLockReason : null,
+      defaultValue: 'text-embedding-3-small',
+      placeholder: 'text-embedding-3-small',
+    },
+    {
+      key: 'OLLAMA_API_BASE_URL',
+      label: 'Ollama API Endpunkt-URL',
+      description:
+        'Basis-URL Ihres Ollama-Servers für native /api/chat- und /api/embed-Aufrufe (z. B. https://ollama.firma.de).',
+      category: 'ai_ocr',
+      inputType: 'url',
+      value: ollamaBase.value,
+      isSet: Boolean(ollamaBase.value),
+      source: ollamaBase.source,
+      lockedByEnv: ollamaBase.lockedByEnv,
+      readOnly: ollamaBase.lockedByEnv,
+      readOnlyReason: ollamaBase.lockedByEnv ? envLockReason : null,
+      defaultValue: '',
+      placeholder: 'https://ollama.firma.de',
+    },
+    {
+      key: 'OLLAMA_LLM_MODEL',
+      label: 'Ollama LLM-Modell',
+      description: 'Installiertes Ollama-Modell für OCR-Prüfung, Kategorisierung, Kalender & KI-Suche (z. B. llama3.2, qwen2.5, mistral).',
+      category: 'ai_ocr',
+      inputType: 'text',
+      value: ollamaLlm.value,
+      isSet: Boolean(ollamaLlm.value),
+      source: ollamaLlm.source,
+      lockedByEnv: ollamaLlm.lockedByEnv,
+      readOnly: ollamaLlm.lockedByEnv,
+      readOnlyReason: ollamaLlm.lockedByEnv ? envLockReason : null,
+      defaultValue: 'llama3.2',
+      placeholder: 'llama3.2',
+    },
+    {
+      key: 'OLLAMA_EMBEDDING_MODEL',
+      label: 'Ollama Embedding-Modell',
+      description: 'Installiertes Ollama-Embedding-Modell für semantische Vektorsuche (z. B. nomic-embed-text, mxbai-embed-large).',
+      category: 'ai_ocr',
+      inputType: 'text',
+      value: ollamaEmbed.value,
+      isSet: Boolean(ollamaEmbed.value),
+      source: ollamaEmbed.source,
+      lockedByEnv: ollamaEmbed.lockedByEnv,
+      readOnly: ollamaEmbed.lockedByEnv,
+      readOnlyReason: ollamaEmbed.lockedByEnv ? envLockReason : null,
+      defaultValue: 'nomic-embed-text',
+      placeholder: 'nomic-embed-text',
+    },
+    {
+      key: 'OCR_LANGUAGE',
+      label: 'OCR-Sprachpakete (Tesseract)',
+      description: 'Sprachcodes für die integrierte Texterkennung (z. B. deu+eng, deu, eng, fra).',
+      category: 'ai_ocr',
+      inputType: 'text',
+      value: ocrLang.value,
+      isSet: Boolean(ocrLang.value),
+      source: ocrLang.source,
+      lockedByEnv: ocrLang.lockedByEnv,
+      readOnly: ocrLang.lockedByEnv,
+      readOnlyReason: ocrLang.lockedByEnv ? envLockReason : null,
+      defaultValue: 'deu+eng',
+      placeholder: 'deu+eng',
+    },
+
+    // --- API-Schlüssel & Server-Secrets (immer nur serverseitig via ENV) ---
+    {
+      key: 'OPENAI_API_KEY',
+      label: 'OpenAI-kompatibler API-Schlüssel',
+      description: 'Bearer-Schlüssel für den konfigurierten OpenAI-kompatiblen Endpunkt.',
+      category: 'secrets',
+      inputType: 'server_secret_only',
+      value: '',
+      isSet: isEnvVarSet('OPENAI_API_KEY'),
+      source: isEnvVarSet('OPENAI_API_KEY') ? 'env' : 'unset',
+      lockedByEnv: isEnvVarSet('OPENAI_API_KEY'),
+      readOnly: true,
+      readOnlyReason: secretOnlyReason,
+      defaultValue: '',
+    },
+    {
+      key: 'OLLAMA_API_KEY',
+      label: 'Ollama API-Schlüssel (optional)',
+      description: 'Optionaler Bearer-Token, falls Ihr Ollama-Server über einen geschützten Reverse-Proxy erreichbar ist.',
+      category: 'secrets',
+      inputType: 'server_secret_only',
+      value: '',
+      isSet: isEnvVarSet('OLLAMA_API_KEY'),
+      source: isEnvVarSet('OLLAMA_API_KEY') ? 'env' : 'unset',
+      lockedByEnv: isEnvVarSet('OLLAMA_API_KEY'),
+      readOnly: true,
+      readOnlyReason: secretOnlyReason,
+      defaultValue: '',
+    },
+    {
+      key: 'SSO_CLIENT_SECRET',
+      label: 'OIDC / SSO Client-Secret',
+      description: 'Geheimer Client-Schlüssel für Single Sign-On (Keycloak, Authentik, Entra ID).',
+      category: 'secrets',
+      inputType: 'server_secret_only',
+      value: '',
+      isSet: isEnvVarSet('SSO_CLIENT_SECRET'),
+      source: isEnvVarSet('SSO_CLIENT_SECRET') ? 'env' : 'unset',
+      lockedByEnv: isEnvVarSet('SSO_CLIENT_SECRET'),
+      readOnly: true,
+      readOnlyReason: secretOnlyReason,
+      defaultValue: '',
+    },
+    {
+      key: 'ADMIN_INITIAL_PASSWORD',
+      label: 'Initiales Admin-Passwort (Ersteinrichtung)',
+      description: 'Optionaler Server-Override zum automatischen Anlegen des ersten Administrators bei leerer Datenbank.',
+      category: 'secrets',
+      inputType: 'server_secret_only',
+      value: '',
+      isSet: isEnvVarSet('ADMIN_INITIAL_PASSWORD'),
+      source: isEnvVarSet('ADMIN_INITIAL_PASSWORD') ? 'env' : 'unset',
+      lockedByEnv: isEnvVarSet('ADMIN_INITIAL_PASSWORD'),
+      readOnly: true,
+      readOnlyReason: secretOnlyReason,
+      defaultValue: '',
+    },
+    {
+      key: 'CALDAV_PASSWORD',
+      label: 'CalDAV-Passwort / App-Passwort (Kalender-Sync)',
+      description:
+        'Optionales globales Server-Passwort für CalDAV-Kalendersynchronisation (z. B. Nextcloud, Radicale, Baïkal).',
+      category: 'secrets',
+      inputType: 'server_secret_only',
+      value: '',
+      isSet: isEnvVarSet('CALDAV_PASSWORD'),
+      source: isEnvVarSet('CALDAV_PASSWORD') ? 'env' : 'unset',
+      lockedByEnv: isEnvVarSet('CALDAV_PASSWORD'),
+      readOnly: true,
+      readOnlyReason: secretOnlyReason,
+      defaultValue: '',
+    },
+    {
+      key: 'IMAP_PASSWORD',
+      label: 'IMAP-Passwort / App-Passwort (E-Mail-Abruf)',
+      description:
+        'Optionales globales Fallback-Passwort für IMAP-Postfächer über Server-Umgebungsvariablen (benutzerspezifische Passwörter werden im Arbeitsspeicher gehalten).',
+      category: 'secrets',
+      inputType: 'server_secret_only',
+      value: '',
+      isSet: isEnvVarSet('IMAP_PASSWORD'),
+      source: isEnvVarSet('IMAP_PASSWORD') ? 'env' : 'unset',
+      lockedByEnv: isEnvVarSet('IMAP_PASSWORD'),
+      readOnly: true,
+      readOnlyReason: secretOnlyReason,
+      defaultValue: '',
+    },
+  ];
+
+  return entries;
+}
+
+export async function updateSystemVariables(
+  db: DbAdapter,
+  updates: Record<string, string | boolean | number | null | undefined>
+): Promise<{
+  variables: SystemVariableEntry[];
+  skippedEnvLocked: string[];
+  dbSwitched: boolean;
+}> {
+  const skippedEnvLocked: string[] = [];
+  const dbLocks = getDbEnvLocks();
+  let dbSwitched = false;
+
+  // Reject any attempt to set server-secret-only API keys via HTTP
+  for (const key of Object.keys(updates)) {
+    if (SERVER_SECRET_ONLY_KEYS.has(key)) {
+      throw new Error(
+        `${key} ist ein API-Schlüssel/Server-Secret und kann aus Sicherheitsgründen ausschließlich über Server-Umgebungsvariablen konfiguriert werden.`
+      );
+    }
+  }
+
+  // 1. Validate & apply app_settings-backed variables
+  const appSettingKeys: AppSettingEnvKey[] = [
+    'APP_URL',
+    'OPENAI_API_BASE_URL',
+    'OPENAI_LLM_MODEL',
+    'OPENAI_EMBEDDING_MODEL',
+    'OLLAMA_API_BASE_URL',
+    'OLLAMA_LLM_MODEL',
+    'OLLAMA_EMBEDDING_MODEL',
+    'OCR_LANGUAGE',
+  ];
+
+  for (const envKey of appSettingKeys) {
+    if (!(envKey in updates)) continue;
+    const raw = updates[envKey];
+    if (raw === undefined) continue;
+
+    if (isEnvVarSet(envKey)) {
+      skippedEnvLocked.push(envKey);
+      continue;
+    }
+
+    const strVal = raw === null ? '' : String(raw).trim();
+
+    if (envKey === 'APP_URL' && strVal.length > 0) {
+      let parsed: URL;
+      try {
+        parsed = new URL(strVal);
+      } catch {
+        throw new Error('APP_URL muss eine gültige URL sein (z. B. https://archiv.firma.de).');
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('APP_URL erlaubt nur http:// oder https://.');
+      }
+      await upsertAppSetting(db, 'app_url', parsed.toString().replace(/\/+$/, ''));
+      continue;
+    }
+
+    if (
+      (envKey === 'OPENAI_API_BASE_URL' || envKey === 'OLLAMA_API_BASE_URL') &&
+      strVal.length > 0
+    ) {
+      assertSafeExternalUrl(strVal);
+      await upsertAppSetting(db, APP_SETTING_KEY_MAP[envKey].dbKey, strVal.replace(/\/+$/, ''));
+      continue;
+    }
+
+    if (envKey === 'OCR_LANGUAGE') {
+      const lang = strVal || 'deu+eng';
+      if (!/^[a-z]{3}(\+[a-z]{3}){0,4}$/.test(lang)) {
+        throw new Error('OCR_LANGUAGE muss gültige ISO-Sprachcodes enthalten (z. B. deu+eng oder deu).');
+      }
+      await upsertAppSetting(db, 'ocr_language', lang);
+      continue;
+    }
+
+    if (
+      envKey === 'OPENAI_LLM_MODEL' ||
+      envKey === 'OPENAI_EMBEDDING_MODEL' ||
+      envKey === 'OLLAMA_LLM_MODEL' ||
+      envKey === 'OLLAMA_EMBEDDING_MODEL'
+    ) {
+      if (strVal.length > 120) {
+        throw new Error(`${envKey} darf maximal 120 Zeichen lang sein.`);
+      }
+      await upsertAppSetting(db, APP_SETTING_KEY_MAP[envKey].dbKey, strVal);
+      continue;
+    }
+
+    // Empty value clears the override back to default
+    await upsertAppSetting(db, APP_SETTING_KEY_MAP[envKey].dbKey, strVal);
+  }
+
+  // 2. Validate & apply DB-config-backed variables
+  const dbKeys = [
+    'DB_DRIVER',
+    'SQLITE_PATH',
+    'MARIADB_HOST',
+    'MARIADB_PORT',
+    'MARIADB_USER',
+    'MARIADB_DATABASE',
+    'MARIADB_SSL',
+    'MARIADB_PASSWORD',
+  ] as const;
+
+  const hasDbUpdates = dbKeys.some((k) => k in updates && updates[k] !== undefined);
+  if (hasDbUpdates) {
+    const currentPersisted = loadPersistedDbConfig();
+    const nextCfg = {
+      activeDriver: currentPersisted.activeDriver,
+      sqliteFilename: currentPersisted.sqliteFilename,
+      mariadb: { ...currentPersisted.mariadb },
+    };
+
+    let desiredDriver: DbDriver | null = null;
+    let desiredSqliteChanged = false;
+    let runtimePwd: string | undefined;
+
+    if ('DB_DRIVER' in updates && updates.DB_DRIVER !== undefined) {
+      if (dbLocks.DB_DRIVER) {
+        skippedEnvLocked.push('DB_DRIVER');
+      } else {
+        const drv = String(updates.DB_DRIVER).trim().toLowerCase();
+        if (drv !== 'sqlite' && drv !== 'mariadb') {
+          throw new Error('DB_DRIVER muss entweder „sqlite“ oder „mariadb“ sein.');
+        }
+        desiredDriver = drv;
+      }
+    }
+
+    if ('SQLITE_PATH' in updates && updates.SQLITE_PATH !== undefined) {
+      if (dbLocks.SQLITE_PATH) {
+        skippedEnvLocked.push('SQLITE_PATH');
+      } else {
+        const safe = resolveSafeSqlitePath(String(updates.SQLITE_PATH || 'archivium.db'));
+        if (safe.filename !== nextCfg.sqliteFilename) {
+          nextCfg.sqliteFilename = safe.filename;
+          desiredSqliteChanged = true;
+        }
+      }
+    }
+
+    if ('MARIADB_HOST' in updates && updates.MARIADB_HOST !== undefined) {
+      if (dbLocks.MARIADB_HOST) {
+        skippedEnvLocked.push('MARIADB_HOST');
+      } else {
+        const host = String(updates.MARIADB_HOST || '').trim();
+        if (host.length > 255 || /\s/.test(host)) {
+          throw new Error('MARIADB_HOST enthält ungültige Zeichen.');
+        }
+        nextCfg.mariadb.host = host;
+      }
+    }
+
+    if ('MARIADB_PORT' in updates && updates.MARIADB_PORT !== undefined) {
+      if (dbLocks.MARIADB_PORT) {
+        skippedEnvLocked.push('MARIADB_PORT');
+      } else {
+        const port = Number(updates.MARIADB_PORT);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+          throw new Error('MARIADB_PORT muss zwischen 1 und 65535 liegen.');
+        }
+        nextCfg.mariadb.port = port;
+      }
+    }
+
+    if ('MARIADB_USER' in updates && updates.MARIADB_USER !== undefined) {
+      if (dbLocks.MARIADB_USER) {
+        skippedEnvLocked.push('MARIADB_USER');
+      } else {
+        const user = String(updates.MARIADB_USER || '').trim();
+        if (user.length > 128) {
+          throw new Error('MARIADB_USER darf maximal 128 Zeichen lang sein.');
+        }
+        nextCfg.mariadb.user = user;
+      }
+    }
+
+    if ('MARIADB_DATABASE' in updates && updates.MARIADB_DATABASE !== undefined) {
+      if (dbLocks.MARIADB_DATABASE) {
+        skippedEnvLocked.push('MARIADB_DATABASE');
+      } else {
+        const database = String(updates.MARIADB_DATABASE || 'archivium').trim();
+        if (!/^[a-zA-Z0-9_]{1,64}$/.test(database)) {
+          throw new Error(
+            'MARIADB_DATABASE darf nur Buchstaben, Ziffern und Unterstriche enthalten (max. 64 Zeichen).'
+          );
+        }
+        nextCfg.mariadb.database = database;
+      }
+    }
+
+    if ('MARIADB_SSL' in updates && updates.MARIADB_SSL !== undefined) {
+      if (dbLocks.MARIADB_SSL) {
+        skippedEnvLocked.push('MARIADB_SSL');
+      } else {
+        const v = updates.MARIADB_SSL;
+        nextCfg.mariadb.ssl = v === true || String(v).trim().toLowerCase() === 'true';
+      }
+    }
+
+    if ('MARIADB_PASSWORD' in updates && updates.MARIADB_PASSWORD !== undefined) {
+      if (dbLocks.MARIADB_PASSWORD) {
+        skippedEnvLocked.push('MARIADB_PASSWORD');
+      } else {
+        const pwd = String(updates.MARIADB_PASSWORD || '');
+        if (pwd.length > 0) {
+          runtimePwd = pwd;
+          setRuntimeMariaDbPassword(pwd);
+        }
+      }
+    }
+
+    const effectiveTargetDriver = desiredDriver ?? nextCfg.activeDriver;
+    const needsSwitch =
+      (desiredDriver !== null && desiredDriver !== currentPersisted.activeDriver) ||
+      (effectiveTargetDriver === 'sqlite' && desiredSqliteChanged);
+
+    if (needsSwitch) {
+      if (effectiveTargetDriver === 'mariadb') {
+        const validatedMaria = validateMariaDbConfig(nextCfg.mariadb);
+        await switchActiveDatabase({
+          driver: 'mariadb',
+          mariadb: validatedMaria,
+          mariadbPassword: runtimePwd,
+        });
+      } else {
+        await switchActiveDatabase({
+          driver: 'sqlite',
+          sqliteFilename: nextCfg.sqliteFilename,
+        });
+      }
+      dbSwitched = true;
+    } else {
+      savePersistedDbConfig(nextCfg);
+    }
+  }
+
+  const variables = await getSystemVariablesSnapshot(db);
+  return { variables, skippedEnvLocked, dbSwitched };
+}

@@ -1,0 +1,4426 @@
+import 'dotenv/config';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import multer from 'multer';
+import { z } from 'zod';
+import { createServer as createViteServer } from 'vite';
+import {
+  exportMariaDbMigrationDump,
+  exportSqliteMigrationDump,
+  getDatabasePublicStatus,
+  getDb,
+  getMariaDbSchemaSql,
+  initDatabase,
+  saveMariaDbProfileOnly,
+  switchActiveDatabase,
+  testMariaDbConnection,
+  type DbAdapter,
+} from './server/db/adapter.ts';
+import { convertDatabase } from './server/db/migration.ts';
+import {
+  ALL_PERMISSIONS,
+  assertSafeExternalUrl,
+  buildTotpSetupPayload,
+  canAccessDocument,
+  generateApiKey,
+  generateRecoveryCodes,
+  generateSessionToken,
+  generateTotpSecret,
+  getDocumentCapabilities,
+  hashPassword,
+  hashToken,
+  hasAnyPermission,
+  hasPermission,
+  isValidUsername,
+  loadAuthUser,
+  normalizeUsername,
+  verifyPassword,
+  verifyTotpCode,
+  type AuthUser,
+  type DocumentCapabilities,
+  type Permission,
+} from './server/services/security.ts';
+import {
+  answerSemanticQueryWithAi,
+  cosineSimilarity,
+  generateEmbeddingWithAi,
+  getAiRuntimeStatus,
+  getSettingMap,
+  testAiApiConnection,
+} from './server/services/ai.ts';
+import {
+  enqueueDocumentPipeline,
+  enqueueJob,
+  recoverStuckJobs,
+  type JobType,
+} from './server/services/worker.ts';
+import { seedInitialWorkspaceData } from './server/seed.ts';
+import { getRustBackendStarterBundle } from './server/rustTemplate.ts';
+import {
+  getAllEnvLocks,
+  getSystemVariablesSnapshot,
+  resolveEffectiveAppSetting,
+  updateSystemVariables,
+} from './server/services/systemVars.ts';
+import {
+  clearRuntimeCalendarSyncPassword,
+  generateIcsCalendar,
+  hasCalendarSyncPassword,
+  normalizeExternalCalendarUrl,
+  parseIcsEvents,
+  runDueCalendarSyncs,
+  setRuntimeCalendarSyncPassword,
+  syncExternalCalendarSource,
+  type CalendarSyncSourceRow,
+  type ExportableCalendarEvent,
+} from './server/services/ics.ts';
+import {
+  assertSafeImapHost,
+  clearRuntimeMailPassword,
+  hasMailAccountPassword,
+  pollEmailAccount,
+  runDueEmailPolls,
+  setRuntimeMailPassword,
+  testImapConnectionAndListFolders,
+  type EmailAccountRow,
+  type EmailImportLogRow,
+  type ImapSecurityMode,
+  type MailPostAction,
+} from './server/services/mail.ts';
+
+interface AuthedRequest extends Request {
+  user?: AuthUser;
+  tokenHash?: string;
+  isApiKey?: boolean;
+  apiKeyId?: number;
+}
+
+const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
+if (!fs.existsSync(UPLOADS_DIR)) {
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+}
+
+const ALLOWED_EXTENSIONS = new Set([
+  '.pdf',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.txt',
+  '.md',
+  '.csv',
+  '.json',
+]);
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').toLowerCase();
+      const safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.bin';
+      cb(null, `${crypto.randomUUID()}${safeExt}`);
+    },
+  }),
+  limits: {
+    fileSize: 25 * 1024 * 1024,
+  },
+});
+
+async function createSession(db: DbAdapter, userId: number, pending2fa = false): Promise<string> {
+  const token = generateSessionToken();
+  const tokenHash = hashToken(token);
+  const ttlMs = pending2fa ? 5 * 60 * 1000 : 24 * 60 * 60 * 1000;
+  const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+  await db.run(
+    `INSERT INTO sessions (user_id, token_hash, pending_2fa, expires_at) VALUES (?, ?, ?, ?)`,
+    [userId, tokenHash, pending2fa ? 1 : 0, expiresAt]
+  );
+  return token;
+}
+
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  const authHeader = req.headers.authorization;
+  const xApiKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
+
+  let rawToken = '';
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    rawToken = authHeader.slice('Bearer '.length).trim();
+  } else if (xApiKey) {
+    rawToken = xApiKey;
+  }
+
+  if (!rawToken) {
+    res.status(401).json({ error: 'Nicht angemeldet. Bitte melden Sie sich an.' });
+    return;
+  }
+
+  try {
+    const db = getDb();
+    const tokenHash = hashToken(rawToken);
+
+    // Personal API Key authentication (prefix "arc_")
+    if (rawToken.startsWith('arc_')) {
+      const keyRow = await db.get<{
+        id: number;
+        user_id: number;
+        scopes_json: string;
+        expires_at: string | null;
+      }>('SELECT id, user_id, scopes_json, expires_at FROM api_keys WHERE key_hash = ?', [
+        tokenHash,
+      ]);
+
+      if (!keyRow) {
+        res.status(401).json({ error: 'Ungültiger oder widerrufener API-Key.' });
+        return;
+      }
+      if (keyRow.expires_at && new Date(keyRow.expires_at).getTime() < Date.now()) {
+        res.status(401).json({ error: 'Dieser API-Key ist abgelaufen.' });
+        return;
+      }
+
+      const user = await loadAuthUser(db, keyRow.user_id);
+      if (!user) {
+        res.status(401).json({ error: 'Benutzerkonto inaktiv oder nicht gefunden.' });
+        return;
+      }
+
+      // Intersect user's current permissions with optional key scopes so a key can never escalate rights
+      let scopedPermissions = user.permissions;
+      try {
+        const parsedScopes = JSON.parse(keyRow.scopes_json || '[]') as string[];
+        if (Array.isArray(parsedScopes) && parsedScopes.length > 0) {
+          const allowedSet = new Set(parsedScopes);
+          scopedPermissions = user.permissions.filter((p) => allowedSet.has(p));
+        }
+      } catch {
+        // fallback to user's live permissions
+      }
+
+      req.user = { ...user, permissions: scopedPermissions };
+      req.tokenHash = tokenHash;
+      req.isApiKey = true;
+      req.apiKeyId = keyRow.id;
+
+      void db
+        .run('UPDATE api_keys SET last_used_at = ? WHERE id = ?', [
+          new Date().toISOString(),
+          keyRow.id,
+        ])
+        .catch(() => {});
+
+      next();
+      return;
+    }
+
+    // Standard interactive session authentication
+    const session = await db.get<{
+      id: number;
+      user_id: number;
+      pending_2fa: number;
+      expires_at: string;
+    }>('SELECT id, user_id, pending_2fa, expires_at FROM sessions WHERE token_hash = ?', [
+      tokenHash,
+    ]);
+
+    if (!session || session.pending_2fa === 1 || new Date(session.expires_at).getTime() < Date.now()) {
+      res.status(401).json({ error: 'Sitzung abgelaufen oder 2FA ausstehend.' });
+      return;
+    }
+
+    const user = await loadAuthUser(db, session.user_id);
+    if (!user) {
+      res.status(401).json({ error: 'Benutzerkonto inaktiv oder nicht gefunden.' });
+      return;
+    }
+
+    req.user = user;
+    req.tokenHash = tokenHash;
+    req.isApiKey = false;
+    next();
+  } catch (err) {
+    console.error('Auth verification error:', err);
+    res.status(500).json({ error: 'Authentifizierungsprüfung fehlgeschlagen.' });
+  }
+}
+
+function requireInteractiveSession(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (req.isApiKey) {
+    res.status(403).json({
+      error: 'Diese Sicherheitsaktion erfordert eine interaktive Benutzersitzung und ist per API-Key nicht zulässig.',
+    });
+    return;
+  }
+  next();
+}
+
+function requirePermission(permission: Permission) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    if (!req.user || !hasPermission(req.user, permission)) {
+      res.status(403).json({ error: `Fehlende Berechtigung: ${permission}` });
+      return;
+    }
+    next();
+  };
+}
+
+function requireAnyPermission(permissions: Permission[]) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    if (!req.user || !hasAnyPermission(req.user, permissions)) {
+      res.status(403).json({
+        error: `Keine ausreichende Berechtigung für diesen Bereich (${permissions.join(' oder ')}).`,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+async function generateNextAsn(db: DbAdapter): Promise<string> {
+  const row = await db.get<{ max_id: number | null }>('SELECT MAX(id) as max_id FROM documents');
+  const next = (row?.max_id || 0) + 1;
+  return `ASN-${String(next).padStart(4, '0')}`;
+}
+
+async function enrichDocuments(
+  db: DbAdapter,
+  docs: Array<Record<string, unknown>>,
+  currentUser?: AuthUser
+): Promise<Array<Record<string, unknown>>> {
+  if (docs.length === 0) return [];
+
+  const users = await db.query<{ id: number; username: string; display_name: string; email: string | null }>(
+    'SELECT id, username, display_name, email FROM users'
+  );
+  const userMap = new Map(users.map((u) => [u.id, u]));
+
+  const corrs = await db.query<{ id: number; name: string }>('SELECT id, name FROM correspondents');
+  const corrMap = new Map(corrs.map((c) => [c.id, c.name]));
+
+  const types = await db.query<{ id: number; name: string }>('SELECT id, name FROM document_types');
+  const typeMap = new Map(types.map((t) => [t.id, t.name]));
+
+  const allTags = await db.query<{ id: number; name: string; color: string }>(
+    'SELECT id, name, color FROM tags'
+  );
+  const tagMap = new Map(allTags.map((t) => [t.id, t]));
+
+  const docTags = await db.query<{ document_id: number; tag_id: number }>(
+    'SELECT document_id, tag_id FROM document_tags'
+  );
+  const tagsByDoc = new Map<number, Array<{ id: number; name: string; color: string }>>();
+  for (const dt of docTags) {
+    const t = tagMap.get(dt.tag_id);
+    if (!t) continue;
+    const list = tagsByDoc.get(dt.document_id) || [];
+    list.push(t);
+    tagsByDoc.set(dt.document_id, list);
+  }
+
+  const allPerms = await db.query<{
+    id: number;
+    document_id: number;
+    principal_type: string;
+    principal_id: number;
+    access_level: string;
+    can_read?: number | null;
+    can_write?: number | null;
+    can_delete?: number | null;
+  }>(
+    `SELECT id, document_id, principal_type, principal_id, access_level, can_read, can_write, can_delete
+     FROM document_permissions`
+  );
+  const permsByDoc = new Map<
+    number,
+    Array<{
+      id: number;
+      document_id: number;
+      principal_type: string;
+      principal_id: number;
+      access_level: string;
+      can_read: boolean;
+      can_write: boolean;
+      can_delete: boolean;
+    }>
+  >();
+  for (const p of allPerms) {
+    const canRead =
+      p.can_read !== undefined && p.can_read !== null
+        ? Number(p.can_read) === 1
+        : p.access_level === 'read' || p.access_level === 'write' || p.access_level === 'admin';
+    const canWrite =
+      p.can_write !== undefined && p.can_write !== null
+        ? Number(p.can_write) === 1
+        : p.access_level === 'write' || p.access_level === 'admin';
+    const canDelete =
+      p.can_delete !== undefined && p.can_delete !== null
+        ? Number(p.can_delete) === 1
+        : p.access_level === 'admin';
+    const list = permsByDoc.get(p.document_id) || [];
+    list.push({
+      id: p.id,
+      document_id: p.document_id,
+      principal_type: p.principal_type,
+      principal_id: p.principal_id,
+      access_level: p.access_level,
+      can_read: canRead,
+      can_write: canWrite,
+      can_delete: canDelete,
+    });
+    permsByDoc.set(p.document_id, list);
+  }
+
+  return docs.map((d) => {
+    const id = Number(d.id);
+    const ownerId = d.owner_id ? Number(d.owner_id) : null;
+    const owner = ownerId ? userMap.get(ownerId) : null;
+    const { embedding_json: _ignored, ...rest } = d;
+    const docPerms = permsByDoc.get(id) || [];
+
+    let access: DocumentCapabilities | undefined;
+    if (currentUser) {
+      const isOwner = ownerId !== null && ownerId === currentUser.id;
+      const hasManageAll = hasPermission(currentUser, 'documents.manage_all');
+      const hasReadAll = hasPermission(currentUser, 'documents.read_all');
+      const hasAssign = hasPermission(currentUser, 'documents.assign');
+      const hasShare = hasPermission(currentUser, 'documents.share');
+
+      if (hasManageAll) {
+        access = {
+          canRead: true,
+          canDownload: true,
+          canWrite: true,
+          canDelete: true,
+          canShare: true,
+          canChangeOwner: true,
+          isOwner,
+        };
+      } else {
+        let sharedRead = false;
+        let sharedWrite = false;
+        let sharedDelete = false;
+        for (const p of docPerms) {
+          const matchesUser = p.principal_type === 'user' && Number(p.principal_id) === currentUser.id;
+          const matchesGroup =
+            p.principal_type === 'group' && currentUser.group_ids.includes(Number(p.principal_id));
+          if (!matchesUser && !matchesGroup) continue;
+          if (p.can_read) sharedRead = true;
+          if (p.can_write) sharedWrite = true;
+          if (p.can_delete) sharedDelete = true;
+        }
+        const canDownload = hasReadAll || isOwner || sharedRead;
+        const canRead = canDownload || sharedWrite || sharedDelete;
+        access = {
+          canRead,
+          canDownload,
+          canWrite: (isOwner && hasPermission(currentUser, 'documents.write')) || sharedWrite,
+          canDelete: (isOwner && hasPermission(currentUser, 'documents.delete')) || sharedDelete,
+          canShare: (isOwner && (hasShare || hasAssign)) || (hasAssign && canRead),
+          canChangeOwner: hasAssign && (isOwner || canRead),
+          isOwner,
+        };
+      }
+    }
+
+    return {
+      ...rest,
+      has_embedding: Boolean(_ignored),
+      owner_name: owner?.display_name || 'Nicht zugewiesen',
+      owner_username: owner?.username || null,
+      owner_email: owner?.email || null,
+      correspondent_name: d.correspondent_id ? corrMap.get(Number(d.correspondent_id)) || null : null,
+      document_type_name: d.document_type_id ? typeMap.get(Number(d.document_type_id)) || null : null,
+      tags: tagsByDoc.get(id) || [],
+      permissions: docPerms,
+      ...(access ? { access } : {}),
+    };
+  });
+}
+
+async function startServer(): Promise<void> {
+  const db = await initDatabase();
+  await recoverStuckJobs(db);
+
+  // Optional env-based initial admin bootstrap
+  const userCount = await db.get<{ count: number }>('SELECT COUNT(*) as count FROM users');
+  if ((userCount?.count || 0) === 0 && process.env.ADMIN_INITIAL_PASSWORD) {
+    const res = await db.run(
+      `INSERT INTO users (username, email, display_name, password_hash, permissions_json)
+       VALUES (?, NULL, ?, ?, ?)`,
+      [
+        'admin',
+        'Administrator',
+        hashPassword(process.env.ADMIN_INITIAL_PASSWORD),
+        JSON.stringify(ALL_PERMISSIONS),
+      ]
+    );
+    await seedInitialWorkspaceData(db, res.lastInsertRowid);
+  }
+
+  const app = express();
+  app.use(express.json({ limit: '5mb' }));
+
+  // =========================================================================
+  // Health & Auth Status
+  // =========================================================================
+
+  app.get('/api/v1/health', async (_req, res) => {
+    const ai = await getAiRuntimeStatus(db);
+    res.json({
+      status: 'ok',
+      dbDriver: db.driver,
+      aiEnabled: ai.enabled,
+      aiProvider: ai.provider,
+    });
+  });
+
+  app.get('/api/v1/auth/status', async (_req, res) => {
+    try {
+      const count = await db.get<{ count: number }>('SELECT COUNT(*) as count FROM users');
+      const ssoProviders = await db.query<{
+        id: number;
+        name: string;
+        provider_type: string;
+        issuer_url: string;
+      }>(
+        'SELECT id, name, provider_type, issuer_url FROM sso_providers WHERE enabled = 1 ORDER BY name ASC'
+      );
+      const passkeyCount = await db.get<{ count: number }>('SELECT COUNT(*) as count FROM passkeys');
+      res.json({
+        needsSetup: (count?.count || 0) === 0,
+        dbDriver: db.driver,
+        dbStatus: (count?.count || 0) === 0 ? getDatabasePublicStatus() : undefined,
+        hasPasskeys: (passkeyCount?.count || 0) > 0,
+        ssoProviders,
+      });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: 'Systemstatus konnte nicht geladen werden.' });
+    }
+  });
+
+  // First-Run Setup Wizard: Test MariaDB before claiming admin (locked once any user exists)
+  app.post('/api/v1/setup/test-mariadb', async (req, res) => {
+    const existing = await db.get<{ count: number }>('SELECT COUNT(*) as count FROM users');
+    if ((existing?.count || 0) > 0) {
+      res.status(409).json({ error: 'Die Ersteinrichtung wurde bereits abgeschlossen.' });
+      return;
+    }
+
+    const schema = z.object({
+      host: z.string().min(1),
+      port: z.coerce.number().int().min(1).max(65535).default(3306),
+      user: z.string().min(1),
+      password: z.string().optional().default(''),
+      database: z.string().min(1).default('archivium'),
+      ssl: z.boolean().optional().default(false),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Bitte alle MariaDB-Verbindungsfelder gültig ausfüllen.' });
+      return;
+    }
+
+    try {
+      const result = await testMariaDbConnection(
+        {
+          host: parsed.data.host,
+          port: parsed.data.port,
+          user: parsed.data.user,
+          database: parsed.data.database,
+          ssl: parsed.data.ssl,
+        },
+        parsed.data.password
+      );
+      res.json(result);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Verbindung zu MariaDB fehlgeschlagen.';
+      res.status(400).json({ error: `MariaDB-Verbindungstest fehlgeschlagen: ${message}` });
+    }
+  });
+
+  // First-Run Admin Claim Setup Wizard (atomic, self-locking once any user exists)
+  app.post('/api/v1/auth/setup', async (req, res) => {
+    const schema = z.object({
+      username: z
+        .string()
+        .trim()
+        .refine((v) => isValidUsername(v), {
+          message:
+            'Benutzername muss 3–64 Zeichen lang sein und darf nur Buchstaben, Ziffern sowie . _ - enthalten.',
+        }),
+      email: z
+        .string()
+        .trim()
+        .optional()
+        .nullable()
+        .refine((v) => !v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), {
+          message: 'Bitte eine gültige E-Mail-Adresse eingeben oder das Feld leer lassen.',
+        }),
+      displayName: z.string().min(2, 'Name muss mindestens 2 Zeichen lang sein.').max(120),
+      password: z.string().min(8, 'Passwort muss mindestens 8 Zeichen lang sein.').max(128),
+      seedSampleData: z.boolean().optional().default(true),
+      dbDriver: z.enum(['sqlite', 'mariadb']).optional().default('sqlite'),
+      sqliteFilename: z.string().max(120).optional(),
+      mariadb: z
+        .object({
+          host: z.string().min(1),
+          port: z.coerce.number().int().min(1).max(65535).default(3306),
+          user: z.string().min(1),
+          database: z.string().min(1).default('archivium'),
+          ssl: z.boolean().optional().default(false),
+        })
+        .optional(),
+      mariadbPassword: z.string().optional(),
+      aiEnabled: z.boolean().optional().default(true),
+      autoVerifyOcr: z.boolean().optional().default(true),
+      autoCategorize: z.boolean().optional().default(true),
+      autoCalendar: z.boolean().optional().default(true),
+      ocrLanguage: z.string().min(2).max(32).optional().default('deu+eng'),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Ungültige Eingabe.' });
+      return;
+    }
+
+    const existing = await db.get<{ count: number }>('SELECT COUNT(*) as count FROM users');
+    if ((existing?.count || 0) > 0) {
+      res.status(409).json({ error: 'Die Ersteinrichtung wurde bereits abgeschlossen.' });
+      return;
+    }
+
+    const d = parsed.data;
+    try {
+      if (d.dbDriver === 'mariadb') {
+        if (!d.mariadb) {
+          res.status(400).json({ error: 'Bitte MariaDB-Verbindungsdaten angeben.' });
+          return;
+        }
+        await switchActiveDatabase({
+          driver: 'mariadb',
+          mariadb: d.mariadb,
+          mariadbPassword: d.mariadbPassword,
+        });
+      } else if (d.sqliteFilename) {
+        await switchActiveDatabase({
+          driver: 'sqlite',
+          sqliteFilename: d.sqliteFilename,
+        });
+      }
+
+      // Re-verify target database does not already have users
+      const targetExisting = await db.get<{ count: number }>('SELECT COUNT(*) as count FROM users');
+      if ((targetExisting?.count || 0) > 0) {
+        res.status(409).json({
+          error:
+            'In der gewählten Zieldatenbank existiert bereits ein Benutzerkonto. Bitte melden Sie sich direkt an.',
+        });
+        return;
+      }
+
+      const normalizedEmail = d.email && d.email.trim() ? d.email.trim().toLowerCase() : null;
+      const inserted = await db.run(
+        `INSERT INTO users (username, email, display_name, password_hash, permissions_json, last_login_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'))`,
+        [
+          normalizeUsername(d.username),
+          normalizedEmail,
+          d.displayName.trim(),
+          hashPassword(d.password),
+          JSON.stringify(ALL_PERMISSIONS),
+        ]
+      );
+
+      if (d.seedSampleData) {
+        await seedInitialWorkspaceData(db, inserted.lastInsertRowid);
+      } else {
+        // Always ensure an Administratoren group exists for group-based permission management
+        const existingAdminGroup = await db.get<{ id: number }>(
+          'SELECT id FROM user_groups WHERE name = ?',
+          ['Administratoren']
+        );
+        const adminGroupId = existingAdminGroup
+          ? existingAdminGroup.id
+          : (
+              await db.run(
+                'INSERT INTO user_groups (name, description, permissions_json) VALUES (?, ?, ?)',
+                [
+                  'Administratoren',
+                  'Vollständige System-, Benutzer-, Gruppen-, Dokumenten- und Kalenderverwaltung.',
+                  JSON.stringify(ALL_PERMISSIONS),
+                ]
+              )
+            ).lastInsertRowid;
+        await db.run(
+          'INSERT OR IGNORE INTO user_group_members (group_id, user_id) VALUES (?, ?)',
+          [adminGroupId, inserted.lastInsertRowid]
+        );
+      }
+
+      const initialSettings: Array<[string, string]> = [
+        ['ai_enabled', String(d.aiEnabled)],
+        ['ai_auto_verify_ocr', String(d.autoVerifyOcr)],
+        ['ai_auto_categorize', String(d.autoCategorize)],
+        ['ai_auto_calendar', String(d.autoCalendar)],
+        ['ocr_language', d.ocrLanguage],
+      ];
+      for (const [k, v] of initialSettings) {
+        const exists = await db.get('SELECT key FROM app_settings WHERE key = ?', [k]);
+        if (exists) {
+          await db.run('UPDATE app_settings SET value = ? WHERE key = ?', [v, k]);
+        } else {
+          await db.run('INSERT INTO app_settings (key, value) VALUES (?, ?)', [k, v]);
+        }
+      }
+
+      const token = await createSession(db, inserted.lastInsertRowid, false);
+      const user = await loadAuthUser(db, inserted.lastInsertRowid);
+      res.status(201).json({ token, user, dbStatus: getDatabasePublicStatus() });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Ersteinrichtung fehlgeschlagen.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  // Password Login (Username-based)
+  app.post('/api/v1/auth/login', async (req, res) => {
+    const schema = z.object({
+      username: z.string().trim().min(1),
+      password: z.string().min(1),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Benutzername und Passwort erforderlich.' });
+      return;
+    }
+
+    const row = await db.get<{
+      id: number;
+      password_hash: string;
+      is_active: number;
+      totp_enabled: number;
+    }>('SELECT id, password_hash, is_active, totp_enabled FROM users WHERE LOWER(username) = LOWER(?)', [
+      parsed.data.username.trim(),
+    ]);
+
+    if (!row || !row.is_active || !verifyPassword(parsed.data.password, row.password_hash)) {
+      res.status(401).json({ error: 'Benutzername oder Passwort ungültig.' });
+      return;
+    }
+
+    if (row.totp_enabled === 1) {
+      const challengeToken = await createSession(db, row.id, true);
+      res.json({ requires2fa: true, challengeToken });
+      return;
+    }
+
+    await db.run(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`, [row.id]);
+    const token = await createSession(db, row.id, false);
+    const user = await loadAuthUser(db, row.id);
+    res.json({ requires2fa: false, token, user });
+  });
+
+  // 2FA Verification Step
+  app.post('/api/v1/auth/login/2fa', async (req, res) => {
+    const schema = z.object({
+      challengeToken: z.string().min(10),
+      code: z.string().min(6).max(20),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Bitte 6-stelligen 2FA-Code oder Wiederherstellungscode eingeben.' });
+      return;
+    }
+
+    const tokenHash = hashToken(parsed.data.challengeToken);
+    const session = await db.get<{ id: number; user_id: number; pending_2fa: number; expires_at: string }>(
+      'SELECT id, user_id, pending_2fa, expires_at FROM sessions WHERE token_hash = ?',
+      [tokenHash]
+    );
+    if (!session || session.pending_2fa !== 1 || new Date(session.expires_at).getTime() < Date.now()) {
+      res.status(401).json({ error: '2FA-Sitzung abgelaufen. Bitte erneut anmelden.' });
+      return;
+    }
+
+    const userRow = await db.get<{
+      id: number;
+      totp_secret: string | null;
+      totp_recovery_hashes: string;
+    }>('SELECT id, totp_secret, totp_recovery_hashes FROM users WHERE id = ?', [session.user_id]);
+
+    if (!userRow || !userRow.totp_secret) {
+      res.status(400).json({ error: '2FA ist für dieses Konto nicht konfiguriert.' });
+      return;
+    }
+
+    const codeInput = parsed.data.code.trim().toUpperCase();
+    let verified = verifyTotpCode(userRow.totp_secret, codeInput);
+
+    if (!verified) {
+      // Check one-time recovery codes
+      const hashes = JSON.parse(userRow.totp_recovery_hashes || '[]') as string[];
+      const inputHash = hashToken(codeInput);
+      const idx = hashes.indexOf(inputHash);
+      if (idx !== -1) {
+        verified = true;
+        hashes.splice(idx, 1);
+        await db.run('UPDATE users SET totp_recovery_hashes = ? WHERE id = ?', [
+          JSON.stringify(hashes),
+          userRow.id,
+        ]);
+      }
+    }
+
+    if (!verified) {
+      res.status(401).json({ error: 'Ungültiger 2FA- oder Wiederherstellungscode.' });
+      return;
+    }
+
+    await db.run('DELETE FROM sessions WHERE id = ?', [session.id]);
+    await db.run(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`, [userRow.id]);
+    const token = await createSession(db, userRow.id, false);
+    const user = await loadAuthUser(db, userRow.id);
+    res.json({ token, user });
+  });
+
+  app.post('/api/v1/auth/logout', requireAuth, async (req: AuthedRequest, res) => {
+    if (req.tokenHash) {
+      await db.run('DELETE FROM sessions WHERE token_hash = ?', [req.tokenHash]);
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/v1/auth/me', requireAuth, async (req: AuthedRequest, res) => {
+    res.json({ user: req.user });
+  });
+
+  // =========================================================================
+  // Self-Service Account Profile, Password Change & Personal API Keys
+  // =========================================================================
+
+  app.patch(
+    '/api/v1/auth/profile',
+    requireAuth,
+    requireInteractiveSession,
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        displayName: z.string().trim().min(2, 'Anzeigename muss mindestens 2 Zeichen lang sein.').max(120),
+        email: z
+          .union([z.string().trim().email('Bitte eine gültige E-Mail-Adresse eingeben.'), z.literal('')])
+          .nullable()
+          .optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Ungültige Profildaten.' });
+        return;
+      }
+
+      const normalizedEmail =
+        parsed.data.email && parsed.data.email.trim().length > 0
+          ? parsed.data.email.trim().toLowerCase()
+          : null;
+
+      await db.run('UPDATE users SET display_name = ?, email = ? WHERE id = ?', [
+        parsed.data.displayName,
+        normalizedEmail,
+        req.user!.id,
+      ]);
+
+      const updatedUser = await loadAuthUser(db, req.user!.id);
+      res.json({ user: updatedUser });
+    }
+  );
+
+  app.post(
+    '/api/v1/auth/password',
+    requireAuth,
+    requireInteractiveSession,
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        currentPassword: z.string().min(1, 'Aktuelles Passwort erforderlich.'),
+        newPassword: z.string().min(8, 'Neues Passwort muss mindestens 8 Zeichen lang sein.').max(200),
+        revokeOtherSessions: z.boolean().optional().default(true),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Ungültige Passwortdaten.' });
+        return;
+      }
+
+      if (parsed.data.currentPassword === parsed.data.newPassword) {
+        res.status(400).json({ error: 'Das neue Passwort muss sich vom aktuellen Passwort unterscheiden.' });
+        return;
+      }
+
+      const row = await db.get<{ password_hash: string }>(
+        'SELECT password_hash FROM users WHERE id = ?',
+        [req.user!.id]
+      );
+      if (!row || !verifyPassword(parsed.data.currentPassword, row.password_hash)) {
+        res.status(401).json({ error: 'Das aktuelle Passwort ist nicht korrekt.' });
+        return;
+      }
+
+      const nextHash = hashPassword(parsed.data.newPassword);
+      await db.run('UPDATE users SET password_hash = ? WHERE id = ?', [nextHash, req.user!.id]);
+
+      if (parsed.data.revokeOtherSessions && req.tokenHash) {
+        await db.run('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?', [
+          req.user!.id,
+          req.tokenHash,
+        ]);
+      }
+
+      res.json({ ok: true });
+    }
+  );
+
+  app.get(
+    '/api/v1/auth/api-keys',
+    requireAuth,
+    requireInteractiveSession,
+    async (req: AuthedRequest, res) => {
+      const rows = await db.query<{
+        id: number;
+        name: string;
+        key_prefix: string;
+        scopes_json: string;
+        expires_at: string | null;
+        last_used_at: string | null;
+        created_at: string;
+      }>(
+        'SELECT id, name, key_prefix, scopes_json, expires_at, last_used_at, created_at FROM api_keys WHERE user_id = ? ORDER BY id DESC',
+        [req.user!.id]
+      );
+
+      res.json({
+        apiKeys: rows.map((r) => {
+          let scopes: string[] = [];
+          try {
+            const parsed = JSON.parse(r.scopes_json || '[]');
+            if (Array.isArray(parsed)) scopes = parsed.map(String);
+          } catch {
+            scopes = [];
+          }
+          return {
+            id: r.id,
+            name: r.name,
+            key_prefix: r.key_prefix,
+            scopes,
+            expires_at: r.expires_at,
+            last_used_at: r.last_used_at,
+            created_at: r.created_at,
+          };
+        }),
+      });
+    }
+  );
+
+  app.post(
+    '/api/v1/auth/api-keys',
+    requireAuth,
+    requireInteractiveSession,
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        name: z.string().trim().min(2, 'Bitte einen Namen für den API-Key angeben.').max(120),
+        scopes: z.array(z.string()).optional().default([]),
+        expiresInDays: z.number().int().min(1).max(3650).nullable().optional().default(90),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Ungültige API-Key-Daten.' });
+        return;
+      }
+
+      // Only allow scopes that the user actually possesses right now
+      const userPermSet = new Set<string>(req.user!.permissions);
+      const validScopes = Array.from(
+        new Set(parsed.data.scopes.filter((s) => userPermSet.has(s)))
+      );
+      if (parsed.data.scopes.length > 0 && validScopes.length !== parsed.data.scopes.length) {
+        res.status(403).json({
+          error: 'Ein API-Key kann nur Berechtigungen erhalten, die Ihrem Benutzerkonto zustehen.',
+        });
+        return;
+      }
+
+      const { rawKey, prefix, keyHash } = generateApiKey();
+      const expiresAt =
+        parsed.data.expiresInDays !== null && parsed.data.expiresInDays !== undefined
+          ? new Date(Date.now() + parsed.data.expiresInDays * 24 * 60 * 60 * 1000).toISOString()
+          : null;
+
+      const inserted = await db.run(
+        `INSERT INTO api_keys (user_id, name, key_prefix, key_hash, scopes_json, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          req.user!.id,
+          parsed.data.name,
+          prefix,
+          keyHash,
+          JSON.stringify(validScopes),
+          expiresAt,
+        ]
+      );
+
+      res.status(201).json({
+        apiKey: {
+          id: inserted.lastInsertRowid,
+          name: parsed.data.name,
+          key_prefix: prefix,
+          scopes: validScopes,
+          expires_at: expiresAt,
+          last_used_at: null,
+          created_at: new Date().toISOString(),
+        },
+        rawKey,
+      });
+    }
+  );
+
+  app.delete(
+    '/api/v1/auth/api-keys/:id',
+    requireAuth,
+    requireInteractiveSession,
+    async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige API-Key-ID.' });
+        return;
+      }
+      const deleted = await db.run('DELETE FROM api_keys WHERE id = ? AND user_id = ?', [
+        id,
+        req.user!.id,
+      ]);
+      if (deleted.changes === 0) {
+        res.status(404).json({ error: 'API-Key nicht gefunden.' });
+        return;
+      }
+      res.json({ ok: true });
+    }
+  );
+
+  // =========================================================================
+  // 2FA (TOTP) Management
+  // =========================================================================
+
+  app.post('/api/v1/auth/2fa/setup', requireAuth, requireInteractiveSession, async (req: AuthedRequest, res) => {
+    const secret = generateTotpSecret();
+    const { otpauthUrl, qrDataUrl } = await buildTotpSetupPayload(req.user!.username, secret);
+    await db.run('UPDATE users SET totp_secret = ? WHERE id = ?', [secret, req.user!.id]);
+    res.json({ secret, otpauthUrl, qrDataUrl });
+  });
+
+  app.post('/api/v1/auth/2fa/enable', requireAuth, requireInteractiveSession, async (req: AuthedRequest, res) => {
+    const schema = z.object({ code: z.string().min(6).max(10) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: '6-stelliger Bestätigungscode erforderlich.' });
+      return;
+    }
+    const row = await db.get<{ totp_secret: string | null }>(
+      'SELECT totp_secret FROM users WHERE id = ?',
+      [req.user!.id]
+    );
+    if (!row?.totp_secret || !verifyTotpCode(row.totp_secret, parsed.data.code)) {
+      res.status(400).json({ error: 'Der eingegebene TOTP-Code stimmt nicht überein.' });
+      return;
+    }
+
+    const recovery = generateRecoveryCodes();
+    await db.run(
+      'UPDATE users SET totp_enabled = 1, totp_recovery_hashes = ? WHERE id = ?',
+      [JSON.stringify(recovery.hashes), req.user!.id]
+    );
+    res.json({ enabled: true, recoveryCodes: recovery.plain });
+  });
+
+  app.post('/api/v1/auth/2fa/disable', requireAuth, requireInteractiveSession, async (req: AuthedRequest, res) => {
+    const schema = z.object({ password: z.string().min(1) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Aktuelles Passwort zur Bestätigung erforderlich.' });
+      return;
+    }
+    const row = await db.get<{ password_hash: string }>(
+      'SELECT password_hash FROM users WHERE id = ?',
+      [req.user!.id]
+    );
+    if (!row || !verifyPassword(parsed.data.password, row.password_hash)) {
+      res.status(401).json({ error: 'Passwort nicht korrekt.' });
+      return;
+    }
+    await db.run(
+      `UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_recovery_hashes = '[]' WHERE id = ?`,
+      [req.user!.id]
+    );
+    res.json({ enabled: false });
+  });
+
+  // =========================================================================
+  // WebAuthn Passkeys
+  // =========================================================================
+
+  app.get('/api/v1/auth/passkeys', requireAuth, requireInteractiveSession, async (req: AuthedRequest, res) => {
+    const rows = await db.query(
+      'SELECT id, credential_id, device_name, sign_count, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY created_at DESC',
+      [req.user!.id]
+    );
+    res.json({ passkeys: rows });
+  });
+
+  app.post('/api/v1/auth/passkeys/register/options', requireAuth, requireInteractiveSession, async (req: AuthedRequest, res) => {
+    const challenge = crypto.randomBytes(32).toString('base64url');
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+    await db.run(
+      `INSERT INTO auth_challenges (challenge, user_id, kind, expires_at) VALUES (?, ?, 'passkey_register', ?)`,
+      [challenge, req.user!.id, expiresAt]
+    );
+    res.json({
+      challenge,
+      rp: { name: 'Archivium DMS' },
+      user: {
+        id: Buffer.from(`archivium-user-${req.user!.id}`).toString('base64url'),
+        name: req.user!.username,
+        displayName: req.user!.display_name,
+      },
+    });
+  });
+
+  app.post('/api/v1/auth/passkeys/register/verify', requireAuth, requireInteractiveSession, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      challenge: z.string().min(10),
+      credentialId: z.string().min(6).max(512),
+      publicKey: z.string().min(10),
+      deviceName: z.string().min(1).max(120),
+      transports: z.array(z.string()).optional().default([]),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Ungültige Passkey-Registrierungsdaten.' });
+      return;
+    }
+
+    const ch = await db.get<{ id: number; user_id: number; expires_at: string }>(
+      `SELECT id, user_id, expires_at FROM auth_challenges
+       WHERE challenge = ? AND kind = 'passkey_register' AND user_id = ?`,
+      [parsed.data.challenge, req.user!.id]
+    );
+    if (!ch || new Date(ch.expires_at).getTime() < Date.now()) {
+      res.status(400).json({ error: 'Passkey-Challenge abgelaufen oder ungültig.' });
+      return;
+    }
+    await db.run('DELETE FROM auth_challenges WHERE id = ?', [ch.id]);
+
+    await db.run(
+      `INSERT INTO passkeys (user_id, credential_id, public_key, device_name, transports_json)
+       VALUES (?, ?, ?, ?, ?)`,
+      [
+        req.user!.id,
+        parsed.data.credentialId,
+        parsed.data.publicKey,
+        parsed.data.deviceName.trim(),
+        JSON.stringify(parsed.data.transports),
+      ]
+    );
+
+    const passkeys = await db.query(
+      'SELECT id, credential_id, device_name, sign_count, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY created_at DESC',
+      [req.user!.id]
+    );
+    res.status(201).json({ passkeys });
+  });
+
+  app.delete('/api/v1/auth/passkeys/:id', requireAuth, requireInteractiveSession, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Ungültige Passkey-ID.' });
+      return;
+    }
+    await db.run('DELETE FROM passkeys WHERE id = ? AND user_id = ?', [id, req.user!.id]);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/v1/auth/passkeys/login/options', async (req, res) => {
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const challenge = crypto.randomBytes(32).toString('base64url');
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+
+    let allowCredentials: Array<{ id: string }> = [];
+    if (username) {
+      const rows = await db.query<{ credential_id: string }>(
+        `SELECT p.credential_id
+         FROM passkeys p
+         INNER JOIN users u ON u.id = p.user_id
+         WHERE LOWER(u.username) = LOWER(?) AND u.is_active = 1`,
+        [username]
+      );
+      allowCredentials = rows.map((r) => ({ id: r.credential_id }));
+    } else {
+      const rows = await db.query<{ credential_id: string }>(
+        'SELECT credential_id FROM passkeys LIMIT 20'
+      );
+      allowCredentials = rows.map((r) => ({ id: r.credential_id }));
+    }
+
+    await db.run(
+      `INSERT INTO auth_challenges (challenge, kind, expires_at) VALUES (?, 'passkey_login', ?)`,
+      [challenge, expiresAt]
+    );
+    res.json({ challenge, allowCredentials });
+  });
+
+  app.post('/api/v1/auth/passkeys/login/verify', async (req, res) => {
+    const schema = z.object({
+      challenge: z.string().min(10),
+      credentialId: z.string().min(6),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Ungültige Passkey-Anmeldedaten.' });
+      return;
+    }
+
+    const ch = await db.get<{ id: number; expires_at: string }>(
+      `SELECT id, expires_at FROM auth_challenges WHERE challenge = ? AND kind = 'passkey_login'`,
+      [parsed.data.challenge]
+    );
+    if (!ch || new Date(ch.expires_at).getTime() < Date.now()) {
+      res.status(401).json({ error: 'Anmelde-Challenge abgelaufen.' });
+      return;
+    }
+    await db.run('DELETE FROM auth_challenges WHERE id = ?', [ch.id]);
+
+    const pk = await db.get<{ id: number; user_id: number }>(
+      'SELECT id, user_id FROM passkeys WHERE credential_id = ?',
+      [parsed.data.credentialId]
+    );
+    if (!pk) {
+      res.status(401).json({ error: 'Passkey nicht erkannt.' });
+      return;
+    }
+
+    const user = await loadAuthUser(db, pk.user_id);
+    if (!user) {
+      res.status(401).json({ error: 'Benutzerkonto ist deaktiviert.' });
+      return;
+    }
+
+    await db.run(
+      `UPDATE passkeys SET sign_count = sign_count + 1, last_used_at = datetime('now') WHERE id = ?`,
+      [pk.id]
+    );
+    await db.run(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`, [user.id]);
+    const token = await createSession(db, user.id, false);
+    res.json({ token, user });
+  });
+
+  // =========================================================================
+  // SSO (OIDC / OAuth2) Provider Configuration
+  // =========================================================================
+
+  app.get(
+    '/api/v1/auth/sso/providers',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (_req, res) => {
+      const providers = await db.query('SELECT * FROM sso_providers ORDER BY id DESC');
+      res.json({
+        providers,
+        clientSecretConfigured: Boolean(process.env.SSO_CLIENT_SECRET),
+      });
+    }
+  );
+
+  app.post(
+    '/api/v1/auth/sso/providers',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        name: z.string().min(2).max(120),
+        providerType: z.enum(['oidc', 'saml']).default('oidc'),
+        issuerUrl: z.string().url(),
+        clientId: z.string().min(2).max(200),
+        scopes: z.string().default('openid profile email'),
+        groupClaim: z.string().default('groups'),
+        autoProvision: z.boolean().default(true),
+        defaultGroupId: z.number().int().nullable().optional().default(null),
+        enabled: z.boolean().default(true),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Bitte alle SSO-Felder gültig ausfüllen.' });
+        return;
+      }
+      try {
+        assertSafeExternalUrl(parsed.data.issuerUrl);
+      } catch (err: unknown) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Ungültige Issuer-URL.' });
+        return;
+      }
+
+      const d = parsed.data;
+      const inserted = await db.run(
+        `INSERT INTO sso_providers
+          (name, provider_type, issuer_url, client_id, scopes, group_claim, auto_provision, default_group_id, enabled)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          d.name.trim(),
+          d.providerType,
+          d.issuerUrl.trim(),
+          d.clientId.trim(),
+          d.scopes.trim(),
+          d.groupClaim.trim(),
+          d.autoProvision ? 1 : 0,
+          d.defaultGroupId ?? null,
+          d.enabled ? 1 : 0,
+        ]
+      );
+      const provider = await db.get('SELECT * FROM sso_providers WHERE id = ?', [
+        inserted.lastInsertRowid,
+      ]);
+      res.status(201).json({ provider });
+    }
+  );
+
+  app.delete(
+    '/api/v1/auth/sso/providers/:id',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (req, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige Provider-ID.' });
+        return;
+      }
+      await db.run('DELETE FROM sso_providers WHERE id = ?', [id]);
+      res.json({ ok: true });
+    }
+  );
+
+  app.get('/api/v1/auth/sso/:id/authorize', async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Ungültige SSO-ID.' });
+      return;
+    }
+    const provider = await db.get<{
+      id: number;
+      name: string;
+      issuer_url: string;
+      client_id: string;
+      scopes: string;
+      enabled: number;
+    }>('SELECT * FROM sso_providers WHERE id = ? AND enabled = 1', [id]);
+    if (!provider) {
+      res.status(404).json({ error: 'SSO-Anbieter nicht gefunden oder deaktiviert.' });
+      return;
+    }
+    const state = crypto.randomBytes(24).toString('base64url');
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    await db.run(
+      `INSERT INTO auth_challenges (challenge, kind, expires_at) VALUES (?, 'sso_state', ?)`,
+      [state, expiresAt]
+    );
+    const settings = await getSettingMap(db);
+    const effectiveAppUrl = resolveEffectiveAppSetting('APP_URL', settings).value;
+    const appUrl = (effectiveAppUrl || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+    const authorizeBase = `${provider.issuer_url.replace(/\/+$/, '')}/protocol/openid-connect/auth`;
+    const params = new URLSearchParams({
+      response_type: 'code',
+      client_id: provider.client_id,
+      scope: provider.scopes,
+      redirect_uri: `${appUrl}/api/v1/auth/sso/${provider.id}/callback`,
+      state,
+    });
+    res.json({
+      providerName: provider.name,
+      authorizationUrl: `${authorizeBase}?${params.toString()}`,
+      callbackUrl: `${appUrl}/api/v1/auth/sso/${provider.id}/callback`,
+      secretConfigured: Boolean(process.env.SSO_CLIENT_SECRET),
+    });
+  });
+
+  // =========================================================================
+  // Documents, Upload, OCR Verification & ACL
+  // =========================================================================
+
+  app.get(
+    '/api/v1/documents',
+    requireAuth,
+    requireAnyPermission(['documents.read', 'documents.read_all', 'documents.manage_all']),
+    async (req: AuthedRequest, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const typeId = req.query.typeId ? Number(req.query.typeId) : null;
+    const correspondentId = req.query.correspondentId ? Number(req.query.correspondentId) : null;
+    const tagId = req.query.tagId ? Number(req.query.tagId) : null;
+    const ocrStatus = typeof req.query.ocrStatus === 'string' ? req.query.ocrStatus : '';
+
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (q) {
+      clauses.push(
+        '(d.title LIKE ? OR d.archive_serial_number LIKE ? OR d.ocr_verified_text LIKE ? OR d.ocr_raw_text LIKE ? OR d.ai_summary LIKE ?)'
+      );
+      const pattern = `%${q}%`;
+      params.push(pattern, pattern, pattern, pattern, pattern);
+    }
+    if (typeId && Number.isInteger(typeId)) {
+      clauses.push('d.document_type_id = ?');
+      params.push(typeId);
+    }
+    if (correspondentId && Number.isInteger(correspondentId)) {
+      clauses.push('d.correspondent_id = ?');
+      params.push(correspondentId);
+    }
+    if (ocrStatus && ['pending', 'extracted', 'ai_verified', 'needs_review'].includes(ocrStatus)) {
+      clauses.push('d.ocr_status = ?');
+      params.push(ocrStatus);
+    }
+    if (tagId && Number.isInteger(tagId)) {
+      clauses.push('EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id AND dt.tag_id = ?)');
+      params.push(tagId);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = await db.query<Record<string, unknown>>(
+      `SELECT d.* FROM documents d ${where} ORDER BY d.created_at DESC, d.id DESC`,
+      params
+    );
+
+    const allowed: Array<Record<string, unknown>> = [];
+    for (const row of rows) {
+      if (await canAccessDocument(db, req.user!, Number(row.id), 'read')) {
+        allowed.push(row);
+      }
+    }
+
+    const documents = await enrichDocuments(db, allowed, req.user!);
+    res.json({ documents });
+  });
+
+  app.post(
+    '/api/v1/documents',
+    requireAuth,
+    requirePermission('documents.write'),
+    upload.single('file'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const titleInput = typeof req.body.title === 'string' ? req.body.title.trim() : '';
+        const textContent = typeof req.body.textContent === 'string' ? req.body.textContent.trim() : '';
+        const ownerIdInput = req.body.ownerId ? Number(req.body.ownerId) : req.user!.id;
+        const runAi = req.body.runAi !== 'false' && req.body.runAi !== false;
+
+        if (!req.file && !textContent) {
+          res.status(400).json({ error: 'Bitte eine Datei hochladen oder Dokumenttext eingeben.' });
+          return;
+        }
+
+        const asn = await generateNextAsn(db);
+        const originalFilename = req.file?.originalname || `${titleInput || asn}.txt`;
+        const storedFilename = req.file?.filename || null;
+        const mimeType = req.file?.mimetype || 'text/plain';
+        const fileSize = req.file?.size || Buffer.byteLength(textContent, 'utf8');
+        const title = titleInput || path.parse(originalFilename).name || asn;
+
+        let checksum = '';
+        if (req.file) {
+          const buf = fs.readFileSync(req.file.path);
+          checksum = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+        } else {
+          checksum = crypto.createHash('sha256').update(textContent).digest('hex').slice(0, 16);
+        }
+
+        const finalOwnerId =
+          hasPermission(req.user!, 'documents.assign') && Number.isInteger(ownerIdInput)
+            ? ownerIdInput
+            : req.user!.id;
+
+        const inserted = await db.run(
+          `INSERT INTO documents (
+            archive_serial_number, title, original_filename, stored_filename, mime_type,
+            file_size, checksum, owner_id, ocr_raw_text, ocr_status, ocr_confidence
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            asn,
+            title,
+            originalFilename,
+            storedFilename,
+            mimeType,
+            fileSize,
+            checksum,
+            finalOwnerId,
+            textContent,
+            req.file ? 'pending' : 'extracted',
+            req.file ? 0 : 100,
+          ]
+        );
+
+        const docId = inserted.lastInsertRowid;
+        const jobIds = await enqueueDocumentPipeline(db, docId, {
+          hasFile: Boolean(req.file),
+          runAi,
+        });
+
+        const docRow = await db.get<Record<string, unknown>>('SELECT * FROM documents WHERE id = ?', [
+          docId,
+        ]);
+        const [enriched] = docRow ? await enrichDocuments(db, [docRow], req.user!) : [];
+        res.status(201).json({ document: enriched, queuedJobs: jobIds });
+      } catch (err) {
+        console.error('Upload error:', err);
+        res.status(500).json({ error: 'Dokument konnte nicht gespeichert werden.' });
+      }
+    }
+  );
+
+  app.get('/api/v1/documents/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Ungültige Dokument-ID.' });
+      return;
+    }
+    if (!(await canAccessDocument(db, req.user!, id, 'read'))) {
+      res.status(403).json({ error: 'Kein Lesezugriff auf dieses Dokument.' });
+      return;
+    }
+    const row = await db.get<Record<string, unknown>>('SELECT * FROM documents WHERE id = ?', [id]);
+    if (!row) {
+      res.status(404).json({ error: 'Dokument nicht gefunden.' });
+      return;
+    }
+    const [document] = await enrichDocuments(db, [row], req.user!);
+    const jobs = await db.query(
+      'SELECT * FROM async_jobs WHERE document_id = ? ORDER BY id DESC LIMIT 15',
+      [id]
+    );
+    const events = hasPermission(req.user!, 'calendar.read')
+      ? await db.query(
+          'SELECT * FROM calendar_events WHERE document_id = ? ORDER BY event_date ASC',
+          [id]
+        )
+      : [];
+    res.json({ document, jobs, events });
+  });
+
+  app.patch('/api/v1/documents/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Ungültige Dokument-ID.' });
+      return;
+    }
+    if (!(await canAccessDocument(db, req.user!, id, 'write'))) {
+      res.status(403).json({ error: 'Keine Schreibberechtigung für dieses Dokument.' });
+      return;
+    }
+
+    const schema = z.object({
+      title: z.string().min(1).max(300).optional(),
+      correspondentId: z.number().int().nullable().optional(),
+      documentTypeId: z.number().int().nullable().optional(),
+      documentDate: z.string().nullable().optional(),
+      ownerId: z.number().int().nullable().optional(),
+      ocrVerifiedText: z.string().optional(),
+      ocrStatus: z.enum(['pending', 'extracted', 'ai_verified', 'needs_review']).optional(),
+      aiSummary: z.string().optional(),
+      tagIds: z.array(z.number().int()).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Ungültige Dokumentdaten.' });
+      return;
+    }
+
+    const d = parsed.data;
+    const current = await db.get<Record<string, unknown>>('SELECT * FROM documents WHERE id = ?', [id]);
+    if (!current) {
+      res.status(404).json({ error: 'Dokument nicht gefunden.' });
+      return;
+    }
+
+    const nextOwnerId =
+      d.ownerId !== undefined &&
+      (hasPermission(req.user!, 'documents.assign') ||
+        hasPermission(req.user!, 'documents.manage_all'))
+        ? d.ownerId
+        : current.owner_id;
+
+    await db.run(
+      `UPDATE documents SET
+        title = ?,
+        correspondent_id = ?,
+        document_type_id = ?,
+        document_date = ?,
+        owner_id = ?,
+        ocr_verified_text = ?,
+        ocr_status = ?,
+        ai_summary = ?,
+        updated_at = datetime('now')
+       WHERE id = ?`,
+      [
+        d.title ?? current.title,
+        d.correspondentId !== undefined ? d.correspondentId : current.correspondent_id,
+        d.documentTypeId !== undefined ? d.documentTypeId : current.document_type_id,
+        d.documentDate !== undefined ? d.documentDate : current.document_date,
+        nextOwnerId,
+        d.ocrVerifiedText !== undefined ? d.ocrVerifiedText : current.ocr_verified_text,
+        d.ocrStatus ?? current.ocr_status,
+        d.aiSummary !== undefined ? d.aiSummary : current.ai_summary,
+        id,
+      ]
+    );
+
+    if (nextOwnerId !== current.owner_id) {
+      await db.run('UPDATE calendar_events SET owner_id = ? WHERE document_id = ?', [
+        nextOwnerId ?? null,
+        id,
+      ]);
+    }
+
+    if (d.tagIds) {
+      await db.run('DELETE FROM document_tags WHERE document_id = ?', [id]);
+      for (const tid of d.tagIds) {
+        await db.run('INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)', [
+          id,
+          tid,
+        ]);
+      }
+    }
+
+    const updated = await db.get<Record<string, unknown>>('SELECT * FROM documents WHERE id = ?', [id]);
+    const [document] = updated ? await enrichDocuments(db, [updated], req.user!) : [];
+    res.json({ document });
+  });
+
+  app.delete('/api/v1/documents/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Ungültige Dokument-ID.' });
+      return;
+    }
+    if (!(await canAccessDocument(db, req.user!, id, 'delete'))) {
+      res.status(403).json({ error: 'Keine Berechtigung zum Löschen dieses Dokuments.' });
+      return;
+    }
+    const row = await db.get<{ stored_filename: string | null }>(
+      'SELECT stored_filename FROM documents WHERE id = ?',
+      [id]
+    );
+    if (row?.stored_filename) {
+      const resolved = path.resolve(UPLOADS_DIR, path.basename(row.stored_filename));
+      if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
+        fs.unlinkSync(resolved);
+      }
+    }
+    await db.run('DELETE FROM calendar_events WHERE document_id = ?', [id]);
+    await db.run('DELETE FROM documents WHERE id = ?', [id]);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/v1/documents/:id/file', requireAuth, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || !(await canAccessDocument(db, req.user!, id, 'download'))) {
+      res.status(403).json({ error: 'Kein Lesezugriff auf diese Datei.' });
+      return;
+    }
+    const row = await db.get<{
+      stored_filename: string | null;
+      original_filename: string;
+      mime_type: string;
+      ocr_verified_text: string;
+      ocr_raw_text: string;
+    }>(
+      'SELECT stored_filename, original_filename, mime_type, ocr_verified_text, ocr_raw_text FROM documents WHERE id = ?',
+      [id]
+    );
+    if (!row) {
+      res.status(404).json({ error: 'Dokument nicht gefunden.' });
+      return;
+    }
+    if (row.stored_filename) {
+      const resolved = path.resolve(UPLOADS_DIR, path.basename(row.stored_filename));
+      if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
+        res.setHeader('Content-Type', row.mime_type);
+        res.setHeader(
+          'Content-Disposition',
+          `inline; filename="${path.basename(row.original_filename).replace(/"/g, '')}"`
+        );
+        res.sendFile(resolved);
+        return;
+      }
+    }
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send(row.ocr_verified_text || row.ocr_raw_text || '');
+  });
+
+  app.post('/api/v1/documents/:id/process', requireAuth, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || !(await canAccessDocument(db, req.user!, id, 'write'))) {
+      res.status(403).json({ error: 'Keine Berechtigung zur Verarbeitung.' });
+      return;
+    }
+    const schema = z.object({
+      jobs: z
+        .array(
+          z.enum(['ocr_extract', 'ai_ocr_verify', 'ai_categorize', 'ai_embed', 'ai_calendar_extract'])
+        )
+        .min(1),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Ungültige Job-Auswahl.' });
+      return;
+    }
+
+    const aiStatus = await getAiRuntimeStatus(db);
+    const hasAiJob = parsed.data.jobs.some((j) => j.startsWith('ai_'));
+    if (hasAiJob && !aiStatus.enabled) {
+      res.status(400).json({ error: 'KI-Funktionen sind derzeit deaktiviert oder nicht konfiguriert.' });
+      return;
+    }
+
+    const ids: number[] = [];
+    for (const jt of parsed.data.jobs) {
+      ids.push(await enqueueJob(db, id, jt as JobType));
+    }
+    res.status(202).json({ queuedJobs: ids });
+  });
+
+  app.put('/api/v1/documents/:id/permissions', requireAuth, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Ungültige Dokument-ID.' });
+      return;
+    }
+    const caps = await getDocumentCapabilities(db, req.user!, id);
+    if (!caps.canShare) {
+      res.status(403).json({
+        error:
+          'Keine Berechtigung zur Freigabe dieses Dokuments. Ein Administrator muss das Freigaberecht erteilen.',
+      });
+      return;
+    }
+
+    const schema = z.object({
+      ownerId: z.number().int().nullable().optional(),
+      permissions: z.array(
+        z.object({
+          principalType: z.enum(['user', 'group']),
+          principalId: z.number().int().positive(),
+          canRead: z.boolean().optional(),
+          canWrite: z.boolean().optional(),
+          canDelete: z.boolean().optional(),
+          accessLevel: z.enum(['read', 'write', 'admin']).optional(),
+        })
+      ),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Ungültige Zugriffsregeln.' });
+      return;
+    }
+
+    const currentDoc = await db.get<{ owner_id: number | null }>(
+      'SELECT owner_id FROM documents WHERE id = ?',
+      [id]
+    );
+    if (!currentDoc) {
+      res.status(404).json({ error: 'Dokument nicht gefunden.' });
+      return;
+    }
+
+    // Only users with canChangeOwner (documents.manage_all or documents.assign) may reassign ownership
+    if (
+      parsed.data.ownerId !== undefined &&
+      parsed.data.ownerId !== (currentDoc.owner_id ?? null)
+    ) {
+      if (!caps.canChangeOwner) {
+        res.status(403).json({
+          error: 'Sie dürfen den Dokument-Eigentümer nicht ändern, nur Freigaben verwalten.',
+        });
+        return;
+      }
+      if (parsed.data.ownerId !== null) {
+        const ownerExists = await db.get<{ id: number }>('SELECT id FROM users WHERE id = ?', [
+          parsed.data.ownerId,
+        ]);
+        if (!ownerExists) {
+          res.status(400).json({ error: 'Ausgewählter Eigentümer existiert nicht.' });
+          return;
+        }
+      }
+      await db.run("UPDATE documents SET owner_id = ?, updated_at = datetime('now') WHERE id = ?", [
+        parsed.data.ownerId,
+        id,
+      ]);
+      await db.run('UPDATE calendar_events SET owner_id = ? WHERE document_id = ?', [
+        parsed.data.ownerId ?? null,
+        id,
+      ]);
+    }
+
+    // Deduplicate & validate every principal and permission combination
+    const deduped = new Map<
+      string,
+      {
+        principalType: 'user' | 'group';
+        principalId: number;
+        canRead: boolean;
+        canWrite: boolean;
+        canDelete: boolean;
+        accessLevel: 'read' | 'write' | 'admin';
+      }
+    >();
+
+    for (const raw of parsed.data.permissions) {
+      const canRead =
+        raw.canRead !== undefined
+          ? raw.canRead
+          : raw.accessLevel
+            ? true
+            : false;
+      const canWrite =
+        raw.canWrite !== undefined
+          ? raw.canWrite
+          : raw.accessLevel === 'write' || raw.accessLevel === 'admin';
+      const canDelete =
+        raw.canDelete !== undefined ? raw.canDelete : raw.accessLevel === 'admin';
+
+      if (!canRead && !canWrite && !canDelete) {
+        res.status(400).json({
+          error: 'Jede Freigabe muss mindestens eine Berechtigung (Lesen, Bearbeiten oder Löschen) enthalten.',
+        });
+        return;
+      }
+
+      if (raw.principalType === 'user') {
+        const u = await db.get<{ id: number }>('SELECT id FROM users WHERE id = ?', [raw.principalId]);
+        if (!u) {
+          res.status(400).json({ error: `Benutzer #${raw.principalId} existiert nicht.` });
+          return;
+        }
+      } else {
+        const g = await db.get<{ id: number }>('SELECT id FROM user_groups WHERE id = ?', [
+          raw.principalId,
+        ]);
+        if (!g) {
+          res.status(400).json({ error: `Gruppe #${raw.principalId} existiert nicht.` });
+          return;
+        }
+      }
+
+      const accessLevel: 'read' | 'write' | 'admin' = canDelete
+        ? 'admin'
+        : canWrite
+          ? 'write'
+          : 'read';
+      deduped.set(`${raw.principalType}:${raw.principalId}`, {
+        principalType: raw.principalType,
+        principalId: raw.principalId,
+        canRead,
+        canWrite,
+        canDelete,
+        accessLevel,
+      });
+    }
+
+    await db.run('DELETE FROM document_permissions WHERE document_id = ?', [id]);
+    for (const p of deduped.values()) {
+      await db.run(
+        `INSERT INTO document_permissions (
+          document_id, principal_type, principal_id, access_level, can_read, can_write, can_delete
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          p.principalType,
+          p.principalId,
+          p.accessLevel,
+          p.canRead ? 1 : 0,
+          p.canWrite ? 1 : 0,
+          p.canDelete ? 1 : 0,
+        ]
+      );
+    }
+
+    const updated = await db.get<Record<string, unknown>>('SELECT * FROM documents WHERE id = ?', [id]);
+    const [document] = updated ? await enrichDocuments(db, [updated], req.user!) : [];
+    res.json({ document });
+  });
+
+  // =========================================================================
+  // AI Semantic + Hybrid Search
+  // =========================================================================
+
+  app.post(
+    '/api/v1/search/semantic',
+    requireAuth,
+    requireAnyPermission(['documents.read', 'documents.read_all', 'documents.manage_all']),
+    async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      query: z.string().min(2).max(500),
+      includeAiAnswer: z.boolean().optional().default(true),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Suchbegriff zu kurz.' });
+      return;
+    }
+
+    const queryText = parsed.data.query.trim();
+    const aiStatus = await getAiRuntimeStatus(db);
+
+    const allDocs = await db.query<Record<string, unknown>>(
+      'SELECT * FROM documents ORDER BY created_at DESC'
+    );
+    const accessible: Array<Record<string, unknown>> = [];
+    for (const d of allDocs) {
+      if (await canAccessDocument(db, req.user!, Number(d.id), 'read')) {
+        accessible.push(d);
+      }
+    }
+
+    let queryVector: number[] = [];
+    let embeddingMode: 'semantic-hybrid' | 'lexical-fallback' = 'lexical-fallback';
+    if (aiStatus.enabled) {
+      try {
+        queryVector = await generateEmbeddingWithAi(db, queryText);
+        if (queryVector.length > 0) {
+          embeddingMode = 'semantic-hybrid';
+        }
+      } catch (err) {
+        console.warn('Query embedding failed, falling back to lexical scoring:', err);
+      }
+    }
+
+    const tokens = queryText
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length >= 2);
+
+    const scored = await Promise.all(
+      accessible.map(async (doc) => {
+        const corpus = `${doc.title} ${doc.ai_summary} ${doc.ocr_verified_text || doc.ocr_raw_text}`.toLowerCase();
+        let lexicalHits = 0;
+        for (const tok of tokens) {
+          if (corpus.includes(tok)) lexicalHits++;
+        }
+        const lexicalScore = tokens.length > 0 ? lexicalHits / tokens.length : 0;
+
+        let vectorScore = 0;
+        if (queryVector.length > 0) {
+          let docVec: number[] | null = null;
+          if (typeof doc.embedding_json === 'string' && doc.embedding_json.startsWith('[')) {
+            try {
+              docVec = JSON.parse(doc.embedding_json) as number[];
+            } catch {
+              docVec = null;
+            }
+          } else if (aiStatus.enabled) {
+            try {
+              const generated = await generateEmbeddingWithAi(
+                db,
+                `${doc.title}\n${doc.ai_summary}\n${doc.ocr_verified_text || doc.ocr_raw_text}`
+              );
+              if (generated.length > 0) {
+                docVec = generated;
+                await db.run('UPDATE documents SET embedding_json = ? WHERE id = ?', [
+                  JSON.stringify(generated),
+                  doc.id,
+                ]);
+              }
+            } catch {
+              // ignore individual doc embedding error
+            }
+          }
+          if (docVec && docVec.length === queryVector.length) {
+            vectorScore = Math.max(0, cosineSimilarity(queryVector, docVec));
+          }
+        }
+
+        const combined =
+          queryVector.length > 0 ? vectorScore * 0.65 + lexicalScore * 0.35 : lexicalScore;
+        return { doc, score: Number(combined.toFixed(4)), lexicalScore, vectorScore };
+      })
+    );
+
+    const top = scored
+      .filter((s) => s.score > 0.12)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 12);
+
+    const enrichedTop = await enrichDocuments(
+      db,
+      top.map((t) => t.doc)
+    );
+    const results = enrichedTop.map((doc, i) => ({
+      document: doc,
+      score: top[i].score,
+      vectorScore: Number(top[i].vectorScore.toFixed(3)),
+      lexicalScore: Number(top[i].lexicalScore.toFixed(3)),
+    }));
+
+    let aiAnswer: string | null = null;
+    let aiError: string | null = null;
+    if (parsed.data.includeAiAnswer && aiStatus.enabled && results.length > 0) {
+      try {
+        aiAnswer = await answerSemanticQueryWithAi(
+          db,
+          queryText,
+          results.slice(0, 5).map((r) => ({
+            id: Number(r.document.id),
+            asn: String(r.document.archive_serial_number),
+            title: String(r.document.title),
+            correspondent: (r.document.correspondent_name as string) || null,
+            documentDate: (r.document.document_date as string) || null,
+            excerpt: String(r.document.ocr_verified_text || r.document.ocr_raw_text || ''),
+          }))
+        );
+      } catch (err: unknown) {
+        aiError = err instanceof Error ? err.message : 'KI-Antwort konnte nicht erstellt werden.';
+      }
+    }
+
+    res.json({
+      mode: embeddingMode,
+      aiAnswer,
+      aiError,
+      results,
+    });
+  });
+
+  // =========================================================================
+  // Calendar Events, ICS Export/Import, Live ICS Feed & External Calendar Sync
+  // =========================================================================
+
+  async function loadVisibleCalendarEvents(
+    user: AuthUser,
+    options?: {
+      includeDismissed?: boolean;
+      includeExternal?: boolean;
+      includePending?: boolean;
+      eventId?: number;
+    }
+  ): Promise<Array<Record<string, unknown>>> {
+    const includeDismissed = options?.includeDismissed ?? true;
+    const includeExternal = options?.includeExternal ?? true;
+    const includePending = options?.includePending ?? true;
+
+    const rows = await db.query<Record<string, unknown>>(
+      `SELECT e.*,
+              d.title as document_title,
+              d.archive_serial_number as document_asn,
+              s.color as sync_source_color
+       FROM calendar_events e
+       LEFT JOIN documents d ON d.id = e.document_id
+       LEFT JOIN calendar_sync_sources s ON s.id = e.sync_source_id
+       ORDER BY e.event_date ASC, e.event_time ASC`
+    );
+
+    const visible: Array<Record<string, unknown>> = [];
+    for (const r of rows) {
+      if (options?.eventId && Number(r.id) !== options.eventId) continue;
+      if (!includeDismissed && r.status === 'dismissed') continue;
+      if (!includePending && r.status === 'pending_review') continue;
+
+      const isExternal = r.sync_source_id !== null && r.sync_source_id !== undefined;
+      if (isExternal && !includeExternal) continue;
+
+      if (isExternal) {
+        // Externally synced calendars are strictly private to their owning user
+        if (r.owner_id !== null && r.owner_id !== undefined && Number(r.owner_id) === user.id) {
+          visible.push(r);
+        }
+        continue;
+      }
+
+      if (r.document_id !== null && r.document_id !== undefined) {
+        // Document-linked calendar entries strictly require live read permission on that document.
+        // Revoking document access (share, group membership, ownership, or documents.read) immediately hides the event.
+        if (await canAccessDocument(db, user, Number(r.document_id), 'read')) {
+          visible.push(r);
+        }
+        continue;
+      }
+
+      // Standalone (non-document) manual or imported events are private to their owner
+      if (
+        (r.owner_id !== null && r.owner_id !== undefined && Number(r.owner_id) === user.id) ||
+        ((r.owner_id === null || r.owner_id === undefined) &&
+          hasPermission(user, 'documents.manage_all'))
+      ) {
+        visible.push(r);
+      }
+    }
+    return visible;
+  }
+
+  function formatSyncSourceForClient(src: CalendarSyncSourceRow) {
+    const pw = hasCalendarSyncPassword(src.id);
+    return {
+      ...src,
+      enabled: Boolean(src.enabled),
+      has_password: pw.hasPassword,
+      password_from_env: pw.fromEnv,
+    };
+  }
+
+  app.get(
+    '/api/v1/calendar/events',
+    requireAuth,
+    requirePermission('calendar.read'),
+    async (req: AuthedRequest, res) => {
+      const visible = await loadVisibleCalendarEvents(req.user!);
+      res.json({ events: visible });
+    }
+  );
+
+  app.get(
+    '/api/v1/calendar/export.ics',
+    requireAuth,
+    requirePermission('calendar.read'),
+    async (req: AuthedRequest, res) => {
+    const includeExternal = req.query.includeExternal === 'true';
+    const includePending = req.query.includePending !== 'false';
+    const rawEventId = req.query.eventId ? Number(req.query.eventId) : undefined;
+    const eventId = rawEventId && Number.isInteger(rawEventId) ? rawEventId : undefined;
+
+    const visible = await loadVisibleCalendarEvents(req.user!, {
+      includeDismissed: false,
+      includeExternal,
+      includePending,
+      eventId,
+    });
+
+    if (eventId && visible.length === 0) {
+      res.status(404).json({ error: 'Termin nicht gefunden oder kein Zugriff.' });
+      return;
+    }
+
+    const ics = generateIcsCalendar(
+      visible as unknown as ExportableCalendarEvent[],
+      eventId ? 'Archivium Termin' : 'Archivium Fristen & Termine'
+    );
+    const filename = eventId ? `archivium-termin-${eventId}.ics` : 'archivium-kalender.ics';
+    res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(ics);
+  });
+
+  app.post(
+    '/api/v1/calendar/import-ics',
+    requireAuth,
+    requirePermission('calendar.write'),
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        icsContent: z.string().min(20).max(2 * 1024 * 1024),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Bitte eine gültige .ics-Datei (max. 2 MB) übermitteln.' });
+        return;
+      }
+
+      const events = parseIcsEvents(parsed.data.icsContent, 500);
+      if (events.length === 0) {
+        res.status(400).json({ error: 'Keine gültigen Termine (VEVENT) in der ICS-Datei gefunden.' });
+        return;
+      }
+
+      let created = 0;
+      let updated = 0;
+
+      for (const ev of events) {
+        const existing = await db.get<{ id: number }>(
+          `SELECT id FROM calendar_events
+           WHERE owner_id = ? AND sync_source_id IS NULL AND external_uid = ?`,
+          [req.user!.id, ev.uid]
+        );
+        if (existing) {
+          await db.run(
+            `UPDATE calendar_events
+             SET title = ?, description = ?, event_date = ?, event_time = ?, category = ?, status = ?
+             WHERE id = ?`,
+            [ev.title, ev.description, ev.eventDate, ev.eventTime, ev.category, ev.status, existing.id]
+          );
+          updated += 1;
+        } else {
+          await db.run(
+            `INSERT INTO calendar_events
+              (document_id, owner_id, title, description, event_date, event_time, category, ai_extracted, status, reminder_days, external_uid, sync_source_id, external_source_name)
+             VALUES (NULL, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, NULL, NULL)`,
+            [
+              req.user!.id,
+              ev.title,
+              ev.description,
+              ev.eventDate,
+              ev.eventTime,
+              ev.category,
+              ev.status,
+              ev.uid,
+            ]
+          );
+          created += 1;
+        }
+      }
+
+      res.json({
+        ok: true,
+        importedTotal: events.length,
+        created,
+        updated,
+      });
+    }
+  );
+
+  // --- Personal ICS Subscription Feed (Lokal -> Extern) ---
+
+  app.get(
+    '/api/v1/calendar/feed-settings',
+    requireAuth,
+    requirePermission('calendar.read'),
+    async (req: AuthedRequest, res) => {
+      const row = await db.get<{
+        include_external: number;
+        include_pending: number;
+        created_at: string;
+        last_accessed_at: string | null;
+      }>(
+        'SELECT include_external, include_pending, created_at, last_accessed_at FROM calendar_feed_tokens WHERE user_id = ?',
+        [req.user!.id]
+      );
+
+      const settings = await getSettingMap(db);
+      const configuredAppUrl = resolveEffectiveAppSetting('APP_URL', settings).value.replace(/\/+$/, '');
+
+      res.json({
+        active: Boolean(row),
+        includeExternal: Boolean(row?.include_external),
+        includePending: row ? Boolean(row.include_pending) : true,
+        createdAt: row?.created_at || null,
+        lastAccessedAt: row?.last_accessed_at || null,
+        publicBaseUrl: configuredAppUrl || null,
+      });
+    }
+  );
+
+  app.post(
+    '/api/v1/calendar/feed-token',
+    requireAuth,
+    requirePermission('calendar.read'),
+    async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      includeExternal: z.boolean().optional().default(false),
+      includePending: z.boolean().optional().default(true),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Ungültige Feed-Einstellungen.' });
+      return;
+    }
+
+    const token = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashToken(token);
+    const existing = await db.get<{ id: number }>(
+      'SELECT id FROM calendar_feed_tokens WHERE user_id = ?',
+      [req.user!.id]
+    );
+
+    if (existing) {
+      await db.run(
+        `UPDATE calendar_feed_tokens
+         SET token_hash = ?, include_external = ?, include_pending = ?, created_at = ?, last_accessed_at = NULL
+         WHERE user_id = ?`,
+        [
+          tokenHash,
+          parsed.data.includeExternal ? 1 : 0,
+          parsed.data.includePending ? 1 : 0,
+          new Date().toISOString(),
+          req.user!.id,
+        ]
+      );
+    } else {
+      await db.run(
+        `INSERT INTO calendar_feed_tokens (user_id, token_hash, include_external, include_pending)
+         VALUES (?, ?, ?, ?)`,
+        [
+          req.user!.id,
+          tokenHash,
+          parsed.data.includeExternal ? 1 : 0,
+          parsed.data.includePending ? 1 : 0,
+        ]
+      );
+    }
+
+    const settings = await getSettingMap(db);
+    const configuredAppUrl = resolveEffectiveAppSetting('APP_URL', settings).value.replace(/\/+$/, '');
+    const feedPath = `/api/v1/calendar/feed/${token}.ics`;
+
+    res.status(201).json({
+      active: true,
+      feedPath,
+      publicBaseUrl: configuredAppUrl || null,
+      includeExternal: parsed.data.includeExternal,
+      includePending: parsed.data.includePending,
+    });
+  });
+
+  app.patch(
+    '/api/v1/calendar/feed-settings',
+    requireAuth,
+    requirePermission('calendar.read'),
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        includeExternal: z.boolean().optional(),
+        includePending: z.boolean().optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Feed-Optionen.' });
+        return;
+      }
+      const existing = await db.get<{
+        include_external: number;
+        include_pending: number;
+      }>(
+        'SELECT include_external, include_pending FROM calendar_feed_tokens WHERE user_id = ?',
+        [req.user!.id]
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Kein aktiver ICS-Abo-Feed vorhanden.' });
+        return;
+      }
+      const nextExternal =
+        parsed.data.includeExternal !== undefined
+          ? parsed.data.includeExternal
+            ? 1
+            : 0
+          : existing.include_external;
+      const nextPending =
+        parsed.data.includePending !== undefined
+          ? parsed.data.includePending
+            ? 1
+            : 0
+          : existing.include_pending;
+
+      await db.run(
+        'UPDATE calendar_feed_tokens SET include_external = ?, include_pending = ? WHERE user_id = ?',
+        [nextExternal, nextPending, req.user!.id]
+      );
+
+      res.json({
+        active: true,
+        includeExternal: Boolean(nextExternal),
+        includePending: Boolean(nextPending),
+      });
+    }
+  );
+
+  app.delete(
+    '/api/v1/calendar/feed-token',
+    requireAuth,
+    requirePermission('calendar.read'),
+    async (req: AuthedRequest, res) => {
+      await db.run('DELETE FROM calendar_feed_tokens WHERE user_id = ?', [req.user!.id]);
+      res.json({ ok: true });
+    }
+  );
+
+  // Public token-authenticated ICS subscription endpoint for Apple Calendar, Google Calendar, Outlook, Nextcloud, Thunderbird
+  app.get('/api/v1/calendar/feed/:token.ics', async (req, res) => {
+    const rawToken = String(req.params.token || '').trim();
+    if (!/^[a-f0-9]{64}$/i.test(rawToken)) {
+      res.status(404).type('text/plain').send('Not found');
+      return;
+    }
+    const tokenHash = hashToken(rawToken);
+    const feedRow = await db.get<{
+      id: number;
+      user_id: number;
+      include_external: number;
+      include_pending: number;
+    }>(
+      'SELECT id, user_id, include_external, include_pending FROM calendar_feed_tokens WHERE token_hash = ?',
+      [tokenHash]
+    );
+    if (!feedRow) {
+      res.status(404).type('text/plain').send('Not found');
+      return;
+    }
+
+    const user = await loadAuthUser(db, feedRow.user_id);
+    if (!user || !user.is_active || !hasPermission(user, 'calendar.read')) {
+      res.status(404).type('text/plain').send('Not found');
+      return;
+    }
+
+    await db.run('UPDATE calendar_feed_tokens SET last_accessed_at = ? WHERE id = ?', [
+      new Date().toISOString(),
+      feedRow.id,
+    ]);
+
+    const visible = await loadVisibleCalendarEvents(user, {
+      includeDismissed: false,
+      includeExternal: Boolean(feedRow.include_external),
+      includePending: Boolean(feedRow.include_pending),
+    });
+
+    const ics = generateIcsCalendar(
+      visible as unknown as ExportableCalendarEvent[],
+      `Archivium (${user.display_name})`
+    );
+    res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+    res.setHeader('Content-Disposition', 'inline; filename="archivium-feed.ics"');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.send(ics);
+  });
+
+  // --- External Calendar Sync Sources (ICS/Webcal & CalDAV) ---
+
+  app.get(
+    '/api/v1/calendar/sync/sources',
+    requireAuth,
+    requirePermission('calendar.read'),
+    async (req: AuthedRequest, res) => {
+      const rows = await db.query<CalendarSyncSourceRow>(
+        'SELECT * FROM calendar_sync_sources WHERE owner_id = ? ORDER BY id DESC',
+        [req.user!.id]
+      );
+      res.json({
+        sources: rows.map(formatSyncSourceForClient),
+        envCaldavConfigured: Boolean((process.env.CALDAV_PASSWORD || '').trim()),
+      });
+    }
+  );
+
+  app.post(
+    '/api/v1/calendar/sync/sources',
+    requireAuth,
+    requirePermission('calendar.write'),
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        name: z.string().min(2).max(120),
+        sourceType: z.enum(['ics_url', 'caldav']).default('ics_url'),
+        url: z.string().min(8).max(1000),
+        syncDirection: z.enum(['pull', 'push', 'bidirectional']).optional().default('pull'),
+        authUsername: z.string().max(180).optional().default(''),
+        authPassword: z.string().max(256).optional(),
+        color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional().default('#4f46e5'),
+        autoSyncMinutes: z.number().int().min(0).max(10080).optional().default(60),
+        enabled: z.boolean().optional().default(true),
+        syncNow: z.boolean().optional().default(true),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Bitte gültigen Namen und eine externe Kalender-URL angeben.' });
+        return;
+      }
+
+      const d = parsed.data;
+      let normalizedUrl: string;
+      try {
+        normalizedUrl = normalizeExternalCalendarUrl(d.url);
+      } catch (err: unknown) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Ungültige externe Kalender-URL.',
+        });
+        return;
+      }
+
+      const effectiveDirection = d.sourceType === 'ics_url' ? 'pull' : d.syncDirection;
+
+      const inserted = await db.run(
+        `INSERT INTO calendar_sync_sources
+          (owner_id, name, source_type, url, sync_direction, auth_username, color, auto_sync_minutes, enabled, last_sync_status, last_sync_message)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', '')`,
+        [
+          req.user!.id,
+          d.name.trim(),
+          d.sourceType,
+          normalizedUrl,
+          effectiveDirection,
+          d.authUsername.trim(),
+          d.color,
+          d.autoSyncMinutes,
+          d.enabled ? 1 : 0,
+        ]
+      );
+
+      const sourceId = inserted.lastInsertRowid;
+      if (d.authPassword) {
+        setRuntimeCalendarSyncPassword(sourceId, d.authPassword);
+      }
+
+      let source = await db.get<CalendarSyncSourceRow>(
+        'SELECT * FROM calendar_sync_sources WHERE id = ?',
+        [sourceId]
+      );
+      if (!source) {
+        res.status(500).json({ error: 'Kalenderquelle konnte nicht gespeichert werden.' });
+        return;
+      }
+
+      let syncResult = null;
+      let syncError: string | null = null;
+      if (d.syncNow && d.enabled) {
+        try {
+          syncResult = await syncExternalCalendarSource(db, source, d.authPassword);
+        } catch (err: unknown) {
+          syncError = err instanceof Error ? err.message : 'Erste Synchronisation fehlgeschlagen.';
+        }
+        source = (await db.get<CalendarSyncSourceRow>(
+          'SELECT * FROM calendar_sync_sources WHERE id = ?',
+          [sourceId]
+        )) || source;
+      }
+
+      res.status(201).json({
+        source: formatSyncSourceForClient(source),
+        syncResult,
+        syncError,
+      });
+    }
+  );
+
+  app.patch(
+    '/api/v1/calendar/sync/sources/:id',
+    requireAuth,
+    requirePermission('calendar.write'),
+    async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige Quellen-ID.' });
+        return;
+      }
+      const existing = await db.get<CalendarSyncSourceRow>(
+        'SELECT * FROM calendar_sync_sources WHERE id = ? AND owner_id = ?',
+        [id, req.user!.id]
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Externe Kalenderquelle nicht gefunden.' });
+        return;
+      }
+
+      const schema = z.object({
+        name: z.string().min(2).max(120).optional(),
+        url: z.string().min(8).max(1000).optional(),
+        syncDirection: z.enum(['pull', 'push', 'bidirectional']).optional(),
+        authUsername: z.string().max(180).optional(),
+        authPassword: z.string().max(256).optional(),
+        color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+        autoSyncMinutes: z.number().int().min(0).max(10080).optional(),
+        enabled: z.boolean().optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Einstellungen für Kalenderquelle.' });
+        return;
+      }
+
+      const d = parsed.data;
+      let nextUrl = existing.url;
+      if (d.url !== undefined) {
+        try {
+          nextUrl = normalizeExternalCalendarUrl(d.url);
+        } catch (err: unknown) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Ungültige externe Kalender-URL.',
+          });
+          return;
+        }
+      }
+
+      const nextDirection =
+        existing.source_type === 'ics_url' ? 'pull' : d.syncDirection ?? existing.sync_direction;
+
+      await db.run(
+        `UPDATE calendar_sync_sources
+         SET name = ?, url = ?, sync_direction = ?, auth_username = ?, color = ?, auto_sync_minutes = ?, enabled = ?
+         WHERE id = ? AND owner_id = ?`,
+        [
+          d.name?.trim() ?? existing.name,
+          nextUrl,
+          nextDirection,
+          d.authUsername !== undefined ? d.authUsername.trim() : existing.auth_username,
+          d.color ?? existing.color,
+          d.autoSyncMinutes ?? existing.auto_sync_minutes,
+          d.enabled !== undefined ? (d.enabled ? 1 : 0) : existing.enabled,
+          id,
+          req.user!.id,
+        ]
+      );
+
+      if (d.authPassword) {
+        setRuntimeCalendarSyncPassword(id, d.authPassword);
+      }
+
+      const updated = await db.get<CalendarSyncSourceRow>(
+        'SELECT * FROM calendar_sync_sources WHERE id = ?',
+        [id]
+      );
+      res.json({ source: updated ? formatSyncSourceForClient(updated) : null });
+    }
+  );
+
+  app.delete(
+    '/api/v1/calendar/sync/sources/:id',
+    requireAuth,
+    requirePermission('calendar.write'),
+    async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige Quellen-ID.' });
+        return;
+      }
+      const existing = await db.get<{ id: number }>(
+        'SELECT id FROM calendar_sync_sources WHERE id = ? AND owner_id = ?',
+        [id, req.user!.id]
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Externe Kalenderquelle nicht gefunden.' });
+        return;
+      }
+      clearRuntimeCalendarSyncPassword(id);
+      await db.run('DELETE FROM calendar_events WHERE sync_source_id = ?', [id]);
+      await db.run('DELETE FROM calendar_sync_sources WHERE id = ? AND owner_id = ?', [
+        id,
+        req.user!.id,
+      ]);
+      res.json({ ok: true });
+    }
+  );
+
+  app.post(
+    '/api/v1/calendar/sync/sources/:id/run',
+    requireAuth,
+    requirePermission('calendar.write'),
+    async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige Quellen-ID.' });
+        return;
+      }
+      const source = await db.get<CalendarSyncSourceRow>(
+        'SELECT * FROM calendar_sync_sources WHERE id = ? AND owner_id = ?',
+        [id, req.user!.id]
+      );
+      if (!source) {
+        res.status(404).json({ error: 'Externe Kalenderquelle nicht gefunden.' });
+        return;
+      }
+
+      const bodySchema = z.object({
+        authPassword: z.string().max(256).optional(),
+      });
+      const parsedBody = bodySchema.safeParse(req.body || {});
+      const runtimePw = parsedBody.success ? parsedBody.data.authPassword : undefined;
+      if (runtimePw) {
+        setRuntimeCalendarSyncPassword(id, runtimePw);
+      }
+
+      try {
+        const result = await syncExternalCalendarSource(db, source, runtimePw);
+        const refreshed = await db.get<CalendarSyncSourceRow>(
+          'SELECT * FROM calendar_sync_sources WHERE id = ?',
+          [id]
+        );
+        res.json({
+          ok: true,
+          result,
+          source: refreshed ? formatSyncSourceForClient(refreshed) : null,
+        });
+      } catch (err: unknown) {
+        const refreshed = await db.get<CalendarSyncSourceRow>(
+          'SELECT * FROM calendar_sync_sources WHERE id = ?',
+          [id]
+        );
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Synchronisation fehlgeschlagen.',
+          source: refreshed ? formatSyncSourceForClient(refreshed) : null,
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/calendar/sync/run-all',
+    requireAuth,
+    requirePermission('calendar.write'),
+    async (req: AuthedRequest, res) => {
+      const sources = await db.query<CalendarSyncSourceRow>(
+        'SELECT * FROM calendar_sync_sources WHERE owner_id = ? AND enabled = 1 ORDER BY id ASC',
+        [req.user!.id]
+      );
+      const results = [];
+      const errors: Array<{ sourceId: number; name: string; error: string }> = [];
+      for (const src of sources) {
+        try {
+          const r = await syncExternalCalendarSource(db, src);
+          results.push(r);
+        } catch (err: unknown) {
+          errors.push({
+            sourceId: src.id,
+            name: src.name,
+            error: err instanceof Error ? err.message : 'Synchronisation fehlgeschlagen.',
+          });
+        }
+      }
+      const updatedSources = await db.query<CalendarSyncSourceRow>(
+        'SELECT * FROM calendar_sync_sources WHERE owner_id = ? ORDER BY id DESC',
+        [req.user!.id]
+      );
+      res.json({
+        ok: errors.length === 0,
+        results,
+        errors,
+        sources: updatedSources.map(formatSyncSourceForClient),
+      });
+    }
+  );
+
+  app.post(
+    '/api/v1/calendar/events',
+    requireAuth,
+    requirePermission('calendar.write'),
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        title: z.string().min(2).max(200),
+        description: z.string().max(1500).optional().default(''),
+        eventDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        eventTime: z.string().max(10).nullable().optional(),
+        category: z.string().max(60).optional().default('Termin'),
+        documentId: z.number().int().nullable().optional(),
+        reminderDays: z.number().int().min(0).max(90).optional().default(3),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Bitte gültigen Titel und Datum (JJJJ-MM-TT) angeben.' });
+        return;
+      }
+      const d = parsed.data;
+      if (d.documentId !== null && d.documentId !== undefined) {
+        if (!(await canAccessDocument(db, req.user!, d.documentId, 'read'))) {
+          res.status(403).json({ error: 'Kein Lesezugriff auf das verknüpfte Dokument.' });
+          return;
+        }
+      }
+      const inserted = await db.run(
+        `INSERT INTO calendar_events
+          (document_id, owner_id, title, description, event_date, event_time, category, ai_extracted, status, reminder_days)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'confirmed', ?)`,
+        [
+          d.documentId ?? null,
+          req.user!.id,
+          d.title.trim(),
+          d.description.trim(),
+          d.eventDate,
+          d.eventTime || null,
+          d.category,
+          d.reminderDays,
+        ]
+      );
+      const event = await db.get(
+        `SELECT e.*, d.title as document_title, d.archive_serial_number as document_asn
+         FROM calendar_events e
+         LEFT JOIN documents d ON d.id = e.document_id
+         WHERE e.id = ?`,
+        [inserted.lastInsertRowid]
+      );
+      res.status(201).json({ event });
+    }
+  );
+
+  app.patch(
+    '/api/v1/calendar/events/:id',
+    requireAuth,
+    requirePermission('calendar.write'),
+    async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige Termin-ID.' });
+        return;
+      }
+      const current = await db.get<Record<string, unknown>>(
+        'SELECT * FROM calendar_events WHERE id = ?',
+        [id]
+      );
+      if (!current) {
+        res.status(404).json({ error: 'Termin nicht gefunden.' });
+        return;
+      }
+      const hasDocLink = current.document_id !== null && current.document_id !== undefined;
+      if (hasDocLink) {
+        const canReadDoc = await canAccessDocument(db, req.user!, Number(current.document_id), 'read');
+        if (!canReadDoc) {
+          res.status(403).json({ error: 'Kein Lesezugriff auf das verknüpfte Dokument.' });
+          return;
+        }
+        const canEditDoc = await canAccessDocument(db, req.user!, Number(current.document_id), 'write');
+        const isEventOwner =
+          current.owner_id !== null &&
+          current.owner_id !== undefined &&
+          Number(current.owner_id) === req.user!.id;
+        if (!hasPermission(req.user!, 'documents.manage_all') && !canEditDoc && !isEventOwner) {
+          res.status(403).json({ error: 'Keine Berechtigung für diesen Termin.' });
+          return;
+        }
+      } else {
+        const isEventOwner =
+          current.owner_id !== null &&
+          current.owner_id !== undefined &&
+          Number(current.owner_id) === req.user!.id;
+        if (!hasPermission(req.user!, 'documents.manage_all') && !isEventOwner) {
+          res.status(403).json({ error: 'Keine Berechtigung für diesen Termin.' });
+          return;
+        }
+      }
+
+      const schema = z.object({
+        title: z.string().min(2).max(200).optional(),
+        description: z.string().max(1500).optional(),
+        eventDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        eventTime: z.string().max(10).nullable().optional(),
+        category: z.string().max(60).optional(),
+        status: z.enum(['pending_review', 'confirmed', 'dismissed']).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Terminänderungen.' });
+        return;
+      }
+      const d = parsed.data;
+      await db.run(
+        `UPDATE calendar_events SET
+          title = ?, description = ?, event_date = ?, event_time = ?, category = ?, status = ?
+         WHERE id = ?`,
+        [
+          d.title ?? current.title,
+          d.description ?? current.description,
+          d.eventDate ?? current.event_date,
+          d.eventTime !== undefined ? d.eventTime : current.event_time,
+          d.category ?? current.category,
+          d.status ?? current.status,
+          id,
+        ]
+      );
+      const event = await db.get(
+        `SELECT e.*, d.title as document_title, d.archive_serial_number as document_asn
+         FROM calendar_events e
+         LEFT JOIN documents d ON d.id = e.document_id
+         WHERE e.id = ?`,
+        [id]
+      );
+      res.json({ event });
+    }
+  );
+
+  app.delete(
+    '/api/v1/calendar/events/:id',
+    requireAuth,
+    requirePermission('calendar.write'),
+    async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige Termin-ID.' });
+        return;
+      }
+      const current = await db.get<{ owner_id: number | null; document_id: number | null }>(
+        'SELECT owner_id, document_id FROM calendar_events WHERE id = ?',
+        [id]
+      );
+      if (!current) {
+        res.status(404).json({ error: 'Termin nicht gefunden.' });
+        return;
+      }
+      const isEventOwner =
+        current.owner_id !== null &&
+        current.owner_id !== undefined &&
+        Number(current.owner_id) === req.user!.id;
+      if (current.document_id !== null && current.document_id !== undefined) {
+        const canReadDoc = await canAccessDocument(db, req.user!, Number(current.document_id), 'read');
+        if (!canReadDoc) {
+          res.status(403).json({ error: 'Kein Lesezugriff auf das verknüpfte Dokument.' });
+          return;
+        }
+        const canModifyDoc =
+          (await canAccessDocument(db, req.user!, Number(current.document_id), 'delete')) ||
+          (await canAccessDocument(db, req.user!, Number(current.document_id), 'write'));
+        if (!hasPermission(req.user!, 'documents.manage_all') && !canModifyDoc && !isEventOwner) {
+          res.status(403).json({ error: 'Keine Löschberechtigung.' });
+          return;
+        }
+      } else if (!hasPermission(req.user!, 'documents.manage_all') && !isEventOwner) {
+        res.status(403).json({ error: 'Keine Löschberechtigung.' });
+        return;
+      }
+      await db.run('DELETE FROM calendar_events WHERE id = ?', [id]);
+      res.json({ ok: true });
+    }
+  );
+
+  // =========================================================================
+  // Async Jobs Queue API
+  // =========================================================================
+
+  app.get(
+    '/api/v1/jobs',
+    requireAuth,
+    requireAnyPermission([
+      'documents.read',
+      'documents.read_all',
+      'documents.write',
+      'documents.manage_all',
+      'ai.manage',
+    ]),
+    async (req: AuthedRequest, res) => {
+      const jobs = await db.query<Record<string, unknown>>(
+        `SELECT j.*, d.title as document_title, d.archive_serial_number as document_asn
+         FROM async_jobs j
+         LEFT JOIN documents d ON d.id = j.document_id
+         ORDER BY j.id DESC
+         LIMIT 100`
+      );
+      const canSeeSystemJobs = hasAnyPermission(req.user!, [
+        'documents.manage_all',
+        'ai.manage',
+        'settings.manage',
+      ]);
+      const filtered = [];
+      for (const j of jobs) {
+        if (!j.document_id) {
+          if (canSeeSystemJobs) filtered.push(j);
+        } else if (
+          hasPermission(req.user!, 'documents.manage_all') ||
+          hasPermission(req.user!, 'documents.read_all') ||
+          (await canAccessDocument(db, req.user!, Number(j.document_id), 'read'))
+        ) {
+          filtered.push(j);
+        }
+      }
+      res.json({ jobs: filtered });
+    }
+  );
+
+  app.post('/api/v1/jobs/:id/retry', requireAuth, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Ungültige Job-ID.' });
+      return;
+    }
+    const job = await db.get<{ document_id: number; job_type: JobType }>(
+      'SELECT document_id, job_type FROM async_jobs WHERE id = ?',
+      [id]
+    );
+    if (!job) {
+      res.status(404).json({ error: 'Aufgabe nicht gefunden.' });
+      return;
+    }
+    if (!(await canAccessDocument(db, req.user!, job.document_id, 'write'))) {
+      res.status(403).json({ error: 'Keine Berechtigung.' });
+      return;
+    }
+    const newId = await enqueueJob(db, job.document_id, job.job_type);
+    res.status(202).json({ jobId: newId });
+  });
+
+  // =========================================================================
+  // Taxonomy (Correspondents, Document Types, Tags)
+  // =========================================================================
+
+  app.get(
+    '/api/v1/taxonomy',
+    requireAuth,
+    requireAnyPermission(['documents.read', 'documents.read_all', 'documents.write', 'documents.manage_all']),
+    async (_req, res) => {
+      const [correspondents, documentTypes, tags] = await Promise.all([
+        db.query('SELECT * FROM correspondents ORDER BY name ASC'),
+        db.query('SELECT * FROM document_types ORDER BY name ASC'),
+        db.query('SELECT * FROM tags ORDER BY name ASC'),
+      ]);
+      res.json({ correspondents, documentTypes, tags });
+    }
+  );
+
+  app.post(
+    '/api/v1/taxonomy/:kind',
+    requireAuth,
+    requirePermission('documents.write'),
+    async (req, res) => {
+      const kind = req.params.kind;
+      const schema = z.object({
+        name: z.string().min(1).max(120),
+        color: z.string().max(32).optional(),
+        description: z.string().max(300).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Name erforderlich.' });
+        return;
+      }
+
+      try {
+        if (kind === 'correspondents') {
+          const r = await db.run('INSERT INTO correspondents (name) VALUES (?)', [
+            parsed.data.name.trim(),
+          ]);
+          res.status(201).json({ id: r.lastInsertRowid, name: parsed.data.name.trim() });
+          return;
+        }
+        if (kind === 'document_types') {
+          const r = await db.run('INSERT INTO document_types (name, description) VALUES (?, ?)', [
+            parsed.data.name.trim(),
+            parsed.data.description || '',
+          ]);
+          res.status(201).json({ id: r.lastInsertRowid, name: parsed.data.name.trim() });
+          return;
+        }
+        if (kind === 'tags') {
+          const r = await db.run('INSERT INTO tags (name, color) VALUES (?, ?)', [
+            parsed.data.name.trim(),
+            parsed.data.color || '#0f766e',
+          ]);
+          res.status(201).json({
+            id: r.lastInsertRowid,
+            name: parsed.data.name.trim(),
+            color: parsed.data.color || '#0f766e',
+          });
+          return;
+        }
+        res.status(400).json({ error: 'Unbekannte Taxonomie-Kategorie.' });
+      } catch {
+        res.status(409).json({ error: 'Eintrag mit diesem Namen existiert bereits.' });
+      }
+    }
+  );
+
+  // =========================================================================
+  // Users, Groups & Granular Permissions Administration
+  // =========================================================================
+
+  app.get(
+    '/api/v1/users',
+    requireAuth,
+    requireAnyPermission([
+      'users.manage',
+      'groups.manage',
+      'documents.share',
+      'documents.assign',
+      'documents.manage_all',
+    ]),
+    async (req: AuthedRequest, res) => {
+      const canManageUsers = hasPermission(req.user!, 'users.manage');
+      const canManageGroups = hasPermission(req.user!, 'groups.manage');
+
+      // Minimal active directory for share/assign pickers; full details strictly for users.manage
+      const rows = await db.query<{
+        id: number;
+        username: string;
+        email: string | null;
+        display_name: string;
+        permissions_json: string;
+        is_active: number;
+        totp_enabled: number;
+        created_at: string;
+        last_login_at: string | null;
+      }>(
+        canManageUsers
+          ? 'SELECT id, username, email, display_name, permissions_json, is_active, totp_enabled, created_at, last_login_at FROM users ORDER BY id ASC'
+          : 'SELECT id, username, email, display_name, permissions_json, is_active, totp_enabled, created_at, last_login_at FROM users WHERE is_active = 1 ORDER BY id ASC'
+      );
+
+      if (!canManageUsers) {
+        const minimalUsers = rows.map((u) => ({
+          id: u.id,
+          username: u.username,
+          email: u.id === req.user!.id ? u.email || null : null,
+          display_name: u.display_name,
+          is_active: true,
+          group_ids: [] as number[],
+        }));
+        res.json({
+          users: minimalUsers,
+          availablePermissions: canManageGroups ? ALL_PERMISSIONS : [],
+        });
+        return;
+      }
+
+      const allGroups = await db.query<{ id: number; permissions_json: string }>(
+        'SELECT id, permissions_json FROM user_groups'
+      );
+      const groupPermMap = new Map<number, string[]>();
+      for (const g of allGroups) {
+        try {
+          groupPermMap.set(g.id, JSON.parse(g.permissions_json || '[]') as string[]);
+        } catch {
+          groupPermMap.set(g.id, []);
+        }
+      }
+
+      const memberships = await db.query<{ group_id: number; user_id: number }>(
+        'SELECT group_id, user_id FROM user_group_members'
+      );
+      const groupsByUser = new Map<number, number[]>();
+      for (const m of memberships) {
+        const list = groupsByUser.get(m.user_id) || [];
+        list.push(m.group_id);
+        groupsByUser.set(m.user_id, list);
+      }
+
+      const users = rows.map((u) => {
+        const userGroupIds = groupsByUser.get(u.id) || [];
+        let directPerms: string[] = [];
+        try {
+          directPerms = JSON.parse(u.permissions_json || '[]') as string[];
+        } catch {
+          directPerms = [];
+        }
+        const effectiveSet = new Set<string>(directPerms);
+        for (const gid of userGroupIds) {
+          for (const p of groupPermMap.get(gid) || []) {
+            effectiveSet.add(p);
+          }
+        }
+
+        return {
+          id: u.id,
+          username: u.username,
+          email: u.email || null,
+          display_name: u.display_name,
+          is_active: Boolean(u.is_active),
+          totp_enabled: Boolean(u.totp_enabled),
+          permissions: directPerms,
+          effective_permissions: Array.from(effectiveSet),
+          group_ids: userGroupIds,
+          created_at: u.created_at,
+          last_login_at: u.last_login_at,
+        };
+      });
+      res.json({ users, availablePermissions: ALL_PERMISSIONS });
+    }
+  );
+
+  app.post(
+    '/api/v1/users',
+    requireAuth,
+    requirePermission('users.manage'),
+    async (req, res) => {
+      const schema = z.object({
+        username: z
+          .string()
+          .trim()
+          .refine((v) => isValidUsername(v), {
+            message:
+              'Benutzername muss 3–64 Zeichen lang sein und darf nur Buchstaben, Ziffern sowie . _ - enthalten.',
+          }),
+        email: z
+          .string()
+          .trim()
+          .optional()
+          .nullable()
+          .refine((v) => !v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), {
+            message: 'Bitte eine gültige E-Mail-Adresse eingeben oder leer lassen.',
+          }),
+        displayName: z.string().min(2).max(120),
+        password: z.string().min(8).max(128),
+        permissions: z.array(z.string()).optional().default([]),
+        groupIds: z.array(z.number().int()).optional().default([]),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Ungültige Benutzerdaten.' });
+        return;
+      }
+
+      const d = parsed.data;
+      const cleanPerms = d.permissions.filter((p) =>
+        (ALL_PERMISSIONS as readonly string[]).includes(p)
+      );
+      const normalizedEmail = d.email && d.email.trim() ? d.email.trim().toLowerCase() : null;
+      try {
+        const inserted = await db.run(
+          `INSERT INTO users (username, email, display_name, password_hash, permissions_json)
+           VALUES (?, ?, ?, ?, ?)`,
+          [
+            normalizeUsername(d.username),
+            normalizedEmail,
+            d.displayName.trim(),
+            hashPassword(d.password),
+            JSON.stringify(cleanPerms),
+          ]
+        );
+        for (const gid of d.groupIds) {
+          await db.run(
+            'INSERT OR IGNORE INTO user_group_members (group_id, user_id) VALUES (?, ?)',
+            [gid, inserted.lastInsertRowid]
+          );
+        }
+        res.status(201).json({ id: inserted.lastInsertRowid });
+      } catch {
+        res.status(409).json({ error: 'Ein Benutzer mit diesem Benutzernamen existiert bereits.' });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/v1/users/:id',
+    requireAuth,
+    requirePermission('users.manage'),
+    async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige Benutzer-ID.' });
+        return;
+      }
+      const schema = z.object({
+        username: z
+          .string()
+          .trim()
+          .refine((v) => isValidUsername(v), {
+            message:
+              'Benutzername muss 3–64 Zeichen lang sein und darf nur Buchstaben, Ziffern sowie . _ - enthalten.',
+          })
+          .optional(),
+        email: z
+          .string()
+          .trim()
+          .nullable()
+          .optional()
+          .refine((v) => !v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), {
+            message: 'Bitte eine gültige E-Mail-Adresse eingeben oder leer lassen.',
+          }),
+        displayName: z.string().min(2).max(120).optional(),
+        isActive: z.boolean().optional(),
+        permissions: z.array(z.string()).optional(),
+        groupIds: z.array(z.number().int()).optional(),
+        newPassword: z.string().min(8).max(128).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Ungültige Benutzeränderungen.' });
+        return;
+      }
+      const current = await db.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', [id]);
+      if (!current) {
+        res.status(404).json({ error: 'Benutzer nicht gefunden.' });
+        return;
+      }
+      const d = parsed.data;
+      if (id === req.user!.id && d.isActive === false) {
+        res.status(400).json({ error: 'Das eigene Benutzerkonto kann nicht deaktiviert werden.' });
+        return;
+      }
+
+      const nextDirectPermsList =
+        d.permissions !== undefined
+          ? d.permissions.filter((p) => (ALL_PERMISSIONS as readonly string[]).includes(p))
+          : (JSON.parse(String(current.permissions_json || '[]')) as string[]);
+
+      // Prevent the current user from locking themselves out of user administration
+      if (id === req.user!.id && (d.permissions !== undefined || d.groupIds !== undefined)) {
+        const nextGroupIds =
+          d.groupIds ??
+          (
+            await db.query<{ group_id: number }>(
+              'SELECT group_id FROM user_group_members WHERE user_id = ?',
+              [id]
+            )
+          ).map((g) => g.group_id);
+
+        const effectiveCheck = new Set<string>(nextDirectPermsList);
+        if (nextGroupIds.length > 0) {
+          const allG = await db.query<{ id: number; permissions_json: string }>(
+            'SELECT id, permissions_json FROM user_groups'
+          );
+          for (const g of allG) {
+            if (!nextGroupIds.includes(g.id)) continue;
+            try {
+              for (const p of JSON.parse(g.permissions_json || '[]') as string[]) {
+                effectiveCheck.add(p);
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (!effectiveCheck.has('users.manage')) {
+          res.status(400).json({
+            error:
+              'Sie können sich die Berechtigung „Benutzer verwalten“ nicht selbst entziehen (Aussperrschutz).',
+          });
+          return;
+        }
+      }
+
+      const nextUsername = d.username ? normalizeUsername(d.username) : String(current.username);
+      const nextEmail =
+        d.email !== undefined
+          ? d.email && d.email.trim()
+            ? d.email.trim().toLowerCase()
+            : null
+          : (current.email as string | null);
+
+      try {
+        await db.run(
+          `UPDATE users SET
+            username = ?, email = ?, display_name = ?, is_active = ?, permissions_json = ?, password_hash = ?
+           WHERE id = ?`,
+          [
+            nextUsername,
+            nextEmail,
+            d.displayName?.trim() ?? current.display_name,
+            d.isActive !== undefined ? (d.isActive ? 1 : 0) : current.is_active,
+            JSON.stringify(nextDirectPermsList),
+            d.newPassword ? hashPassword(d.newPassword) : current.password_hash,
+            id,
+          ]
+        );
+      } catch {
+        res.status(409).json({ error: 'Dieser Benutzername ist bereits vergeben.' });
+        return;
+      }
+
+      if (d.groupIds) {
+        await db.run('DELETE FROM user_group_members WHERE user_id = ?', [id]);
+        for (const gid of d.groupIds) {
+          await db.run(
+            'INSERT OR IGNORE INTO user_group_members (group_id, user_id) VALUES (?, ?)',
+            [gid, id]
+          );
+        }
+      }
+      res.json({ ok: true });
+    }
+  );
+
+  app.delete(
+    '/api/v1/users/:id',
+    requireAuth,
+    requirePermission('users.manage'),
+    async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id === req.user!.id) {
+        res.status(400).json({ error: 'Eigenes Konto oder ungültige ID kann nicht gelöscht werden.' });
+        return;
+      }
+      await db.run('DELETE FROM users WHERE id = ?', [id]);
+      res.json({ ok: true });
+    }
+  );
+
+  app.get(
+    '/api/v1/groups',
+    requireAuth,
+    requireAnyPermission([
+      'groups.manage',
+      'users.manage',
+      'documents.share',
+      'documents.assign',
+      'documents.manage_all',
+      'settings.manage',
+    ]),
+    async (req: AuthedRequest, res) => {
+      const canSeeDetails = hasAnyPermission(req.user!, ['groups.manage', 'users.manage']);
+      const groups = await db.query<{
+        id: number;
+        name: string;
+        description: string;
+        permissions_json: string;
+        created_at: string;
+      }>('SELECT * FROM user_groups ORDER BY name ASC');
+
+      if (!canSeeDetails) {
+        res.json({
+          groups: groups.map((g) => ({
+            id: g.id,
+            name: g.name,
+            description: '',
+            permissions: [],
+            member_ids: [],
+            created_at: '',
+          })),
+        });
+        return;
+      }
+
+      const members = await db.query<{ group_id: number; user_id: number }>(
+        'SELECT group_id, user_id FROM user_group_members'
+      );
+      const map = new Map<number, number[]>();
+      for (const m of members) {
+        const list = map.get(m.group_id) || [];
+        list.push(m.user_id);
+        map.set(m.group_id, list);
+      }
+      res.json({
+        groups: groups.map((g) => ({
+          id: g.id,
+          name: g.name,
+          description: g.description,
+          permissions: JSON.parse(g.permissions_json || '[]'),
+          member_ids: map.get(g.id) || [],
+          created_at: g.created_at,
+        })),
+      });
+    }
+  );
+
+  app.post(
+    '/api/v1/groups',
+    requireAuth,
+    requirePermission('groups.manage'),
+    async (req, res) => {
+      const schema = z.object({
+        name: z.string().min(2).max(120),
+        description: z.string().max(400).optional().default(''),
+        permissions: z.array(z.string()).optional().default([]),
+        memberIds: z.array(z.number().int()).optional().default([]),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Gruppenname erforderlich.' });
+        return;
+      }
+      const cleanPerms = parsed.data.permissions.filter((p) =>
+        (ALL_PERMISSIONS as readonly string[]).includes(p)
+      );
+      try {
+        const r = await db.run(
+          'INSERT INTO user_groups (name, description, permissions_json) VALUES (?, ?, ?)',
+          [parsed.data.name.trim(), parsed.data.description.trim(), JSON.stringify(cleanPerms)]
+        );
+        for (const uid of parsed.data.memberIds) {
+          await db.run(
+            'INSERT OR IGNORE INTO user_group_members (group_id, user_id) VALUES (?, ?)',
+            [r.lastInsertRowid, uid]
+          );
+        }
+        res.status(201).json({ id: r.lastInsertRowid });
+      } catch {
+        res.status(409).json({ error: 'Eine Gruppe mit diesem Namen existiert bereits.' });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/v1/groups/:id',
+    requireAuth,
+    requirePermission('groups.manage'),
+    async (req, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige Gruppen-ID.' });
+        return;
+      }
+      const schema = z.object({
+        name: z.string().min(2).max(120).optional(),
+        description: z.string().max(400).optional(),
+        permissions: z.array(z.string()).optional(),
+        memberIds: z.array(z.number().int()).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Gruppenänderungen.' });
+        return;
+      }
+      const current = await db.get<Record<string, unknown>>(
+        'SELECT * FROM user_groups WHERE id = ?',
+        [id]
+      );
+      if (!current) {
+        res.status(404).json({ error: 'Gruppe nicht gefunden.' });
+        return;
+      }
+      const d = parsed.data;
+      const perms =
+        d.permissions !== undefined
+          ? JSON.stringify(
+              d.permissions.filter((p) => (ALL_PERMISSIONS as readonly string[]).includes(p))
+            )
+          : current.permissions_json;
+      await db.run(
+        'UPDATE user_groups SET name = ?, description = ?, permissions_json = ? WHERE id = ?',
+        [d.name ?? current.name, d.description ?? current.description, perms, id]
+      );
+      if (d.memberIds) {
+        await db.run('DELETE FROM user_group_members WHERE group_id = ?', [id]);
+        for (const uid of d.memberIds) {
+          await db.run(
+            'INSERT OR IGNORE INTO user_group_members (group_id, user_id) VALUES (?, ?)',
+            [id, uid]
+          );
+        }
+      }
+      res.json({ ok: true });
+    }
+  );
+
+  app.delete(
+    '/api/v1/groups/:id',
+    requireAuth,
+    requirePermission('groups.manage'),
+    async (req, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige Gruppen-ID.' });
+        return;
+      }
+      await db.run('DELETE FROM user_groups WHERE id = ?', [id]);
+      res.json({ ok: true });
+    }
+  );
+
+  // =========================================================================
+  // System Settings, AI Config & SQLite / MariaDB Architecture Exports
+  // =========================================================================
+
+  app.get('/api/v1/system/settings', requireAuth, async (req: AuthedRequest, res) => {
+    const canManageSettings = hasPermission(req.user!, 'settings.manage');
+    const canManageAi = hasPermission(req.user!, 'ai.manage');
+    const ai = await getAiRuntimeStatus(db);
+
+    // Non-admin users only receive whether AI features are enabled — no internal DB/host/URL details
+    if (!canManageSettings && !canManageAi) {
+      res.json({
+        restricted: true,
+        ai: {
+          enabled: ai.enabled,
+          provider: ai.enabled ? ai.provider : 'unconfigured',
+          llmModel: '',
+          embeddingModel: '',
+          openaiBaseUrlConfigured: false,
+          autoVerifyOcr: ai.autoVerifyOcr,
+          autoCategorize: ai.autoCategorize,
+          autoCalendarExtract: ai.autoCalendarExtract,
+          autoEmbed: ai.autoEmbed,
+        },
+      });
+      return;
+    }
+
+    const settings = await getSettingMap(db);
+    const envLocks = getAllEnvLocks();
+    res.json({
+      db: canManageSettings ? getDatabasePublicStatus() : undefined,
+      ai,
+      envLocks,
+      settings: {
+        ai_enabled: settings.ai_enabled !== 'false',
+        ai_auto_verify_ocr: settings.ai_auto_verify_ocr !== 'false',
+        ai_auto_categorize: settings.ai_auto_categorize !== 'false',
+        ai_auto_calendar: settings.ai_auto_calendar !== 'false',
+        ai_auto_embed: settings.ai_auto_embed !== 'false',
+        ai_prefer_provider:
+          settings.ai_prefer_provider === 'ollama' ||
+          settings.ai_prefer_provider === 'openai-compatible'
+            ? settings.ai_prefer_provider
+            : 'auto',
+        ocr_language: resolveEffectiveAppSetting('OCR_LANGUAGE', settings).value,
+        openai_api_base_url: resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value,
+        openai_llm_model: resolveEffectiveAppSetting('OPENAI_LLM_MODEL', settings).value,
+        openai_embedding_model: resolveEffectiveAppSetting('OPENAI_EMBEDDING_MODEL', settings).value,
+        ollama_api_base_url: resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings).value,
+        ollama_llm_model: resolveEffectiveAppSetting('OLLAMA_LLM_MODEL', settings).value,
+        ollama_embedding_model: resolveEffectiveAppSetting('OLLAMA_EMBEDDING_MODEL', settings).value,
+        app_url: canManageSettings ? resolveEffectiveAppSetting('APP_URL', settings).value : '',
+      },
+    });
+  });
+
+  app.post(
+    '/api/v1/system/ai/test',
+    requireAuth,
+    requireAnyPermission(['settings.manage', 'ai.manage']),
+    async (req, res) => {
+      const schema = z.object({
+        provider: z.enum(['openai-compatible', 'ollama']),
+        baseUrl: z.string().max(500).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Parameter für den KI-Verbindungstest.' });
+        return;
+      }
+      try {
+        const result = await testAiApiConnection(db, parsed.data.provider, parsed.data.baseUrl);
+        res.json(result);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Verbindungstest fehlgeschlagen.';
+        res.status(400).json({ error: msg });
+      }
+    }
+  );
+
+  app.get(
+    '/api/v1/system/variables',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (_req, res) => {
+      const variables = await getSystemVariablesSnapshot(db);
+      res.json({ variables });
+    }
+  );
+
+  app.patch(
+    '/api/v1/system/variables',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (req, res) => {
+      const schema = z.object({
+        values: z.record(z.string(), z.union([z.string(), z.boolean(), z.number(), z.null()])),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Systemvariablen-Nutzdaten.' });
+        return;
+      }
+      try {
+        const result = await updateSystemVariables(db, parsed.data.values);
+        const ai = await getAiRuntimeStatus(db);
+        res.json({
+          ok: true,
+          variables: result.variables,
+          skippedEnvLocked: result.skippedEnvLocked,
+          dbSwitched: result.dbSwitched,
+          db: getDatabasePublicStatus(),
+          ai,
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Systemvariablen konnten nicht gespeichert werden.';
+        res.status(400).json({ error: msg });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/system/database/test',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (req, res) => {
+      const schema = z.object({
+        host: z.string().min(1),
+        port: z.coerce.number().int().min(1).max(65535).default(3306),
+        user: z.string().min(1),
+        password: z.string().optional(),
+        database: z.string().min(1).default('archivium'),
+        ssl: z.boolean().optional().default(false),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Bitte gültige MariaDB-Verbindungsdaten angeben.' });
+        return;
+      }
+      try {
+        const result = await testMariaDbConnection(
+          {
+            host: parsed.data.host,
+            port: parsed.data.port,
+            user: parsed.data.user,
+            database: parsed.data.database,
+            ssl: parsed.data.ssl,
+          },
+          parsed.data.password
+        );
+        res.json(result);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Verbindung fehlgeschlagen.';
+        res.status(400).json({ error: `MariaDB-Verbindungstest fehlgeschlagen: ${msg}` });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/system/database/configure',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (req, res) => {
+      const schema = z.object({
+        host: z.string().min(1),
+        port: z.coerce.number().int().min(1).max(65535).default(3306),
+        user: z.string().min(1),
+        password: z.string().optional(),
+        database: z.string().min(1).default('archivium'),
+        ssl: z.boolean().optional().default(false),
+        switchNow: z.boolean().optional().default(false),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Bitte gültige MariaDB-Verbindungsdaten angeben.' });
+        return;
+      }
+      try {
+        const mariaCfg = {
+          host: parsed.data.host,
+          port: parsed.data.port,
+          user: parsed.data.user,
+          database: parsed.data.database,
+          ssl: parsed.data.ssl,
+        };
+        const status = parsed.data.switchNow
+          ? await switchActiveDatabase({
+              driver: 'mariadb',
+              mariadb: mariaCfg,
+              mariadbPassword: parsed.data.password,
+            })
+          : saveMariaDbProfileOnly(mariaCfg, parsed.data.password);
+        res.json({ ok: true, db: status });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Speichern fehlgeschlagen.';
+        res.status(400).json({ error: msg });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/system/database/switch',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (req, res) => {
+      const schema = z.object({
+        driver: z.enum(['sqlite', 'mariadb']),
+        sqliteFilename: z.string().max(120).optional(),
+        mariadbPassword: z.string().optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültiger Datenbank-Treiber.' });
+        return;
+      }
+      try {
+        const status = await switchActiveDatabase({
+          driver: parsed.data.driver,
+          sqliteFilename: parsed.data.sqliteFilename,
+          mariadbPassword: parsed.data.mariadbPassword,
+        });
+        res.json({ ok: true, db: status });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Umschalten fehlgeschlagen.';
+        res.status(400).json({ error: `Wechsel auf ${parsed.data.driver} fehlgeschlagen: ${msg}` });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/system/database/convert',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (req, res) => {
+      const schema = z.object({
+        direction: z.enum(['sqlite_to_mariadb', 'mariadb_to_sqlite']),
+        mariadb: z
+          .object({
+            host: z.string().min(1),
+            port: z.coerce.number().int().min(1).max(65535).default(3306),
+            user: z.string().min(1),
+            database: z.string().min(1).default('archivium'),
+            ssl: z.boolean().optional().default(false),
+          })
+          .optional(),
+        mariadbPassword: z.string().optional(),
+        sqliteFilename: z.string().max(120).optional(),
+        truncateTarget: z.boolean().optional().default(true),
+        switchAfterConvert: z.boolean().optional().default(true),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Konvertierungsparameter.' });
+        return;
+      }
+      try {
+        const report = await convertDatabase(parsed.data);
+        res.json({ ok: true, report });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Konvertierung fehlgeschlagen.';
+        res.status(400).json({ error: `Datenbank-Konvertierung fehlgeschlagen: ${msg}` });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/v1/system/settings',
+    requireAuth,
+    requireAnyPermission(['settings.manage', 'ai.manage']),
+    async (req, res) => {
+      const schema = z.object({
+        ai_enabled: z.boolean().optional(),
+        ai_auto_verify_ocr: z.boolean().optional(),
+        ai_auto_categorize: z.boolean().optional(),
+        ai_auto_calendar: z.boolean().optional(),
+        ai_auto_embed: z.boolean().optional(),
+        ai_prefer_provider: z.enum(['auto', 'openai-compatible', 'ollama']).optional(),
+        ocr_language: z.string().min(2).max(32).optional(),
+        openai_api_base_url: z.string().max(500).optional(),
+        openai_llm_model: z.string().min(1).max(120).optional(),
+        openai_embedding_model: z.string().min(1).max(120).optional(),
+        ollama_api_base_url: z.string().max(500).optional(),
+        ollama_llm_model: z.string().min(1).max(120).optional(),
+        ollama_embedding_model: z.string().min(1).max(120).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Einstellungen.' });
+        return;
+      }
+
+      const envLocks = getAllEnvLocks();
+      const envKeyForSetting: Record<string, string> = {
+        ocr_language: 'OCR_LANGUAGE',
+        openai_api_base_url: 'OPENAI_API_BASE_URL',
+        openai_llm_model: 'OPENAI_LLM_MODEL',
+        openai_embedding_model: 'OPENAI_EMBEDDING_MODEL',
+        ollama_api_base_url: 'OLLAMA_API_BASE_URL',
+        ollama_llm_model: 'OLLAMA_LLM_MODEL',
+        ollama_embedding_model: 'OLLAMA_EMBEDDING_MODEL',
+      };
+      const skippedEnvLocked: string[] = [];
+
+      try {
+        for (const [k, v] of Object.entries(parsed.data)) {
+          if (v === undefined) continue;
+          const mappedEnv = envKeyForSetting[k];
+          if (mappedEnv && envLocks[mappedEnv]) {
+            skippedEnvLocked.push(mappedEnv);
+            continue;
+          }
+          let strVal = String(v).trim();
+          if ((k === 'openai_api_base_url' || k === 'ollama_api_base_url') && strVal.length > 0) {
+            assertSafeExternalUrl(strVal);
+            strVal = strVal.replace(/\/+$/, '');
+          }
+          if (k === 'ocr_language' && !/^[a-z]{3}(\+[a-z]{3}){0,4}$/.test(strVal)) {
+            res.status(400).json({
+              error: 'OCR-Sprache muss gültige ISO-Sprachcodes enthalten (z. B. deu+eng).',
+            });
+            return;
+          }
+          const existing = await db.get('SELECT key FROM app_settings WHERE key = ?', [k]);
+          if (existing) {
+            await db.run('UPDATE app_settings SET value = ? WHERE key = ?', [strVal, k]);
+          } else {
+            await db.run('INSERT INTO app_settings (key, value) VALUES (?, ?)', [k, strVal]);
+          }
+        }
+      } catch (err: unknown) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Einstellungen konnten nicht gespeichert werden.',
+        });
+        return;
+      }
+
+      const ai = await getAiRuntimeStatus(db);
+      res.json({ ok: true, ai, skippedEnvLocked });
+    }
+  );
+
+  app.get(
+    '/api/v1/system/export/mariadb-schema',
+    requireAuth,
+    requirePermission('settings.manage'),
+    (_req, res) => {
+      res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="archivium-mariadb-schema.sql"');
+      res.send(getMariaDbSchemaSql());
+    }
+  );
+
+  app.get(
+    '/api/v1/system/export/mariadb-dump',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (_req, res) => {
+      const dump = await exportMariaDbMigrationDump(db);
+      res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="archivium-sqlite-zu-mariadb.sql"');
+      res.send(dump);
+    }
+  );
+
+  app.get(
+    '/api/v1/system/export/sqlite-dump',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (_req, res) => {
+      const dump = await exportSqliteMigrationDump(db);
+      res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="archivium-mariadb-zu-sqlite.sql"');
+      res.send(dump);
+    }
+  );
+
+  app.get(
+    '/api/v1/system/export/rust-starter',
+    requireAuth,
+    requirePermission('settings.manage'),
+    (_req, res) => {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="archivium-rust-axum-starter.txt"');
+      res.send(getRustBackendStarterBundle());
+    }
+  );
+
+  // =========================================================================
+  // Email Accounts (IMAP Auto-Ingestion & Automatic User Document Assignment)
+  // =========================================================================
+
+  const mailAccountSchema = z.object({
+    name: z.string().trim().min(1, 'Bitte einen Namen für das Postfach angeben.').max(120),
+    email_address: z.string().trim().max(255).optional().default(''),
+    imap_host: z.string().trim().min(3, 'Bitte einen IMAP-Server angeben.').max(253),
+    imap_port: z.coerce.number().int().min(1).max(65535).default(993),
+    imap_security: z.enum(['tls', 'starttls', 'none']).default('tls'),
+    imap_username: z.string().trim().min(1, 'Bitte einen IMAP-Benutzernamen angeben.').max(255),
+    password: z.string().max(512).optional(),
+    folder: z.string().trim().min(1).max(255).default('INBOX'),
+    only_unread: z.boolean().default(true),
+    sender_filter: z.string().trim().max(1000).optional().default(''),
+    subject_filter: z.string().trim().max(1000).optional().default(''),
+    attachment_only: z.boolean().default(true),
+    post_action: z.enum(['mark_read', 'none', 'move_folder', 'delete']).default('mark_read'),
+    move_to_folder: z.string().trim().max(255).optional().default(''),
+    auto_poll_minutes: z.coerce.number().int().min(0).max(10080).default(15),
+    run_ai_pipeline: z.boolean().default(true),
+    default_tag_id: z.number().int().positive().nullable().optional().default(null),
+    enabled: z.boolean().default(true),
+    owner_id: z.number().int().positive().optional(),
+  });
+
+  async function enrichMailAccounts(
+    accounts: EmailAccountRow[]
+  ): Promise<Array<Record<string, unknown>>> {
+    if (accounts.length === 0) return [];
+    const ownerRows = await db.query<{
+      id: number;
+      username: string;
+      display_name: string;
+    }>('SELECT id, username, display_name FROM users');
+    const ownerMap = new Map(ownerRows.map((u) => [u.id, u]));
+
+    const tagRows = await db.query<{ id: number; name: string; color: string }>(
+      'SELECT id, name, color FROM tags'
+    );
+    const tagMap = new Map(tagRows.map((t) => [t.id, t]));
+
+    return accounts.map((acc) => {
+      const pwState = hasMailAccountPassword(acc.id);
+      const owner = ownerMap.get(acc.owner_id);
+      const tag = acc.default_tag_id ? tagMap.get(acc.default_tag_id) : null;
+      return {
+        id: acc.id,
+        owner_id: acc.owner_id,
+        owner_username: owner?.username || 'unbekannt',
+        owner_name: owner?.display_name || 'Unbekannter Benutzer',
+        name: acc.name,
+        email_address: acc.email_address,
+        imap_host: acc.imap_host,
+        imap_port: Number(acc.imap_port),
+        imap_security: acc.imap_security,
+        imap_username: acc.imap_username,
+        folder: acc.folder,
+        only_unread: Boolean(acc.only_unread),
+        sender_filter: acc.sender_filter,
+        subject_filter: acc.subject_filter,
+        attachment_only: Boolean(acc.attachment_only),
+        post_action: acc.post_action,
+        move_to_folder: acc.move_to_folder,
+        auto_poll_minutes: Number(acc.auto_poll_minutes),
+        run_ai_pipeline: Boolean(acc.run_ai_pipeline),
+        default_tag_id: acc.default_tag_id ? Number(acc.default_tag_id) : null,
+        default_tag_name: tag?.name || null,
+        default_tag_color: tag?.color || null,
+        enabled: Boolean(acc.enabled),
+        last_polled_at: acc.last_polled_at,
+        last_poll_status: acc.last_poll_status,
+        last_poll_message: acc.last_poll_message,
+        total_imported_docs: Number(acc.total_imported_docs || 0),
+        has_password: pwState.hasPassword,
+        password_from_env: pwState.fromEnv,
+        created_at: acc.created_at,
+      };
+    });
+  }
+
+  function canAccessMailAccount(user: AuthUser, accountOwnerId: number): boolean {
+    return (
+      accountOwnerId === user.id ||
+      hasPermission(user, 'documents.manage_all') ||
+      hasPermission(user, 'users.manage')
+    );
+  }
+
+  app.get(
+    '/api/v1/mail-accounts',
+    requireAuth,
+    requireAnyPermission(['documents.write', 'documents.manage_all']),
+    async (req: AuthedRequest, res) => {
+    const canSeeAll =
+      hasPermission(req.user!, 'documents.manage_all') ||
+      hasPermission(req.user!, 'users.manage');
+
+    const accountRows = canSeeAll
+      ? await db.query<EmailAccountRow>('SELECT * FROM email_accounts ORDER BY id DESC')
+      : await db.query<EmailAccountRow>(
+          'SELECT * FROM email_accounts WHERE owner_id = ? ORDER BY id DESC',
+          [req.user!.id]
+        );
+
+    const logRows = canSeeAll
+      ? await db.query<EmailImportLogRow>(
+          'SELECT * FROM email_import_logs ORDER BY id DESC LIMIT 40'
+        )
+      : await db.query<EmailImportLogRow>(
+          'SELECT * FROM email_import_logs WHERE owner_id = ? ORDER BY id DESC LIMIT 40',
+          [req.user!.id]
+        );
+
+    const accounts = await enrichMailAccounts(accountRows);
+    const accountNameById = new Map(accountRows.map((a) => [a.id, a.name]));
+
+    const logs = logRows.map((row) => {
+      let documentIds: number[] = [];
+      try {
+        const parsed = JSON.parse(row.document_ids_json || '[]');
+        if (Array.isArray(parsed)) {
+          documentIds = parsed.map((n) => Number(n)).filter((n) => Number.isInteger(n));
+        }
+      } catch {
+        // ignore malformed json
+      }
+      return {
+        id: row.id,
+        account_id: row.account_id,
+        account_name: accountNameById.get(row.account_id) || `Postfach #${row.account_id}`,
+        owner_id: row.owner_id,
+        message_uid: row.message_uid,
+        message_subject: row.message_subject,
+        message_from: row.message_from,
+        message_date: row.message_date,
+        attachments_imported: Number(row.attachments_imported || 0),
+        document_ids: documentIds,
+        status: row.status,
+        notes: row.notes,
+        created_at: row.created_at,
+      };
+    });
+
+    res.json({ accounts, logs });
+  });
+
+  app.post(
+    '/api/v1/mail-accounts/test',
+    requireAuth,
+    requirePermission('documents.write'),
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        account_id: z.number().int().positive().optional(),
+        imap_host: z.string().trim().min(3).max(253),
+        imap_port: z.coerce.number().int().min(1).max(65535).default(993),
+        imap_security: z.enum(['tls', 'starttls', 'none']).default('tls'),
+        imap_username: z.string().trim().min(1).max(255),
+        password: z.string().max(512).optional(),
+        folder: z.string().trim().max(255).optional().default('INBOX'),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Ungültige Verbindungsdaten.' });
+        return;
+      }
+
+      let verifiedAccountId: number | undefined;
+      if (parsed.data.account_id) {
+        const existing = await db.get<EmailAccountRow>(
+          'SELECT * FROM email_accounts WHERE id = ?',
+          [parsed.data.account_id]
+        );
+        if (!existing || !canAccessMailAccount(req.user!, existing.owner_id)) {
+          res.status(404).json({ error: 'E-Mail-Postfach nicht gefunden.' });
+          return;
+        }
+        verifiedAccountId = existing.id;
+      }
+
+      try {
+        const result = await testImapConnectionAndListFolders({
+          accountId: verifiedAccountId,
+          imap_host: parsed.data.imap_host,
+          imap_port: parsed.data.imap_port,
+          imap_security: parsed.data.imap_security as ImapSecurityMode,
+          imap_username: parsed.data.imap_username,
+          password: parsed.data.password,
+          folder: parsed.data.folder,
+        });
+        res.json(result);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'IMAP-Verbindungstest fehlgeschlagen.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/mail-accounts',
+    requireAuth,
+    requirePermission('documents.write'),
+    async (req: AuthedRequest, res) => {
+      const parsed = mailAccountSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Ungültige Postfach-Daten.' });
+        return;
+      }
+
+      const d = parsed.data;
+      if (d.post_action === 'move_folder' && !d.move_to_folder.trim()) {
+        res.status(400).json({ error: 'Bitte einen Zielordner für die Aktion „Verschieben“ angeben.' });
+        return;
+      }
+
+      try {
+        const safeHost = await assertSafeImapHost(d.imap_host);
+
+        let targetOwnerId = req.user!.id;
+        if (
+          d.owner_id &&
+          d.owner_id !== req.user!.id &&
+          (hasPermission(req.user!, 'documents.assign') ||
+            hasPermission(req.user!, 'documents.manage_all'))
+        ) {
+          const targetUser = await db.get<{ id: number }>(
+            'SELECT id FROM users WHERE id = ? AND is_active = 1',
+            [d.owner_id]
+          );
+          if (!targetUser) {
+            res.status(400).json({ error: 'Der gewählte Zielbenutzer existiert nicht oder ist inaktiv.' });
+            return;
+          }
+          targetOwnerId = targetUser.id;
+        }
+
+        if (d.default_tag_id) {
+          const tagExists = await db.get<{ id: number }>('SELECT id FROM tags WHERE id = ?', [
+            d.default_tag_id,
+          ]);
+          if (!tagExists) {
+            res.status(400).json({ error: 'Das gewählte Standard-Tag existiert nicht.' });
+            return;
+          }
+        }
+
+        const inserted = await db.run(
+          `INSERT INTO email_accounts (
+            owner_id, name, email_address, imap_host, imap_port, imap_security,
+            imap_username, folder, only_unread, sender_filter, subject_filter,
+            attachment_only, post_action, move_to_folder, auto_poll_minutes,
+            run_ai_pipeline, default_tag_id, enabled, last_poll_message
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
+          [
+            targetOwnerId,
+            d.name,
+            d.email_address || d.imap_username,
+            safeHost,
+            d.imap_port,
+            d.imap_security,
+            d.imap_username,
+            d.folder,
+            d.only_unread ? 1 : 0,
+            d.sender_filter,
+            d.subject_filter,
+            d.attachment_only ? 1 : 0,
+            d.post_action as MailPostAction,
+            d.move_to_folder,
+            d.auto_poll_minutes,
+            d.run_ai_pipeline ? 1 : 0,
+            d.default_tag_id,
+            d.enabled ? 1 : 0,
+          ]
+        );
+
+        const accountId = inserted.lastInsertRowid;
+        if (d.password && d.password.length > 0) {
+          setRuntimeMailPassword(accountId, d.password);
+        }
+
+        const createdRow = await db.get<EmailAccountRow>(
+          'SELECT * FROM email_accounts WHERE id = ?',
+          [accountId]
+        );
+        const [account] = createdRow ? await enrichMailAccounts([createdRow]) : [];
+        res.status(201).json({ account });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'E-Mail-Postfach konnte nicht gespeichert werden.',
+        });
+      }
+    }
+  );
+
+  app.put(
+    '/api/v1/mail-accounts/:id',
+    requireAuth,
+    requirePermission('documents.write'),
+    async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige Postfach-ID.' });
+        return;
+      }
+
+      const existing = await db.get<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = ?', [
+        id,
+      ]);
+      if (!existing || !canAccessMailAccount(req.user!, existing.owner_id)) {
+        res.status(404).json({ error: 'E-Mail-Postfach nicht gefunden.' });
+        return;
+      }
+
+      const parsed = mailAccountSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Ungültige Postfach-Daten.' });
+        return;
+      }
+
+      const d = parsed.data;
+      if (d.post_action === 'move_folder' && !d.move_to_folder.trim()) {
+        res.status(400).json({ error: 'Bitte einen Zielordner für die Aktion „Verschieben“ angeben.' });
+        return;
+      }
+
+      try {
+        const safeHost = await assertSafeImapHost(d.imap_host);
+
+        let targetOwnerId = existing.owner_id;
+        if (
+          d.owner_id &&
+          d.owner_id !== existing.owner_id &&
+          (hasPermission(req.user!, 'documents.assign') ||
+            hasPermission(req.user!, 'documents.manage_all'))
+        ) {
+          const targetUser = await db.get<{ id: number }>(
+            'SELECT id FROM users WHERE id = ? AND is_active = 1',
+            [d.owner_id]
+          );
+          if (!targetUser) {
+            res.status(400).json({ error: 'Der gewählte Zielbenutzer existiert nicht oder ist inaktiv.' });
+            return;
+          }
+          targetOwnerId = targetUser.id;
+        }
+
+        if (d.default_tag_id) {
+          const tagExists = await db.get<{ id: number }>('SELECT id FROM tags WHERE id = ?', [
+            d.default_tag_id,
+          ]);
+          if (!tagExists) {
+            res.status(400).json({ error: 'Das gewählte Standard-Tag existiert nicht.' });
+            return;
+          }
+        }
+
+        await db.run(
+          `UPDATE email_accounts
+           SET owner_id = ?, name = ?, email_address = ?, imap_host = ?, imap_port = ?,
+               imap_security = ?, imap_username = ?, folder = ?, only_unread = ?,
+               sender_filter = ?, subject_filter = ?, attachment_only = ?,
+               post_action = ?, move_to_folder = ?, auto_poll_minutes = ?,
+               run_ai_pipeline = ?, default_tag_id = ?, enabled = ?
+           WHERE id = ?`,
+          [
+            targetOwnerId,
+            d.name,
+            d.email_address || d.imap_username,
+            safeHost,
+            d.imap_port,
+            d.imap_security,
+            d.imap_username,
+            d.folder,
+            d.only_unread ? 1 : 0,
+            d.sender_filter,
+            d.subject_filter,
+            d.attachment_only ? 1 : 0,
+            d.post_action as MailPostAction,
+            d.move_to_folder,
+            d.auto_poll_minutes,
+            d.run_ai_pipeline ? 1 : 0,
+            d.default_tag_id,
+            d.enabled ? 1 : 0,
+            id,
+          ]
+        );
+
+        if (d.password && d.password.length > 0) {
+          setRuntimeMailPassword(id, d.password);
+        }
+
+        const updatedRow = await db.get<EmailAccountRow>(
+          'SELECT * FROM email_accounts WHERE id = ?',
+          [id]
+        );
+        const [account] = updatedRow ? await enrichMailAccounts([updatedRow]) : [];
+        res.json({ account });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'E-Mail-Postfach konnte nicht aktualisiert werden.',
+        });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/v1/mail-accounts/:id',
+    requireAuth,
+    requirePermission('documents.write'),
+    async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige Postfach-ID.' });
+        return;
+      }
+
+      const existing = await db.get<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = ?', [
+        id,
+      ]);
+      if (!existing || !canAccessMailAccount(req.user!, existing.owner_id)) {
+        res.status(404).json({ error: 'E-Mail-Postfach nicht gefunden.' });
+        return;
+      }
+
+      clearRuntimeMailPassword(id);
+      await db.run('DELETE FROM email_accounts WHERE id = ?', [id]);
+      res.json({ ok: true });
+    }
+  );
+
+  app.post(
+    '/api/v1/mail-accounts/:id/poll',
+    requireAuth,
+    requirePermission('documents.write'),
+    async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige Postfach-ID.' });
+        return;
+      }
+
+      const existing = await db.get<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = ?', [
+        id,
+      ]);
+      if (!existing || !canAccessMailAccount(req.user!, existing.owner_id)) {
+        res.status(404).json({ error: 'E-Mail-Postfach nicht gefunden.' });
+        return;
+      }
+
+      const overridePassword =
+        typeof req.body?.password === 'string' && req.body.password.length > 0
+          ? req.body.password
+          : undefined;
+      if (overridePassword) {
+        setRuntimeMailPassword(id, overridePassword);
+      }
+
+      try {
+        const result = await pollEmailAccount(db, existing, { overridePassword });
+        const refreshed = await db.get<EmailAccountRow>(
+          'SELECT * FROM email_accounts WHERE id = ?',
+          [id]
+        );
+        const [account] = refreshed ? await enrichMailAccounts([refreshed]) : [];
+        res.json({ result, account });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'E-Mail-Abruf fehlgeschlagen.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/mail-accounts/poll-all',
+    requireAuth,
+    requirePermission('documents.write'),
+    async (req: AuthedRequest, res) => {
+      const accounts = await db.query<EmailAccountRow>(
+        'SELECT * FROM email_accounts WHERE owner_id = ? AND enabled = 1 ORDER BY id ASC',
+        [req.user!.id]
+      );
+      const results: Array<{
+        accountId: number;
+        accountName: string;
+        ok: boolean;
+        importedDocuments: number;
+        message: string;
+      }> = [];
+
+      for (const acc of accounts) {
+        try {
+          const r = await pollEmailAccount(db, acc);
+          results.push({
+            accountId: acc.id,
+            accountName: acc.name,
+            ok: true,
+            importedDocuments: r.importedDocuments,
+            message: r.message,
+          });
+        } catch (err) {
+          results.push({
+            accountId: acc.id,
+            accountName: acc.name,
+            ok: false,
+            importedDocuments: 0,
+            message: err instanceof Error ? err.message : 'Abruf fehlgeschlagen',
+          });
+        }
+      }
+
+      res.json({ results });
+    }
+  );
+
+  // =========================================================================
+  // Frontend Serving (Vite Dev Middleware or Static Production Build)
+  // =========================================================================
+
+  const httpServer = http.createServer(app);
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: { server: httpServer },
+        allowedHosts: true,
+        ws: { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  // Periodic auto-sync for enabled external calendars & IMAP email accounts (checks every 60 seconds)
+  const backgroundSyncTimer = setInterval(() => {
+    void runDueCalendarSyncs(db).catch((err) => {
+      console.warn('Scheduled calendar sync tick error:', err);
+    });
+    void runDueEmailPolls(db).catch((err) => {
+      console.warn('Scheduled email poll tick error:', err);
+    });
+  }, 60 * 1000);
+  backgroundSyncTimer.unref();
+
+  const port = Number(process.env.PORT || 3000);
+  httpServer.listen(port, '0.0.0.0', () => {
+    console.log(`Archivium server listening on http://0.0.0.0:${port} (DB: ${db.driver})`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Fatal startup error:', err);
+  process.exit(1);
+});

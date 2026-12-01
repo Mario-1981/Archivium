@@ -1,0 +1,1042 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  Fingerprint,
+  KeyRound,
+  Lock,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  User,
+  X,
+} from 'lucide-react';
+import { apiRequest, formatDateTimeDe } from '../lib/api';
+import {
+  PERMISSION_LABELS,
+  type ApiKeyRecord,
+  type AuthUser,
+  type PasskeyRecord,
+} from '../types';
+
+interface UserSettingsViewProps {
+  user: AuthUser;
+  onRefreshAll: () => void;
+}
+
+function base64UrlToUint8Array(base64url: string): Uint8Array {
+  const pad = '='.repeat((4 - (base64url.length % 4)) % 4);
+  const base64 = (base64url + pad).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+function bufferToBase64Url(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let str = '';
+  for (const b of bytes) str += String.fromCharCode(b);
+  return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+type AccountTab = 'profile' | '2fa' | 'passkeys' | 'apikeys';
+
+export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) {
+  const [tab, setTab] = useState<AccountTab>('profile');
+  const [error, setError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  // Profile state
+  const [displayName, setDisplayName] = useState(user.display_name);
+  const [email, setEmail] = useState(user.email || '');
+  const [savingProfile, setSavingProfile] = useState(false);
+
+  // Password change state
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [revokeOtherSessions, setRevokeOtherSessions] = useState(true);
+  const [savingPassword, setSavingPassword] = useState(false);
+
+  // 2FA state
+  const [totpSetup, setTotpSetup] = useState<{
+    secret: string;
+    otpauthUrl: string;
+    qrDataUrl: string;
+  } | null>(null);
+  const [totpCode, setTotpCode] = useState('');
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
+  const [disablePassword, setDisablePassword] = useState('');
+
+  // Passkeys state
+  const [passkeys, setPasskeys] = useState<PasskeyRecord[]>([]);
+  const [deviceName, setDeviceName] = useState('Mein Arbeitsgerät');
+
+  // API Keys state
+  const [apiKeys, setApiKeys] = useState<ApiKeyRecord[]>([]);
+  const [apiKeyName, setApiKeyName] = useState('');
+  const [apiKeyExpiryDays, setApiKeyExpiryDays] = useState<string>('90');
+  const [apiKeyRestrictScopes, setApiKeyRestrictScopes] = useState(false);
+  const [apiKeyScopes, setApiKeyScopes] = useState<string[]>([]);
+  const [creatingKey, setCreatingKey] = useState(false);
+  const [newlyCreatedKey, setNewlyCreatedKey] = useState<{
+    name: string;
+    rawKey: string;
+  } | null>(null);
+  const [copiedKey, setCopiedKey] = useState(false);
+  const [confirmDeleteKeyId, setConfirmDeleteKeyId] = useState<number | null>(null);
+
+  useEffect(() => {
+    setDisplayName(user.display_name);
+    setEmail(user.email || '');
+  }, [user.display_name, user.email]);
+
+  const loadPersonalSecurity = useCallback(async () => {
+    try {
+      const [pkRes, akRes] = await Promise.all([
+        apiRequest<{ passkeys: PasskeyRecord[] }>('/api/v1/auth/passkeys'),
+        apiRequest<{ apiKeys: ApiKeyRecord[] }>('/api/v1/auth/api-keys'),
+      ]);
+      setPasskeys(pkRes.passkeys);
+      setApiKeys(akRes.apiKeys);
+    } catch {
+      // ignore transient load error
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPersonalSecurity();
+  }, [loadPersonalSecurity]);
+
+  async function handleSaveProfile(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setSavingProfile(true);
+    try {
+      await apiRequest('/api/v1/auth/profile', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          displayName: displayName.trim(),
+          email: email.trim() || null,
+        }),
+      });
+      setFeedback('Profil erfolgreich aktualisiert.');
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Profil konnte nicht gespeichert werden.');
+    } finally {
+      setSavingProfile(false);
+    }
+  }
+
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+
+    if (newPassword.length < 8) {
+      setError('Das neue Passwort muss mindestens 8 Zeichen lang sein.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError('Das neue Passwort und die Bestätigung stimmen nicht überein.');
+      return;
+    }
+
+    setSavingPassword(true);
+    try {
+      await apiRequest('/api/v1/auth/password', {
+        method: 'POST',
+        body: JSON.stringify({
+          currentPassword,
+          newPassword,
+          revokeOtherSessions,
+        }),
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setFeedback(
+        revokeOtherSessions
+          ? 'Passwort erfolgreich geändert. Alle anderen aktiven Sitzungen wurden abgemeldet.'
+          : 'Passwort erfolgreich geändert.'
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Passwort konnte nicht geändert werden.');
+    } finally {
+      setSavingPassword(false);
+    }
+  }
+
+  async function start2faSetup() {
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ secret: string; otpauthUrl: string; qrDataUrl: string }>(
+        '/api/v1/auth/2fa/setup',
+        { method: 'POST' }
+      );
+      setTotpSetup(res);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '2FA-Setup fehlgeschlagen.');
+    }
+  }
+
+  async function confirm2faEnable(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ enabled: boolean; recoveryCodes: string[] }>(
+        '/api/v1/auth/2fa/enable',
+        {
+          method: 'POST',
+          body: JSON.stringify({ code: totpCode.trim() }),
+        }
+      );
+      setRecoveryCodes(res.recoveryCodes);
+      setTotpSetup(null);
+      setTotpCode('');
+      setFeedback('2FA (TOTP) wurde erfolgreich aktiviert. Bitte sichern Sie Ihre Wiederherstellungscodes.');
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '2FA-Aktivierung fehlgeschlagen.');
+    }
+  }
+
+  async function disable2fa(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest('/api/v1/auth/2fa/disable', {
+        method: 'POST',
+        body: JSON.stringify({ password: disablePassword }),
+      });
+      setDisablePassword('');
+      setRecoveryCodes([]);
+      setFeedback('2FA wurde deaktiviert.');
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '2FA konnte nicht deaktiviert werden.');
+    }
+  }
+
+  async function registerPasskey() {
+    setError(null);
+    setFeedback(null);
+    try {
+      if (!window.PublicKeyCredential) {
+        throw new Error('Dieser Browser unterstützt keine WebAuthn-Passkeys.');
+      }
+      const opts = await apiRequest<{
+        challenge: string;
+        rp: { name: string };
+        user: { id: string; name: string; displayName: string };
+      }>('/api/v1/auth/passkeys/register/options', { method: 'POST' });
+
+      const cred = (await navigator.credentials.create({
+        publicKey: {
+          challenge: base64UrlToUint8Array(opts.challenge) as BufferSource,
+          rp: { name: opts.rp.name },
+          user: {
+            id: base64UrlToUint8Array(opts.user.id) as BufferSource,
+            name: opts.user.name,
+            displayName: opts.user.displayName,
+          },
+          pubKeyCredParams: [
+            { type: 'public-key', alg: -7 },
+            { type: 'public-key', alg: -257 },
+          ],
+          authenticatorSelection: {
+            residentKey: 'preferred',
+            userVerification: 'preferred',
+          },
+          timeout: 60000,
+        },
+      })) as PublicKeyCredential | null;
+
+      if (!cred) {
+        throw new Error('Passkey-Registrierung abgebrochen.');
+      }
+
+      const response = cred.response as AuthenticatorAttestationResponse;
+      const publicKeyBuf =
+        typeof response.getPublicKey === 'function' ? response.getPublicKey() : null;
+      const publicKey = publicKeyBuf
+        ? bufferToBase64Url(publicKeyBuf)
+        : bufferToBase64Url(response.attestationObject);
+
+      const res = await apiRequest<{ passkeys: PasskeyRecord[] }>(
+        '/api/v1/auth/passkeys/register/verify',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            challenge: opts.challenge,
+            credentialId: cred.id,
+            publicKey,
+            deviceName: deviceName.trim() || 'Passkey',
+            transports: typeof response.getTransports === 'function' ? response.getTransports() : [],
+          }),
+        }
+      );
+
+      setPasskeys(res.passkeys);
+      setFeedback('Passkey erfolgreich registriert.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Passkey-Registrierung fehlgeschlagen.');
+    }
+  }
+
+  async function deletePasskey(id: number) {
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/v1/auth/passkeys/${id}`, { method: 'DELETE' });
+      setPasskeys((prev) => prev.filter((p) => p.id !== id));
+      setFeedback('Passkey entfernt.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Passkey konnte nicht entfernt werden.');
+    }
+  }
+
+  async function handleCreateApiKey(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setCreatingKey(true);
+    try {
+      const expiresInDays = apiKeyExpiryDays === 'never' ? null : Number(apiKeyExpiryDays);
+      const res = await apiRequest<{ apiKey: ApiKeyRecord; rawKey: string }>(
+        '/api/v1/auth/api-keys',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: apiKeyName.trim(),
+            expiresInDays,
+            scopes: apiKeyRestrictScopes ? apiKeyScopes : [],
+          }),
+        }
+      );
+      setApiKeys((prev) => [res.apiKey, ...prev]);
+      setNewlyCreatedKey({ name: res.apiKey.name, rawKey: res.rawKey });
+      setCopiedKey(false);
+      setApiKeyName('');
+      setApiKeyRestrictScopes(false);
+      setApiKeyScopes([]);
+      setFeedback(`API-Key „${res.apiKey.name}“ wurde erstellt.`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'API-Key konnte nicht erstellt werden.');
+    } finally {
+      setCreatingKey(false);
+    }
+  }
+
+  async function handleDeleteApiKey(id: number) {
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/v1/auth/api-keys/${id}`, { method: 'DELETE' });
+      setApiKeys((prev) => prev.filter((k) => k.id !== id));
+      setConfirmDeleteKeyId(null);
+      setFeedback('API-Key wurde widerrufen und gelöscht.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'API-Key konnte nicht widerrufen werden.');
+    }
+  }
+
+  async function copyRawKey() {
+    if (!newlyCreatedKey) return;
+    try {
+      await navigator.clipboard.writeText(newlyCreatedKey.rawKey);
+      setCopiedKey(true);
+      setTimeout(() => setCopiedKey(false), 2500);
+    } catch {
+      // ignore clipboard error
+    }
+  }
+
+  function toggleScope(perm: string) {
+    setApiKeyScopes((prev) =>
+      prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm]
+    );
+  }
+
+  return (
+    <div className="space-y-6 max-w-5xl">
+      <div>
+        <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+          Benutzereinstellungen
+        </h2>
+        <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
+          Verwalten Sie Ihr persönliches Profil, Ihr Passwort, Zwei-Faktor-Authentifizierung, Passkeys sowie persönliche API-Keys.
+        </p>
+      </div>
+
+      {/* Section Tabs */}
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg w-fit">
+        {(
+          [
+            ['profile', 'Profil & Passwort', User],
+            ['2fa', '2FA (Authenticator)', ShieldCheck],
+            ['passkeys', 'Passkeys', Fingerprint],
+            ['apikeys', 'API-Keys', KeyRound],
+          ] as const
+        ).map(([key, label, Icon]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => {
+              setTab(key);
+              setError(null);
+              setFeedback(null);
+            }}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
+              tab === key
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Icon className="w-3.5 h-3.5" />
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {error && (
+        <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2">
+          <span className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            {error}
+          </span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="opacity-70 hover:opacity-100 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {feedback && (
+        <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-2">
+          <span className="flex items-center gap-2">
+            <Check className="w-4 h-4 shrink-0" />
+            {feedback}
+          </span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="opacity-70 hover:opacity-100 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* TAB 1: Profile & Password */}
+      {tab === 'profile' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+          {/* Profile Card */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <User className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                Mein Konto
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Anmeldekonto: <span className="font-mono text-slate-800 dark:text-slate-200">@{user.username}</span>
+                {user.group_names && user.group_names.length > 0
+                  ? ` · Gruppen: ${user.group_names.join(', ')}`
+                  : ''}
+              </p>
+            </div>
+
+            <form onSubmit={handleSaveProfile} className="space-y-3.5 text-xs">
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Anzeigename
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                />
+              </div>
+
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  E-Mail-Adresse (optional)
+                </label>
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="name@beispiel.de"
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingProfile}
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {savingProfile ? 'Speichere…' : 'Profil speichern'}
+              </button>
+            </form>
+
+            {/* Effective Permissions Overview */}
+            <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Meine aktiven Berechtigungen ({user.permissions.length})
+              </p>
+              {user.permissions.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  Diesem Konto sind aktuell keine Funktionsberechtigungen zugewiesen.
+                </p>
+              ) : (
+                <ul className="space-y-1 text-xs text-slate-600 dark:text-slate-300">
+                  {user.permissions.map((perm) => (
+                    <li key={perm} className="flex items-center justify-between gap-2">
+                      <span>{PERMISSION_LABELS[perm] || perm}</span>
+                      <span className="font-mono text-[11px] text-slate-400">{perm}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+
+          {/* Password Change Card */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <Lock className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                Passwort ändern
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Verwenden Sie ein sicheres Passwort mit mindestens 8 Zeichen.
+              </p>
+            </div>
+
+            <form onSubmit={handleChangePassword} className="space-y-3.5 text-xs">
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Aktuelles Passwort *
+                </label>
+                <input
+                  type="password"
+                  required
+                  autoComplete="current-password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                />
+              </div>
+
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Neues Passwort *
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Mindestens 8 Zeichen"
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                />
+              </div>
+
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Neues Passwort bestätigen *
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Passwort wiederholen"
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                />
+              </div>
+
+              <label className="flex items-start gap-2.5 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={revokeOtherSessions}
+                  onChange={(e) => setRevokeOtherSessions(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                />
+                <span className="text-slate-600 dark:text-slate-300">
+                  Alle anderen angemeldeten Sitzungen automatisch abmelden
+                </span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={savingPassword}
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {savingPassword ? 'Speichere…' : 'Passwort aktualisieren'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: 2FA (TOTP) */}
+      {tab === '2fa' && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 max-w-2xl space-y-5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                Zwei-Faktor-Authentifizierung (TOTP)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                RFC-6238-kompatibel mit Google Authenticator, 1Password, Bitwarden und Aegis.
+              </p>
+            </div>
+            <span
+              className={`text-xs font-semibold shrink-0 ${
+                user.totp_enabled
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-slate-500'
+              }`}
+            >
+              {user.totp_enabled ? 'Aktiv' : 'Deaktiviert'}
+            </span>
+          </div>
+
+          {!user.totp_enabled && !totpSetup && (
+            <button
+              type="button"
+              onClick={() => void start2faSetup()}
+              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer"
+            >
+              2FA jetzt einrichten
+            </button>
+          )}
+
+          {totpSetup && (
+            <form onSubmit={confirm2faEnable} className="space-y-4">
+              <div className="flex flex-col sm:flex-row gap-4 items-center p-4 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <img
+                  src={totpSetup.qrDataUrl}
+                  alt="2FA QR-Code"
+                  className="w-40 h-40 rounded-md bg-white p-1.5 border border-slate-200"
+                />
+                <div className="space-y-2 text-xs min-w-0">
+                  <p className="font-medium text-slate-800 dark:text-slate-200">
+                    1. QR-Code mit Ihrer Authenticator-App scannen
+                  </p>
+                  <p className="text-slate-500 dark:text-slate-400">
+                    Alternativ den geheimen Schlüssel manuell eintragen:
+                  </p>
+                  <code className="block font-mono text-[11px] px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 break-all">
+                    {totpSetup.secret}
+                  </code>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  required
+                  value={totpCode}
+                  onChange={(e) => setTotpCode(e.target.value)}
+                  placeholder="6-stelliger Bestätigungscode"
+                  className="w-56 px-3 py-2 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                >
+                  Aktivieren
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTotpSetup(null)}
+                  className="px-3 py-2 text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  Abbrechen
+                </button>
+              </div>
+            </form>
+          )}
+
+          {recoveryCodes.length > 0 && (
+            <div className="p-4 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 space-y-2">
+              <p className="text-xs font-semibold text-amber-900 dark:text-amber-300">
+                Wiederherstellungscodes (einmalig angezeigt — sicher aufbewahren)
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-xs text-amber-900 dark:text-amber-200">
+                {recoveryCodes.map((c) => (
+                  <span
+                    key={c}
+                    className="px-2 py-1 rounded bg-white/80 dark:bg-slate-900/60 border border-amber-200/70 dark:border-amber-800 text-center"
+                  >
+                    {c}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {user.totp_enabled && (
+            <form
+              onSubmit={disable2fa}
+              className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3"
+            >
+              <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                2FA deaktivieren (aktuelles Passwort zur Bestätigung erforderlich)
+              </p>
+              <div className="flex items-center gap-2">
+                <input
+                  type="password"
+                  required
+                  value={disablePassword}
+                  onChange={(e) => setDisablePassword(e.target.value)}
+                  placeholder="Aktuelles Passwort"
+                  className="w-60 px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-600/30"
+                />
+                <button
+                  type="submit"
+                  className="px-3.5 py-2 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer"
+                >
+                  2FA deaktivieren
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: Passkeys */}
+      {tab === 'passkeys' && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 max-w-2xl space-y-5">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Fingerprint className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+              Passkeys (WebAuthn / FIDO2)
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Passwortlose Anmeldung per Touch ID, Face ID, Windows Hello oder YubiKey.
+            </p>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              value={deviceName}
+              onChange={(e) => setDeviceName(e.target.value)}
+              placeholder="Gerätename (z. B. MacBook Pro)"
+              className="flex-1 px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+            />
+            <button
+              type="button"
+              onClick={() => void registerPasskey()}
+              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Passkey registrieren
+            </button>
+          </div>
+
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 border-t border-slate-100 dark:border-slate-800">
+            {passkeys.length === 0 ? (
+              <p className="py-5 text-xs text-slate-500">
+                Noch keine Passkeys für dieses Konto hinterlegt.
+              </p>
+            ) : (
+              passkeys.map((pk) => (
+                <div key={pk.id} className="py-3 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {pk.device_name}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Erstellt: {formatDateTimeDe(pk.created_at)}
+                      {pk.last_used_at ? ` · Zuletzt genutzt: ${formatDateTimeDe(pk.last_used_at)}` : ''}
+                      {` · Anmeldungen: ${pk.sign_count}`}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void deletePasskey(pk.id)}
+                    className="p-1.5 text-slate-400 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                    title="Passkey entfernen"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: Personal API Keys */}
+      {tab === 'apikeys' && (
+        <div className="space-y-6">
+          {/* Newly generated key one-time banner */}
+          {newlyCreatedKey && (
+            <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded-xl p-5 space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-xs font-semibold text-amber-900 dark:text-amber-300">
+                    Neuer API-Key „{newlyCreatedKey.name}“ erstellt — jetzt kopieren!
+                  </p>
+                  <p className="text-[11px] text-amber-800/90 dark:text-amber-300/80 mt-0.5">
+                    Aus Sicherheitsgründen wird dieser Schlüssel nur einmalig im Klartext angezeigt und auf dem Server ausschließlich als kryptografischer Hash gespeichert.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setNewlyCreatedKey(null)}
+                  className="text-amber-700 dark:text-amber-400 hover:opacity-80 cursor-pointer"
+                  aria-label="Hinweis schließen"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <code className="flex-1 px-3 py-2 rounded-lg bg-white dark:bg-slate-950 border border-amber-200 dark:border-amber-800 font-mono text-xs text-slate-900 dark:text-slate-100 break-all">
+                  {newlyCreatedKey.rawKey}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void copyRawKey()}
+                  className="px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  {copiedKey ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedKey ? 'Kopiert' : 'Kopieren'}
+                </button>
+              </div>
+
+              <p className="text-[11px] font-mono text-amber-900/80 dark:text-amber-200/80 break-all">
+                Verwendung: Authorization: Bearer {newlyCreatedKey.rawKey} &nbsp;oder&nbsp; X-API-Key: {newlyCreatedKey.rawKey}
+              </p>
+            </div>
+          )}
+
+          {/* Create API Key Form */}
+          <form
+            onSubmit={handleCreateApiKey}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4 text-xs"
+          >
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                Neuen persönlichen API-Key erstellen
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Für Scanner-Skripte, Automatisierungen oder REST-API-Clients. API-Keys können niemals mehr Rechte ausüben als Ihr eigenes Benutzerkonto und keine Passwort-/2FA-Einstellungen ändern.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Bezeichnung *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={apiKeyName}
+                  onChange={(e) => setApiKeyName(e.target.value)}
+                  placeholder="z. B. Dokumentenscanner Büro"
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                />
+              </div>
+
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Gültigkeitsdauer
+                </label>
+                <select
+                  value={apiKeyExpiryDays}
+                  onChange={(e) => setApiKeyExpiryDays(e.target.value)}
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                >
+                  <option value="30">30 Tage</option>
+                  <option value="90">90 Tage (empfohlen)</option>
+                  <option value="365">1 Jahr</option>
+                  <option value="never">Unbegrenzt</option>
+                </select>
+              </div>
+            </div>
+
+            {user.permissions.length > 0 && (
+              <div className="space-y-2.5 pt-1">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={apiKeyRestrictScopes}
+                    onChange={(e) => setApiKeyRestrictScopes(e.target.checked)}
+                    className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                  />
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    Berechtigungen dieses API-Keys auf bestimmte Rechte einschränken
+                  </span>
+                </label>
+
+                {apiKeyRestrictScopes && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                    {user.permissions.map((perm) => (
+                      <label key={perm} className="flex items-start gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={apiKeyScopes.includes(perm)}
+                          onChange={() => toggleScope(perm)}
+                          className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                        />
+                        <span>
+                          <span className="text-slate-800 dark:text-slate-200 block">
+                            {PERMISSION_LABELS[perm] || perm}
+                          </span>
+                          <span className="font-mono text-[10px] text-slate-400">{perm}</span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={creatingKey || (apiKeyRestrictScopes && apiKeyScopes.length === 0)}
+              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              {creatingKey ? 'Erstelle…' : 'API-Key generieren'}
+            </button>
+          </form>
+
+          {/* Existing API Keys Table */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Aktive API-Keys
+              </h3>
+              <span className="font-mono text-xs text-slate-400 tabular-nums">
+                {apiKeys.length} Schlüssel
+              </span>
+            </div>
+
+            {apiKeys.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-500">
+                Sie haben noch keine persönlichen API-Keys erstellt.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500 bg-slate-50/70 dark:bg-slate-950/40">
+                      <th className="py-2.5 px-4 font-medium">Name & Präfix</th>
+                      <th className="py-2.5 px-4 font-medium">Berechtigungen</th>
+                      <th className="py-2.5 px-4 font-medium">Ablauf</th>
+                      <th className="py-2.5 px-4 font-medium">Zuletzt genutzt</th>
+                      <th className="py-2.5 px-4 font-medium text-right">Aktion</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                    {apiKeys.map((k) => {
+                      const isExpired =
+                        k.expires_at ? new Date(k.expires_at).getTime() < Date.now() : false;
+                      return (
+                        <tr key={k.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+                          <td className="py-3 px-4">
+                            <p className="font-medium text-slate-900 dark:text-slate-100">
+                              {k.name}
+                            </p>
+                            <p className="font-mono text-[11px] text-slate-500">
+                              {k.key_prefix}••••••••
+                            </p>
+                          </td>
+                          <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
+                            {k.scopes.length === 0 ? (
+                              <span>Alle Konto-Rechte</span>
+                            ) : (
+                              <span className="font-mono text-[11px]">
+                                {k.scopes.join(', ')}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            {!k.expires_at ? (
+                              <span className="text-slate-500">Unbegrenzt</span>
+                            ) : (
+                              <span
+                                className={
+                                  isExpired
+                                    ? 'text-red-700 dark:text-red-400 font-medium'
+                                    : 'text-slate-600 dark:text-slate-300'
+                                }
+                              >
+                                {isExpired ? 'Abgelaufen · ' : ''}
+                                {formatDateTimeDe(k.expires_at)}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-slate-500 whitespace-nowrap">
+                            {k.last_used_at ? formatDateTimeDe(k.last_used_at) : 'Noch nie'}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            {confirmDeleteKeyId === k.id ? (
+                              <span className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteApiKey(k.id)}
+                                  className="px-2 py-1 text-[11px] font-medium text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
+                                >
+                                  Widerrufen
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteKeyId(null)}
+                                  className="px-2 py-1 text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                                >
+                                  Nein
+                                </button>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteKeyId(k.id)}
+                                className="p-1.5 text-slate-400 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                                title="API-Key widerrufen"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

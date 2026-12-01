@@ -1,0 +1,602 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  Calendar,
+  FileText,
+  FileUp,
+  LogOut,
+  Mail,
+  Menu,
+  Moon,
+  Search,
+  Settings,
+  Shield,
+  Sun,
+  Users,
+  X,
+} from 'lucide-react';
+import { apiRequest, setAuthToken } from './lib/api';
+import { AuthScreen } from './components/AuthScreen';
+import { DocumentsView } from './components/DocumentsView';
+import { SemanticSearchView } from './components/SemanticSearchView';
+import { CalendarView } from './components/CalendarView';
+import { MailAccountsView } from './components/MailAccountsView';
+import { JobsView } from './components/JobsView';
+import { UsersGroupsView } from './components/UsersGroupsView';
+import { SecuritySystemView } from './components/SecuritySystemView';
+import { UserSettingsView } from './components/UserSettingsView';
+import { UploadModal } from './components/UploadModal';
+import { DocumentDetailModal } from './components/DocumentDetailModal';
+import {
+  type AsyncJobRecord,
+  type AuthUser,
+  type CalendarEventRecord,
+  type DatabasePublicStatus,
+  type DirectoryUser,
+  type DocumentRecord,
+  type SystemSettingsPayload,
+  type TagItem,
+  type TaxonomyItem,
+  type UserGroup,
+} from './types';
+
+type NavKey =
+  | 'documents'
+  | 'search'
+  | 'calendar'
+  | 'mail'
+  | 'jobs'
+  | 'users'
+  | 'security'
+  | 'account';
+
+const NAV_ITEMS: Array<{
+  key: Exclude<NavKey, 'account'>;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { key: 'documents', label: 'Dokumente', icon: FileText },
+  { key: 'search', label: 'KI-Suche', icon: Search },
+  { key: 'calendar', label: 'Kalender', icon: Calendar },
+  { key: 'mail', label: 'E-Mail-Abruf', icon: Mail },
+  { key: 'jobs', label: 'Aufgaben', icon: Activity },
+  { key: 'users', label: 'Benutzer & Gruppen', icon: Users },
+  { key: 'security', label: 'System & Verwaltung', icon: Shield },
+];
+
+export default function App() {
+  const [bootLoading, setBootLoading] = useState(true);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [dbDriver, setDbDriver] = useState('sqlite');
+  const [initialDbStatus, setInitialDbStatus] = useState<DatabasePublicStatus | undefined>(
+    undefined
+  );
+  const [hasPasskeys, setHasPasskeys] = useState(false);
+  const [ssoLoginProviders, setSsoLoginProviders] = useState<
+    Array<{ id: number; name: string; provider_type: string; issuer_url: string }>
+  >([]);
+
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [activeNav, setActiveNav] = useState<NavKey>('documents');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [darkMode, setDarkMode] = useState(false);
+
+  // Workspace data
+  const [documents, setDocuments] = useState<DocumentRecord[]>([]);
+  const [correspondents, setCorrespondents] = useState<TaxonomyItem[]>([]);
+  const [documentTypes, setDocumentTypes] = useState<TaxonomyItem[]>([]);
+  const [tags, setTags] = useState<TagItem[]>([]);
+  const [calendarEvents, setCalendarEvents] = useState<CalendarEventRecord[]>([]);
+  const [jobs, setJobs] = useState<AsyncJobRecord[]>([]);
+  const [users, setUsers] = useState<DirectoryUser[]>([]);
+  const [availablePermissions, setAvailablePermissions] = useState<string[]>([]);
+  const [groups, setGroups] = useState<UserGroup[]>([]);
+  const [systemSettings, setSystemSettings] = useState<SystemSettingsPayload | null>(null);
+  const [dataLoading, setDataLoading] = useState(false);
+
+  // Modals
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [selectedDocumentId, setSelectedDocumentId] = useState<number | null>(null);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+  }, [darkMode]);
+
+  const loadAuthStatus = useCallback(async () => {
+    try {
+      const status = await apiRequest<{
+        needsSetup: boolean;
+        dbDriver: string;
+        dbStatus?: DatabasePublicStatus;
+        hasPasskeys: boolean;
+        ssoProviders: Array<{ id: number; name: string; provider_type: string; issuer_url: string }>;
+      }>('/api/v1/auth/status');
+      setNeedsSetup(status.needsSetup);
+      setDbDriver(status.dbDriver);
+      setInitialDbStatus(status.dbStatus);
+      setHasPasskeys(status.hasPasskeys);
+      setSsoLoginProviders(status.ssoProviders);
+    } finally {
+      setBootLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAuthStatus();
+  }, [loadAuthStatus]);
+
+  const loadWorkspaceData = useCallback(async () => {
+    setDataLoading(true);
+    try {
+      const meRes = await apiRequest<{ user: AuthUser }>('/api/v1/auth/me');
+      const perms = new Set(meRes.user.permissions || []);
+      const has = (p: string) => perms.has(p);
+
+      const canReadDocsNow =
+        has('documents.read') || has('documents.read_all') || has('documents.manage_all');
+      const canWriteDocsNow = has('documents.write') || has('documents.manage_all');
+      const canReadTaxNow = canReadDocsNow || canWriteDocsNow;
+      const canReadCalNow =
+        has('calendar.read') || has('calendar.write') || has('documents.manage_all');
+      const canReadJobsNow = canReadDocsNow || canWriteDocsNow || has('ai.manage');
+      const canReadUsersNow =
+        has('users.manage') ||
+        has('groups.manage') ||
+        has('documents.share') ||
+        has('documents.assign') ||
+        has('documents.manage_all');
+      const canReadGroupsNow =
+        has('groups.manage') ||
+        has('users.manage') ||
+        has('documents.share') ||
+        has('documents.assign') ||
+        has('documents.manage_all') ||
+        has('settings.manage');
+
+      const [docRes, taxRes, calRes, jobRes, userRes, groupRes, sysRes] = await Promise.all([
+        canReadDocsNow
+          ? apiRequest<{ documents: DocumentRecord[] }>('/api/v1/documents')
+          : Promise.resolve({ documents: [] as DocumentRecord[] }),
+        canReadTaxNow
+          ? apiRequest<{
+              correspondents: TaxonomyItem[];
+              documentTypes: TaxonomyItem[];
+              tags: TagItem[];
+            }>('/api/v1/taxonomy')
+          : Promise.resolve({
+              correspondents: [] as TaxonomyItem[],
+              documentTypes: [] as TaxonomyItem[],
+              tags: [] as TagItem[],
+            }),
+        canReadCalNow
+          ? apiRequest<{ events: CalendarEventRecord[] }>('/api/v1/calendar/events')
+          : Promise.resolve({ events: [] as CalendarEventRecord[] }),
+        canReadJobsNow
+          ? apiRequest<{ jobs: AsyncJobRecord[] }>('/api/v1/jobs')
+          : Promise.resolve({ jobs: [] as AsyncJobRecord[] }),
+        canReadUsersNow
+          ? apiRequest<{ users: DirectoryUser[]; availablePermissions: string[] }>('/api/v1/users')
+          : Promise.resolve({ users: [] as DirectoryUser[], availablePermissions: [] as string[] }),
+        canReadGroupsNow
+          ? apiRequest<{ groups: UserGroup[] }>('/api/v1/groups')
+          : Promise.resolve({ groups: [] as UserGroup[] }),
+        apiRequest<SystemSettingsPayload>('/api/v1/system/settings'),
+      ]);
+
+      setUser(meRes.user);
+      setDocuments(docRes.documents);
+      setCorrespondents(taxRes.correspondents);
+      setDocumentTypes(taxRes.documentTypes);
+      setTags(taxRes.tags);
+      setCalendarEvents(calRes.events);
+      setJobs(jobRes.jobs);
+      setUsers(userRes.users);
+      setAvailablePermissions(userRes.availablePermissions);
+      setGroups(groupRes.groups);
+      setSystemSettings(sysRes);
+    } catch (err) {
+      console.error('Failed to refresh workspace:', err);
+    } finally {
+      setDataLoading(false);
+    }
+  }, []);
+
+  function handleAuthenticated(token: string, authedUser: AuthUser) {
+    setAuthToken(token);
+    setUser(authedUser);
+    setNeedsSetup(false);
+    void loadWorkspaceData();
+  }
+
+  async function handleLogout() {
+    try {
+      await apiRequest('/api/v1/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore network error on logout
+    }
+    setAuthToken(null);
+    setUser(null);
+    setSelectedDocumentId(null);
+    setUploadOpen(false);
+    void loadAuthStatus();
+  }
+
+  // Refresh live permissions & visible calendar entries whenever switching to the calendar view
+  useEffect(() => {
+    if (!user || activeNav !== 'calendar') return;
+    void loadWorkspaceData();
+  }, [activeNav, loadWorkspaceData]);
+
+  // Background refresh when jobs are actively processing
+  useEffect(() => {
+    if (!user) return;
+    const activeJobs = jobs.some((j) => j.status === 'queued' || j.status === 'running');
+    if (!activeJobs) return;
+    const timer = setInterval(() => {
+      void loadWorkspaceData();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [user, jobs, loadWorkspaceData]);
+
+  // Derive current user's effective permissions before any early return so hooks stay unconditional
+  const userPermissions = user?.permissions ?? [];
+  const hasPerm = (p: string) => userPermissions.includes(p);
+  const canReadDocs =
+    hasPerm('documents.read') || hasPerm('documents.read_all') || hasPerm('documents.manage_all');
+  const canWriteDocs = hasPerm('documents.write') || hasPerm('documents.manage_all');
+  const canDeleteDocs = hasPerm('documents.delete') || hasPerm('documents.manage_all');
+  const canAssignDocs = hasPerm('documents.assign') || hasPerm('documents.manage_all');
+  const canReadCalendar =
+    hasPerm('calendar.read') || hasPerm('calendar.write') || hasPerm('documents.manage_all');
+  const canWriteCalendar = hasPerm('calendar.write') || hasPerm('documents.manage_all');
+  const canReadJobs = canReadDocs || canWriteDocs || hasPerm('ai.manage');
+  const canManageUsers = hasPerm('users.manage');
+  const canManageGroups = hasPerm('groups.manage');
+  const canManageAi = hasPerm('ai.manage');
+  const canManageSettings = hasPerm('settings.manage');
+
+  const visibleNavItems = useMemo(() => {
+    if (!user) return [];
+    return NAV_ITEMS.filter((item) => {
+      switch (item.key) {
+        case 'documents':
+        case 'search':
+          return canReadDocs;
+        case 'calendar':
+          return canReadCalendar;
+        case 'mail':
+          return canWriteDocs;
+        case 'jobs':
+          return canReadJobs;
+        case 'users':
+          return canManageUsers || canManageGroups;
+        case 'security':
+          return canManageSettings || canManageAi;
+        default:
+          return false;
+      }
+    });
+  }, [
+    user,
+    canReadDocs,
+    canReadCalendar,
+    canWriteDocs,
+    canReadJobs,
+    canManageUsers,
+    canManageGroups,
+    canManageSettings,
+    canManageAi,
+  ]);
+
+  // Ensure activeNav always points to a permitted route (or personal Benutzereinstellungen)
+  useEffect(() => {
+    if (!user) return;
+    if (activeNav === 'account') return;
+    if (!visibleNavItems.some((item) => item.key === activeNav)) {
+      setActiveNav(visibleNavItems[0]?.key ?? 'account');
+    }
+  }, [user, activeNav, visibleNavItems]);
+
+  if (bootLoading) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center">
+        <p className="text-sm text-slate-500 dark:text-slate-400">Archivium wird geladen…</p>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <AuthScreen
+        needsSetup={needsSetup}
+        dbDriver={dbDriver}
+        initialDbStatus={initialDbStatus}
+        hasPasskeys={hasPasskeys}
+        ssoProviders={ssoLoginProviders}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  const aiEnabled = systemSettings?.ai.enabled ?? false;
+
+  const pendingCalendarCount = calendarEvents.filter(
+    (e) => e.ai_extracted === 1 && e.status === 'pending_review'
+  ).length;
+  const activeJobCount = jobs.filter((j) => j.status === 'queued' || j.status === 'running').length;
+  const activeNavLabel =
+    activeNav === 'account'
+      ? 'Benutzereinstellungen'
+      : (NAV_ITEMS.find((n) => n.key === activeNav)?.label ?? 'Archivium');
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
+      {/* Mobile Sidebar Backdrop */}
+      {mobileNavOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-slate-950/50 lg:hidden"
+          onClick={() => setMobileNavOpen(false)}
+        />
+      )}
+
+      {/* Left Sidebar Navigation (248px) */}
+      <aside
+        className={`fixed lg:static inset-y-0 left-0 z-50 w-[248px] shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col transition-transform duration-150 ${
+          mobileNavOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
+        }`}
+      >
+        <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
+            Archivium
+          </span>
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(false)}
+            className="lg:hidden p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+            aria-label="Menü schließen"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="Hauptnavigation">
+          {visibleNavItems.map((item) => {
+            const Icon = item.icon;
+            const isActive = activeNav === item.key;
+            const countText =
+              item.key === 'calendar' && pendingCalendarCount > 0
+                ? String(pendingCalendarCount)
+                : item.key === 'jobs' && activeJobCount > 0
+                  ? String(activeJobCount)
+                  : null;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => {
+                  setActiveNav(item.key);
+                  setMobileNavOpen(false);
+                }}
+                className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  isActive
+                    ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {countText && (
+                  <span className="font-mono text-xs tabular-nums text-amber-700 dark:text-amber-400">
+                    {countText}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Signed-in user footer + Benutzereinstellungen */}
+        <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveNav('account');
+              setMobileNavOpen(false);
+            }}
+            className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              activeNav === 'account'
+                ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300'
+                : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
+          >
+            <Settings className="w-4 h-4 shrink-0" />
+            <span className="truncate">Benutzereinstellungen</span>
+          </button>
+
+          <div className="px-1.5 pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                {user.display_name}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                @{user.username}
+                {user.group_names && user.group_names.length > 0
+                  ? ` · ${user.group_names.join(', ')}`
+                  : user.email
+                    ? ` · ${user.email}`
+                    : ''}
+              </p>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setDarkMode((v) => !v)}
+                className="px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md flex items-center gap-1.5 cursor-pointer"
+              >
+                {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                {darkMode ? 'Hell' : 'Dunkel'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md flex items-center gap-1.5 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Abmelden
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Workspace Top Bar (Breadcrumb + Primary CTA) */}
+        <header className="h-14 px-6 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-6 sticky top-0 z-30">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              className="lg:hidden p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+              aria-label="Navigation öffnen"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
+            <div className="flex items-center gap-2 text-sm truncate">
+              <span className="text-slate-400 dark:text-slate-500 hidden sm:inline">Archivium</span>
+              <span className="text-slate-300 dark:text-slate-700 hidden sm:inline">/</span>
+              <h1 className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                {activeNavLabel}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            {canWriteDocs && (
+              <button
+                type="button"
+                onClick={() => setUploadOpen(true)}
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FileUp className="w-3.5 h-3.5" />
+                Dokument hochladen
+              </button>
+            )}
+          </div>
+        </header>
+
+        <main className="flex-1 p-6 max-w-[1440px] w-full mx-auto">
+          {activeNav === 'documents' && canReadDocs && (
+            <DocumentsView
+              documents={documents}
+              correspondents={correspondents}
+              documentTypes={documentTypes}
+              tags={tags}
+              loading={dataLoading && documents.length === 0}
+              canWrite={canWriteDocs}
+              onSelectDocument={(id) => setSelectedDocumentId(id)}
+              onOpenUpload={() => setUploadOpen(true)}
+            />
+          )}
+
+          {activeNav === 'search' && canReadDocs && (
+            <SemanticSearchView
+              aiEnabled={aiEnabled}
+              onSelectDocument={(id) => setSelectedDocumentId(id)}
+            />
+          )}
+
+          {activeNav === 'calendar' && canReadCalendar && (
+            <CalendarView
+              events={calendarEvents}
+              documents={documents}
+              canWrite={canWriteCalendar}
+              onRefresh={() => void loadWorkspaceData()}
+              onSelectDocument={(id) => setSelectedDocumentId(id)}
+            />
+          )}
+
+          {activeNav === 'mail' && canWriteDocs && (
+            <MailAccountsView
+              currentUser={user}
+              users={users}
+              tags={tags}
+              canWrite={canWriteDocs}
+              canAssign={canAssignDocs}
+              aiEnabled={aiEnabled}
+              onSelectDocument={(id) => setSelectedDocumentId(id)}
+              onWorkspaceRefresh={() => void loadWorkspaceData()}
+            />
+          )}
+
+          {activeNav === 'jobs' && canReadJobs && (
+            <JobsView
+              jobs={jobs}
+              onRefresh={() => void loadWorkspaceData()}
+              onSelectDocument={(id) => setSelectedDocumentId(id)}
+            />
+          )}
+
+          {activeNav === 'users' && (canManageUsers || canManageGroups) && (
+            <UsersGroupsView
+              users={users}
+              groups={groups}
+              availablePermissions={availablePermissions}
+              currentUserId={user.id}
+              canManageUsers={canManageUsers}
+              canManageGroups={canManageGroups}
+              onRefresh={() => void loadWorkspaceData()}
+            />
+          )}
+
+          {activeNav === 'security' && (canManageSettings || canManageAi) && (
+            <SecuritySystemView
+              groups={groups}
+              canManageAi={canManageAi}
+              canManageSettings={canManageSettings}
+              systemSettings={systemSettings}
+              onRefreshAll={() => void loadWorkspaceData()}
+            />
+          )}
+
+          {activeNav === 'account' && (
+            <UserSettingsView
+              user={user}
+              onRefreshAll={() => void loadWorkspaceData()}
+            />
+          )}
+        </main>
+      </div>
+
+      {uploadOpen && canWriteDocs && (
+        <UploadModal
+          users={users}
+          currentUserId={user.id}
+          canAssign={canAssignDocs}
+          aiEnabled={aiEnabled}
+          onClose={() => setUploadOpen(false)}
+          onUploaded={() => void loadWorkspaceData()}
+        />
+      )}
+
+      {selectedDocumentId !== null && (
+        <DocumentDetailModal
+          documentId={selectedDocumentId}
+          users={users}
+          groups={groups}
+          correspondents={correspondents}
+          documentTypes={documentTypes}
+          tags={tags}
+          canWrite={canWriteDocs}
+          canDelete={canDeleteDocs}
+          canAssign={canAssignDocs}
+          aiEnabled={aiEnabled}
+          onClose={() => setSelectedDocumentId(null)}
+          onUpdated={() => void loadWorkspaceData()}
+        />
+      )}
+    </div>
+  );
+}
