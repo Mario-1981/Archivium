@@ -145,6 +145,9 @@ const POST_ACTION_LABELS: Record<MailPostAction, string> = {
   delete: 'Nach Import löschen',
 };
 
+const DEFAULT_EMAIL_PDF_KEYWORDS =
+  'Rechnung, Invoice, Beleg, Quittung, Gutschrift, Zahlungsbeleg, Bestellbestätigung, Abrechnung, Mahnung, Zahlungserinnerung';
+
 interface AccountFormState {
   id: number | null;
   name: string;
@@ -159,6 +162,8 @@ interface AccountFormState {
   sender_filter: string;
   subject_filter: string;
   attachment_only: boolean;
+  save_matching_email_as_pdf: boolean;
+  email_pdf_keywords: string;
   post_action: MailPostAction;
   move_to_folder: string;
   auto_poll_minutes: number;
@@ -239,6 +244,8 @@ export function MailAccountsView({
       sender_filter: '',
       subject_filter: '',
       attachment_only: true,
+      save_matching_email_as_pdf: true,
+      email_pdf_keywords: DEFAULT_EMAIL_PDF_KEYWORDS,
       post_action: 'mark_read',
       move_to_folder: 'Archivium',
       auto_poll_minutes: 15,
@@ -294,6 +301,8 @@ export function MailAccountsView({
       sender_filter: account.sender_filter,
       subject_filter: account.subject_filter,
       attachment_only: account.attachment_only,
+      save_matching_email_as_pdf: account.save_matching_email_as_pdf ?? true,
+      email_pdf_keywords: account.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS,
       post_action: account.post_action,
       move_to_folder: account.move_to_folder,
       auto_poll_minutes: account.auto_poll_minutes,
@@ -364,6 +373,8 @@ export function MailAccountsView({
         sender_filter: form.sender_filter,
         subject_filter: form.subject_filter,
         attachment_only: form.attachment_only,
+        save_matching_email_as_pdf: form.save_matching_email_as_pdf,
+        email_pdf_keywords: form.email_pdf_keywords,
         post_action: form.post_action,
         move_to_folder: form.move_to_folder,
         auto_poll_minutes: Number(form.auto_poll_minutes),
@@ -416,6 +427,8 @@ export function MailAccountsView({
           sender_filter: account.sender_filter,
           subject_filter: account.subject_filter,
           attachment_only: account.attachment_only,
+          save_matching_email_as_pdf: account.save_matching_email_as_pdf,
+          email_pdf_keywords: account.email_pdf_keywords,
           post_action: account.post_action,
           move_to_folder: account.move_to_folder,
           auto_poll_minutes: account.auto_poll_minutes,
@@ -754,7 +767,11 @@ export function MailAccountsView({
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                     <span>
                       Modus: {acc.only_unread ? 'Nur ungelesen' : 'Alle E-Mails'} ·{' '}
-                      {acc.attachment_only ? 'Nur Anhänge' : 'Anhänge + E-Mail-Text'}
+                      {acc.attachment_only
+                        ? acc.save_matching_email_as_pdf
+                          ? 'Anhänge + Rechnungs-Mails als PDF'
+                          : 'Nur Anhänge'
+                        : 'Anhänge + alle E-Mails als PDF'}
                     </span>
                     <span>
                       Danach: {POST_ACTION_LABELS[acc.post_action]}
@@ -791,7 +808,7 @@ export function MailAccountsView({
                   </div>
 
                   {/* Filters Summary */}
-                  {(acc.sender_filter || acc.subject_filter) && (
+                  {(acc.sender_filter || acc.subject_filter || (acc.attachment_only && acc.save_matching_email_as_pdf)) && (
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-0.5">
                       {acc.sender_filter && (
                         <p className="truncate">
@@ -801,6 +818,14 @@ export function MailAccountsView({
                       {acc.subject_filter && (
                         <p className="truncate">
                           Betreff-Filter: <span className="font-mono">{acc.subject_filter}</span>
+                        </p>
+                      )}
+                      {acc.attachment_only && acc.save_matching_email_as_pdf && (
+                        <p className="truncate">
+                          E-Mail-als-PDF-Schlagwörter:{' '}
+                          <span className="font-mono">
+                            {acc.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS}
+                          </span>
                         </p>
                       )}
                     </div>
@@ -1427,10 +1452,29 @@ export function MailAccountsView({
                   />
                   <span>
                     <span className="font-medium text-slate-800 dark:text-slate-200 block">
-                      Nur E-Mails mit Anhängen importieren
+                      Standardmäßig nur E-Mails mit Anhängen importieren
                     </span>
                     <span className="text-[11px] text-slate-500">
-                      Deaktivieren, um auch reine Text-E-Mails zu archivieren.
+                      Deaktivieren, um jede E-Mail ohne Anhang als PDF zu archivieren.
+                    </span>
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.save_matching_email_as_pdf}
+                    onChange={(e) =>
+                      setForm({ ...form, save_matching_email_as_pdf: e.target.checked })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                  />
+                  <span>
+                    <span className="font-medium text-slate-800 dark:text-slate-200 block">
+                      Rechnungs-E-Mails ohne PDF-Anhang als PDF sichern
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      Erkennt Schlagwörter (z. B. „Rechnung“) in Betreff oder Text und erstellt automatisch eine PDF.
                     </span>
                   </span>
                 </label>
@@ -1471,6 +1515,35 @@ export function MailAccountsView({
                   </span>
                 </label>
               </div>
+
+              {form.save_matching_email_as_pdf && (
+                <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="font-medium text-slate-700 dark:text-slate-300">
+                      Schlagwörter für E-Mail-als-PDF (Betreff oder Text, kommagetrennt)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setForm({ ...form, email_pdf_keywords: DEFAULT_EMAIL_PDF_KEYWORDS })
+                      }
+                      className="text-[11px] text-teal-700 dark:text-teal-400 hover:underline cursor-pointer shrink-0"
+                    >
+                      Standard wiederherstellen
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    value={form.email_pdf_keywords}
+                    onChange={(e) => setForm({ ...form, email_pdf_keywords: e.target.value })}
+                    placeholder={DEFAULT_EMAIL_PDF_KEYWORDS}
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                  />
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Hat eine E-Mail keinen PDF- oder Dokument-Anhang, aber eines dieser Wörter im Betreff oder Text, wird die gesamte E-Mail automatisch als durchsuchbare A4-PDF archiviert.
+                  </p>
+                </div>
+              )}
 
               {formError && (
                 <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 p-3 text-red-700 dark:text-red-300 flex items-center gap-2">

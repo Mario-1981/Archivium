@@ -187,6 +187,8 @@ export interface EmailAccountRecord {
   sender_filter: string;
   subject_filter: string;
   attachment_only: boolean;
+  save_matching_email_as_pdf: boolean;
+  email_pdf_keywords: string;
   post_action: MailPostAction;
   move_to_folder: string;
   auto_poll_minutes: number;

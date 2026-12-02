@@ -84,6 +84,7 @@ import {
   type ExportableCalendarEvent,
 } from './server/services/ics.ts';
 import {
+  DEFAULT_EMAIL_PDF_KEYWORDS,
   assertSafeImapHost,
   clearRuntimeMailPassword,
   hasMailAccountPassword,
@@ -4736,6 +4737,13 @@ async function startServer(): Promise<void> {
     sender_filter: z.string().trim().max(1000).optional().default(''),
     subject_filter: z.string().trim().max(1000).optional().default(''),
     attachment_only: z.boolean().default(true),
+    save_matching_email_as_pdf: z.boolean().default(true),
+    email_pdf_keywords: z
+      .string()
+      .trim()
+      .max(1000)
+      .optional()
+      .default(DEFAULT_EMAIL_PDF_KEYWORDS),
     post_action: z.enum(['mark_read', 'none', 'move_folder', 'delete']).default('mark_read'),
     move_to_folder: z.string().trim().max(255).optional().default(''),
     auto_poll_minutes: z.coerce.number().int().min(0).max(10080).default(15),
@@ -4781,6 +4789,8 @@ async function startServer(): Promise<void> {
         sender_filter: acc.sender_filter,
         subject_filter: acc.subject_filter,
         attachment_only: Boolean(acc.attachment_only),
+        save_matching_email_as_pdf: acc.save_matching_email_as_pdf !== 0,
+        email_pdf_keywords: acc.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS,
         post_action: acc.post_action,
         move_to_folder: acc.move_to_folder,
         auto_poll_minutes: Number(acc.auto_poll_minutes),
@@ -4970,9 +4980,10 @@ async function startServer(): Promise<void> {
           `INSERT INTO email_accounts (
             owner_id, name, email_address, imap_host, imap_port, imap_security,
             imap_username, folder, only_unread, sender_filter, subject_filter,
-            attachment_only, post_action, move_to_folder, auto_poll_minutes,
+            attachment_only, save_matching_email_as_pdf, email_pdf_keywords,
+            post_action, move_to_folder, auto_poll_minutes,
             run_ai_pipeline, default_tag_id, enabled, last_poll_message
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
           [
             targetOwnerId,
             d.name,
@@ -4986,6 +4997,8 @@ async function startServer(): Promise<void> {
             d.sender_filter,
             d.subject_filter,
             d.attachment_only ? 1 : 0,
+            d.save_matching_email_as_pdf ? 1 : 0,
+            d.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS,
             d.post_action as MailPostAction,
             d.move_to_folder,
             d.auto_poll_minutes,
@@ -5081,6 +5094,7 @@ async function startServer(): Promise<void> {
            SET owner_id = ?, name = ?, email_address = ?, imap_host = ?, imap_port = ?,
                imap_security = ?, imap_username = ?, folder = ?, only_unread = ?,
                sender_filter = ?, subject_filter = ?, attachment_only = ?,
+               save_matching_email_as_pdf = ?, email_pdf_keywords = ?,
                post_action = ?, move_to_folder = ?, auto_poll_minutes = ?,
                run_ai_pipeline = ?, default_tag_id = ?, enabled = ?
            WHERE id = ?`,
@@ -5097,6 +5111,8 @@ async function startServer(): Promise<void> {
             d.sender_filter,
             d.subject_filter,
             d.attachment_only ? 1 : 0,
+            d.save_matching_email_as_pdf ? 1 : 0,
+            d.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS,
             d.post_action as MailPostAction,
             d.move_to_folder,
             d.auto_poll_minutes,

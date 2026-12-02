@@ -5,11 +5,16 @@ import net from 'node:net';
 import path from 'node:path';
 import { ImapFlow } from 'imapflow';
 import { simpleParser, type ParsedMail } from 'mailparser';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import type { DbAdapter } from '../db/adapter.ts';
+import { generateSearchableArchivePdf } from './archivePdf.ts';
 import { enqueueDocumentPipeline } from './worker.ts';
 
 export type ImapSecurityMode = 'tls' | 'starttls' | 'none';
 export type MailPostAction = 'mark_read' | 'none' | 'move_folder' | 'delete';
+
+export const DEFAULT_EMAIL_PDF_KEYWORDS =
+  'Rechnung, Invoice, Beleg, Quittung, Gutschrift, Zahlungsbeleg, Bestellbestätigung, Abrechnung, Mahnung, Zahlungserinnerung';
 
 export interface EmailAccountRow {
   id: number;
@@ -25,6 +30,8 @@ export interface EmailAccountRow {
   sender_filter: string;
   subject_filter: string;
   attachment_only: number;
+  save_matching_email_as_pdf: number;
+  email_pdf_keywords: string;
   post_action: MailPostAction;
   move_to_folder: string;
   auto_poll_minutes: number;
@@ -391,21 +398,359 @@ function sanitizeAttachmentFilename(rawName: string | undefined, fallbackMime: s
   };
 }
 
+function decodeHtmlEntities(input: string): string {
+  const named: Record<string, string> = {
+    nbsp: ' ',
+    amp: '&',
+    lt: '<',
+    gt: '>',
+    quot: '"',
+    apos: "'",
+    euro: '€',
+    auml: 'ä',
+    ouml: 'ö',
+    uuml: 'ü',
+    Auml: 'Ä',
+    Ouml: 'Ö',
+    Uuml: 'Ü',
+    szlig: 'ß',
+    sect: '§',
+    copy: '©',
+    reg: '®',
+    ndash: '–',
+    mdash: '—',
+    bull: '•',
+    laquo: '«',
+    raquo: '»',
+  };
+
+  return input.replace(/&(#x[0-9a-f]+|#\d+|[a-zA-Z]+);/g, (full, entity: string) => {
+    if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const code = Number.parseInt(entity.slice(2), 16);
+      if (Number.isFinite(code) && code > 0 && code <= 0x10ffff) {
+        return String.fromCodePoint(code);
+      }
+      return full;
+    }
+    if (entity.startsWith('#')) {
+      const code = Number.parseInt(entity.slice(1), 10);
+      if (Number.isFinite(code) && code > 0 && code <= 0x10ffff) {
+        return String.fromCodePoint(code);
+      }
+      return full;
+    }
+    return named[entity] ?? full;
+  });
+}
+
 function stripHtmlToPlainText(html: string): string {
-  return html
+  const stripped = html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<head[\s\S]*?<\/head>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
+    .replace(/<\/(td|th)>/gi, '   ')
+    .replace(/<\/(p|div|li|tr|h[1-6]|section|article|header|footer|table)>/gi, '\n')
+    .replace(/<hr\s*\/?>/gi, '\n----------------------------------------\n')
+    .replace(/<[^>]+>/g, ' ');
+
+  return decodeHtmlEntities(stripped)
+    .replace(/\r/g, '')
     .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/[ \t]{4,}/g, '   ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+function toPdfWinAnsiSafe(input: string): string {
+  const replacements: Record<string, string> = {
+    '\u2013': '-',
+    '\u2014': '-',
+    '\u2018': "'",
+    '\u2019': "'",
+    '\u201C': '"',
+    '\u201D': '"',
+    '\u201E': '"',
+    '\u2026': '...',
+    '\u00A0': ' ',
+    '\u202F': ' ',
+    '\u200B': '',
+    '\uFEFF': '',
+    '\u2022': '*',
+  };
+  let out = '';
+  for (const ch of input) {
+    if (ch === '\r') continue;
+    if (ch === '\t') {
+      out += '  ';
+      continue;
+    }
+    if (ch === '\n') {
+      out += ch;
+      continue;
+    }
+    if (replacements[ch] !== undefined) {
+      out += replacements[ch];
+      continue;
+    }
+    const code = ch.charCodeAt(0);
+    if ((code >= 0x20 && code <= 0x7e) || (code >= 0xa0 && code <= 0xff) || code === 0x20ac) {
+      out += ch;
+    } else {
+      out += ' ';
+    }
+  }
+  return out;
+}
+
+function wrapPdfLines(
+  text: string,
+  font: { widthOfTextAtSize: (t: string, s: number) => number },
+  fontSize: number,
+  maxWidth: number
+): string[] {
+  const safe = toPdfWinAnsiSafe(text);
+  const paragraphs = safe.split('\n');
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    const trimmed = para.trimEnd();
+    if (!trimmed) {
+      lines.push('');
+      continue;
+    }
+    const words = trimmed.split(/\s+/);
+    let current = '';
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (font.widthOfTextAtSize(candidate, fontSize) <= maxWidth) {
+        current = candidate;
+      } else {
+        if (current) lines.push(current);
+        if (font.widthOfTextAtSize(word, fontSize) > maxWidth) {
+          let chunk = '';
+          for (const ch of word) {
+            if (font.widthOfTextAtSize(chunk + ch, fontSize) > maxWidth && chunk) {
+              lines.push(chunk);
+              chunk = ch;
+            } else {
+              chunk += ch;
+            }
+          }
+          current = chunk;
+        } else {
+          current = word;
+        }
+      }
+    }
+    if (current) lines.push(current);
+  }
+  return lines;
+}
+
+export interface EmailDocumentMatchResult {
+  matched: boolean;
+  matchedKeyword: string | null;
+  matchedIn: 'subject' | 'body' | null;
+}
+
+export function detectEmailDocumentMatch(
+  subject: string,
+  bodyText: string,
+  rawKeywords?: string | null
+): EmailDocumentMatchResult {
+  const configuredTokens = (rawKeywords || '')
+    .split(/[,\n;]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  const keywords =
+    configuredTokens.length > 0
+      ? configuredTokens
+      : DEFAULT_EMAIL_PDF_KEYWORDS.split(',').map((s) => s.trim());
+
+  const subjectLower = (subject || '').toLowerCase();
+  const bodyLower = (bodyText || '').toLowerCase();
+
+  for (const kw of keywords) {
+    if (subjectLower.includes(kw.toLowerCase())) {
+      return { matched: true, matchedKeyword: kw, matchedIn: 'subject' };
+    }
+  }
+  for (const kw of keywords) {
+    if (bodyLower.includes(kw.toLowerCase())) {
+      return { matched: true, matchedKeyword: kw, matchedIn: 'body' };
+    }
+  }
+  return { matched: false, matchedKeyword: null, matchedIn: null };
+}
+
+export async function renderEmailAsPdfBuffer(params: {
+  subject: string;
+  from: string;
+  to: string;
+  date: string | null;
+  accountName: string;
+  accountAddress: string;
+  triggerLabel: string;
+  bodyText: string;
+}): Promise<Buffer> {
+  const pdfDoc = await PDFDocument.create();
+  pdfDoc.setTitle(toPdfWinAnsiSafe(params.subject || 'E-Mail-Dokument').slice(0, 200));
+  pdfDoc.setAuthor(toPdfWinAnsiSafe(params.from || 'Unbekannter Absender').slice(0, 160));
+  pdfDoc.setSubject(toPdfWinAnsiSafe(params.triggerLabel || 'E-Mail-Archivbeleg').slice(0, 160));
+  pdfDoc.setCreator('Archivium E-Mail-zu-PDF');
+  pdfDoc.setProducer('Archivium DMS');
+  pdfDoc.setCreationDate(new Date());
+
+  const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+
+  const pageWidth = 595.28; // A4 width in pt
+  const pageHeight = 841.89; // A4 height in pt
+  const marginX = 44;
+  const marginTop = 44;
+  const marginBottom = 44;
+  const contentWidth = pageWidth - marginX * 2;
+
+  const firstPage = pdfDoc.addPage([pageWidth, pageHeight]);
+  let page = firstPage;
+  let y = pageHeight - marginTop;
+
+  // Clean archival header banner
+  page.drawRectangle({
+    x: marginX,
+    y: y - 28,
+    width: contentWidth,
+    height: 28,
+    color: rgb(0.06, 0.46, 0.43),
+  });
+  page.drawText('ARCHIVIUM  |  E-Mail-Dokument (PDF-Archivierung)', {
+    x: marginX + 10,
+    y: y - 18,
+    size: 10,
+    font: fontBold,
+    color: rgb(1, 1, 1),
+  });
+  y -= 42;
+
+  // Subject heading (wrapped up to 3 lines)
+  const subjectLines = wrapPdfLines(params.subject || '(Kein Betreff)', fontBold, 14, contentWidth).slice(0, 3);
+  for (const sLine of subjectLines) {
+    page.drawText(sLine, {
+      x: marginX,
+      y,
+      size: 14,
+      font: fontBold,
+      color: rgb(0.07, 0.1, 0.16),
+    });
+    y -= 18;
+  }
+  y -= 4;
+
+  // Metadata card
+  const metaRows: Array<[string, string]> = [
+    ['Von:', params.from || 'Unbekannter Absender'],
+    ...(params.to ? ([['An:', params.to]] as Array<[string, string]>) : []),
+    ['Datum:', params.date || new Date().toISOString().slice(0, 10)],
+    ['Postfach:', `${params.accountName}${params.accountAddress ? ` (${params.accountAddress})` : ''}`],
+    ['Erkennung:', params.triggerLabel],
+  ];
+
+  const metaLineHeight = 13;
+  const metaPadding = 10;
+  const renderedMeta: Array<{ label: string; lines: string[] }> = metaRows.map(([label, val]) => ({
+    label,
+    lines: wrapPdfLines(val, fontRegular, 9, contentWidth - 78).slice(0, 2),
+  }));
+  const totalMetaLines = renderedMeta.reduce((sum, r) => sum + Math.max(1, r.lines.length), 0);
+  const boxHeight = totalMetaLines * metaLineHeight + metaPadding * 2 - 3;
+
+  page.drawRectangle({
+    x: marginX,
+    y: y - boxHeight,
+    width: contentWidth,
+    height: boxHeight,
+    color: rgb(0.96, 0.97, 0.98),
+    borderColor: rgb(0.84, 0.88, 0.91),
+    borderWidth: 0.75,
+  });
+
+  let metaY = y - metaPadding - 8;
+  for (const row of renderedMeta) {
+    page.drawText(toPdfWinAnsiSafe(row.label), {
+      x: marginX + 10,
+      y: metaY,
+      size: 9,
+      font: fontBold,
+      color: rgb(0.28, 0.34, 0.42),
+    });
+    for (let i = 0; i < Math.max(1, row.lines.length); i++) {
+      page.drawText(row.lines[i] || '', {
+        x: marginX + 74,
+        y: metaY - i * metaLineHeight,
+        size: 9,
+        font: fontRegular,
+        color: rgb(0.12, 0.16, 0.23),
+      });
+    }
+    metaY -= Math.max(1, row.lines.length) * metaLineHeight;
+  }
+
+  y -= boxHeight + 18;
+
+  // Divider line
+  page.drawLine({
+    start: { x: marginX, y },
+    end: { x: pageWidth - marginX, y },
+    thickness: 0.75,
+    color: rgb(0.84, 0.88, 0.91),
+  });
+  y -= 16;
+
+  // Body text (capped to prevent runaway PDFs from huge spam threads)
+  const clippedBody = params.bodyText.slice(0, 80_000);
+  const bodyFontSize = 10;
+  const bodyLineHeight = 14;
+  const bodyLines = wrapPdfLines(clippedBody, fontRegular, bodyFontSize, contentWidth);
+
+  for (const line of bodyLines) {
+    if (y < marginBottom + 18) {
+      page = pdfDoc.addPage([pageWidth, pageHeight]);
+      y = pageHeight - marginTop;
+    }
+    if (line.length > 0) {
+      page.drawText(line, {
+        x: marginX,
+        y,
+        size: bodyFontSize,
+        font: fontRegular,
+        color: rgb(0.1, 0.13, 0.19),
+      });
+    }
+    y -= bodyLineHeight;
+  }
+
+  // Page numbers on all pages
+  const allPages = pdfDoc.getPages();
+  const totalPages = allPages.length;
+  for (let i = 0; i < totalPages; i++) {
+    const p = allPages[i];
+    const footerText = `Archivium E-Mail-Archiv  ·  Seite ${i + 1} / ${totalPages}`;
+    const safeFooter = toPdfWinAnsiSafe(footerText);
+    const w = fontRegular.widthOfTextAtSize(safeFooter, 8);
+    p.drawText(safeFooter, {
+      x: pageWidth - marginX - w,
+      y: 22,
+      size: 8,
+      font: fontRegular,
+      color: rgb(0.45, 0.51, 0.58),
+    });
+  }
+
+  const pdfBytes = await pdfDoc.save();
+  return Buffer.from(pdfBytes);
 }
 
 function formatDateIso(date?: Date | null): string | null {
@@ -454,16 +799,24 @@ function writeBufferSafelyToUploads(buffer: Buffer, extension: string): string {
   return storedFilename;
 }
 
-async function ingestMailItemAsDocuments(
+export async function ingestMailItemAsDocuments(
   db: DbAdapter,
   account: EmailAccountRow,
   parsed: ParsedMail
-): Promise<{ createdDocIds: number[]; duplicateCount: number; skippedReason: string | null }> {
+): Promise<{
+  createdDocIds: number[];
+  duplicateCount: number;
+  skippedReason: string | null;
+  importSummary?: string | null;
+}> {
   const subject = (parsed.subject || '').trim() || 'E-Mail-Dokument';
   const firstFrom = parsed.from?.value?.[0];
   const fromAddress = (firstFrom?.address || '').trim();
   const fromName = (firstFrom?.name || '').trim();
   const fromDisplay = parsed.from?.text?.trim() || fromAddress || 'Unbekannter Absender';
+  const toDisplay = Array.isArray(parsed.to)
+    ? parsed.to.map((entry) => entry.text).filter(Boolean).join(', ')
+    : parsed.to?.text?.trim() || account.email_address || account.imap_username;
   const mailDate = formatDateIso(parsed.date);
 
   const senderTokens = parseFilterTokens(account.sender_filter);
@@ -490,12 +843,10 @@ async function ingestMailItemAsDocuments(
   const candidateAttachments = (parsed.attachments || []).filter((att) => {
     if (!att.content || att.content.length === 0) return false;
     if (att.content.length > MAX_ATTACHMENT_BYTES) return false;
-    // Skip tiny inline signature icons (< 12 KB images with inline disposition)
-    if (
-      att.contentDisposition === 'inline' &&
-      (att.contentType || '').startsWith('image/') &&
-      att.content.length < 12 * 1024
-    ) {
+    const isImage = (att.contentType || '').toLowerCase().startsWith('image/');
+    // Skip embedded inline logos, tracking pixels, and signature images inside HTML emails
+    // so inline HTML invoices without a PDF attachment are properly converted to PDF.
+    if (isImage && (att.related || att.contentDisposition === 'inline') && att.content.length < 180 * 1024) {
       return false;
     }
     return true;
@@ -569,7 +920,6 @@ async function ingestMailItemAsDocuments(
           'INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)',
           [docId, account.default_tag_id]
         ).catch(async () => {
-          // MariaDB compatibility fallback if INSERT OR IGNORE isn't translated
           const existingTag = await db.get<{ document_id: number }>(
             'SELECT document_id FROM document_tags WHERE document_id = ? AND tag_id = ?',
             [docId, account.default_tag_id]
@@ -598,22 +948,36 @@ async function ingestMailItemAsDocuments(
       };
     }
 
-    return { createdDocIds, duplicateCount, skippedReason: null };
-  }
-
-  // No supported attachment found
-  if (account.attachment_only === 1) {
     return {
-      createdDocIds: [],
-      duplicateCount: 0,
-      skippedReason: 'Keine unterstützten Dokument-Anhänge (PDF/Bild/Text) enthalten',
+      createdDocIds,
+      duplicateCount,
+      skippedReason: null,
+      importSummary: `${createdDocIds.length} Anhang-Dokument(e) importiert & Benutzer zugewiesen`,
     };
   }
 
-  // Archive plain-text email body when attachment_only is disabled
+  // No supported document attachment found — inspect email body for invoice/document keywords or general archival
+  const plainText = (parsed.text || '').trim();
+  const htmlText = typeof parsed.html === 'string' ? stripHtmlToPlainText(parsed.html) : '';
   const bodyText =
-    (parsed.text || '').trim() ||
-    (typeof parsed.html === 'string' ? stripHtmlToPlainText(parsed.html) : '');
+    htmlText.length > plainText.length * 1.4 && plainText.length < 180
+      ? htmlText
+      : plainText || htmlText;
+
+  const autoEmailPdfEnabled = account.save_matching_email_as_pdf !== 0;
+  const emailMatch = autoEmailPdfEnabled
+    ? detectEmailDocumentMatch(subject, bodyText, account.email_pdf_keywords)
+    : { matched: false, matchedKeyword: null, matchedIn: null };
+
+  if (account.attachment_only === 1 && !emailMatch.matched) {
+    return {
+      createdDocIds: [],
+      duplicateCount: 0,
+      skippedReason: autoEmailPdfEnabled
+        ? 'Keine unterstützten Anhänge und kein Dokument-Schlagwort in Betreff/Text erkannt'
+        : 'Keine unterstützten Dokument-Anhänge (PDF/Bild/Text) enthalten',
+    };
+  }
 
   if (!bodyText) {
     return {
@@ -623,11 +987,19 @@ async function ingestMailItemAsDocuments(
     };
   }
 
+  const triggerLabel = emailMatch.matched
+    ? `Schlagwort „${emailMatch.matchedKeyword}“ ${
+        emailMatch.matchedIn === 'subject' ? 'im Betreff' : 'im E-Mail-Text'
+      } erkannt (kein PDF-Anhang)`
+    : 'Vollständige E-Mail-Archivierung als PDF';
+
   const formattedBody = [
     `Betreff: ${subject}`,
     `Von: ${fromDisplay}`,
+    toDisplay ? `An: ${toDisplay}` : null,
     mailDate ? `Datum: ${mailDate}` : null,
     `Postfach: ${account.name} (${account.email_address || account.imap_username})`,
+    `Erkennung: ${triggerLabel}`,
     '',
     '--- E-Mail-Inhalt ---',
     bodyText,
@@ -635,8 +1007,13 @@ async function ingestMailItemAsDocuments(
     .filter((l) => l !== null)
     .join('\n');
 
-  const bodyBuf = Buffer.from(formattedBody, 'utf8');
-  const checksum = crypto.createHash('sha256').update(bodyBuf).digest('hex').slice(0, 16);
+  // Stable content checksum so re-polling the same email never produces duplicates
+  const checksum = crypto
+    .createHash('sha256')
+    .update(`email-pdf|${subject}|${fromAddress}|${mailDate || ''}|${bodyText}`)
+    .digest('hex')
+    .slice(0, 16);
+
   const existingDup = await db.get<{ id: number }>(
     'SELECT id FROM documents WHERE owner_id = ? AND checksum = ?',
     [account.owner_id, checksum]
@@ -645,33 +1022,44 @@ async function ingestMailItemAsDocuments(
     return {
       createdDocIds: [],
       duplicateCount: 1,
-      skippedReason: 'E-Mail-Inhalt ist bereits im Benutzerarchiv vorhanden (Duplikat-Schutz)',
+      skippedReason: 'E-Mail-PDF ist bereits im Benutzerarchiv vorhanden (Duplikat-Schutz)',
     };
   }
 
+  const pdfBuffer = await renderEmailAsPdfBuffer({
+    subject,
+    from: fromDisplay,
+    to: toDisplay,
+    date: mailDate,
+    accountName: account.name,
+    accountAddress: account.email_address || account.imap_username,
+    triggerLabel,
+    bodyText,
+  });
+
   const asn = await generateNextAsn(db);
   const safeFileBase = subject.replace(/[^\w.\-ÄÖÜäöüß ]+/g, '_').trim().slice(0, 80) || asn;
-  const originalFilename = `${safeFileBase}.txt`;
-  const storedFilename = writeBufferSafelyToUploads(bodyBuf, '.txt');
+  const originalFilename = `${safeFileBase}.pdf`;
+  const storedFilename = writeBufferSafelyToUploads(pdfBuffer, '.pdf');
 
   const inserted = await db.run(
     `INSERT INTO documents (
       archive_serial_number, title, original_filename, stored_filename, mime_type,
       file_size, checksum, owner_id, correspondent_id, document_date,
       ocr_raw_text, ocr_status, ocr_verification_notes, ocr_confidence
-    ) VALUES (?, ?, ?, ?, 'text/plain', ?, ?, ?, ?, ?, ?, 'extracted', ?, 100)`,
+    ) VALUES (?, ?, ?, ?, 'application/pdf', ?, ?, ?, ?, ?, ?, 'extracted', ?, 100)`,
     [
       asn,
       subject.slice(0, 220),
       originalFilename,
       storedFilename,
-      bodyBuf.length,
+      pdfBuffer.length,
       checksum,
       account.owner_id,
       correspondentId,
       mailDate,
       formattedBody,
-      `E-Mail-Text importiert aus Postfach "${account.name}" (${fromDisplay})`,
+      `E-Mail als PDF gesichert aus Postfach "${account.name}" · ${triggerLabel}`,
     ]
   );
 
@@ -689,13 +1077,22 @@ async function ingestMailItemAsDocuments(
     }
   }
 
+  await generateSearchableArchivePdf(db, docId).catch(() => {});
+
   await enqueueDocumentPipeline(db, docId, {
     hasFile: false,
     runAi: Boolean(account.run_ai_pipeline),
   });
   createdDocIds.push(docId);
 
-  return { createdDocIds, duplicateCount: 0, skippedReason: null };
+  return {
+    createdDocIds,
+    duplicateCount: 0,
+    skippedReason: null,
+    importSummary: emailMatch.matched
+      ? `E-Mail als PDF gesichert (${triggerLabel})`
+      : 'E-Mail als PDF gesichert & Benutzer zugewiesen',
+  };
 }
 
 export async function pollEmailAccount(
@@ -830,7 +1227,10 @@ export async function pollEmailAccount(
               mailDate,
               ingestRes.createdDocIds.length,
               JSON.stringify(ingestRes.createdDocIds),
-              `${ingestRes.createdDocIds.length} Dokument(e) importiert & Benutzer zugewiesen`,
+              (
+                ingestRes.importSummary ||
+                `${ingestRes.createdDocIds.length} Dokument(e) importiert & Benutzer zugewiesen`
+              ).slice(0, 260),
             ]
           );
         } else {

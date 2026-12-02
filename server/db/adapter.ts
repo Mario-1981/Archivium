@@ -245,6 +245,8 @@ CREATE TABLE IF NOT EXISTS email_accounts (
   sender_filter TEXT NOT NULL DEFAULT '',
   subject_filter TEXT NOT NULL DEFAULT '',
   attachment_only INTEGER NOT NULL DEFAULT 1,
+  save_matching_email_as_pdf INTEGER NOT NULL DEFAULT 1,
+  email_pdf_keywords TEXT NOT NULL DEFAULT 'Rechnung, Invoice, Beleg, Quittung, Gutschrift, Zahlungsbeleg, Bestellbestätigung, Abrechnung, Mahnung, Zahlungserinnerung',
   post_action TEXT NOT NULL DEFAULT 'mark_read',
   move_to_folder TEXT NOT NULL DEFAULT '',
   auto_poll_minutes INTEGER NOT NULL DEFAULT 15,
@@ -551,6 +553,8 @@ CREATE TABLE IF NOT EXISTS email_accounts (
   sender_filter TEXT NOT NULL,
   subject_filter TEXT NOT NULL,
   attachment_only TINYINT(1) NOT NULL DEFAULT 1,
+  save_matching_email_as_pdf TINYINT(1) NOT NULL DEFAULT 1,
+  email_pdf_keywords TEXT NOT NULL,
   post_action VARCHAR(32) NOT NULL DEFAULT 'mark_read',
   move_to_folder VARCHAR(255) NOT NULL DEFAULT '',
   auto_poll_minutes INT NOT NULL DEFAULT 15,
@@ -1220,6 +1224,22 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
         await adapter.exec('ALTER TABLE documents ADD COLUMN archive_size INTEGER NOT NULL DEFAULT 0');
       }
     }
+
+    // 9. Ensure email_accounts has inline invoice/document email-to-PDF detection settings
+    const mailCols = await adapter.query<{ name: string }>('PRAGMA table_info(email_accounts)');
+    if (mailCols.length > 0) {
+      const mailNames = new Set(mailCols.map((c) => c.name));
+      if (!mailNames.has('save_matching_email_as_pdf')) {
+        await adapter.exec(
+          'ALTER TABLE email_accounts ADD COLUMN save_matching_email_as_pdf INTEGER NOT NULL DEFAULT 1'
+        );
+      }
+      if (!mailNames.has('email_pdf_keywords')) {
+        await adapter.exec(
+          "ALTER TABLE email_accounts ADD COLUMN email_pdf_keywords TEXT NOT NULL DEFAULT 'Rechnung, Invoice, Beleg, Quittung, Gutschrift, Zahlungsbeleg, Bestellbestätigung, Abrechnung, Mahnung, Zahlungserinnerung'"
+        );
+      }
+    }
     return;
   }
 
@@ -1353,6 +1373,29 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
     }
     if (!docColNamesMaria.has('archive_size')) {
       await adapter.exec('ALTER TABLE documents ADD COLUMN archive_size BIGINT NOT NULL DEFAULT 0');
+    }
+  }
+
+  const mailColsMaria = await adapter.query<{ COLUMN_NAME: string }>(
+    `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'email_accounts'`
+  );
+  const mailColNamesMaria = new Set(mailColsMaria.map((c) => String(c.COLUMN_NAME).toLowerCase()));
+  if (mailColNamesMaria.size > 0) {
+    if (!mailColNamesMaria.has('save_matching_email_as_pdf')) {
+      await adapter.exec(
+        'ALTER TABLE email_accounts ADD COLUMN save_matching_email_as_pdf TINYINT(1) NOT NULL DEFAULT 1'
+      );
+    }
+    if (!mailColNamesMaria.has('email_pdf_keywords')) {
+      await adapter.exec('ALTER TABLE email_accounts ADD COLUMN email_pdf_keywords TEXT NULL');
+      await adapter.run(
+        'UPDATE email_accounts SET email_pdf_keywords = ? WHERE email_pdf_keywords IS NULL',
+        [
+          'Rechnung, Invoice, Beleg, Quittung, Gutschrift, Zahlungsbeleg, Bestellbestätigung, Abrechnung, Mahnung, Zahlungserinnerung',
+        ]
+      );
+      await adapter.exec('ALTER TABLE email_accounts MODIFY COLUMN email_pdf_keywords TEXT NOT NULL');
     }
   }
 }
