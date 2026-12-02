@@ -42,6 +42,7 @@ const MIGRATION_TABLES = [
   'correspondents',
   'document_types',
   'tags',
+  'calendar_categories',
   'documents',
   'document_tags',
   'document_permissions',

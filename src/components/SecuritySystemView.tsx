@@ -114,6 +114,18 @@ export function SecuritySystemView({
   const [ocrLanguage, setOcrLanguage] = useState(
     systemSettings?.settings?.ocr_language ?? 'deu+eng'
   );
+  const [aiContextMaxTokens, setAiContextMaxTokens] = useState(
+    String(systemSettings?.settings?.ai_context_max_tokens ?? 8192)
+  );
+  const [aiMaxOutputTokens, setAiMaxOutputTokens] = useState(
+    String(systemSettings?.settings?.ai_max_output_tokens ?? 2048)
+  );
+  const [aiEmbeddingMaxTokens, setAiEmbeddingMaxTokens] = useState(
+    String(systemSettings?.settings?.ai_embedding_max_tokens ?? 2048)
+  );
+  const [aiTruncateStrategy, setAiTruncateStrategy] = useState<'head_tail' | 'head'>(
+    systemSettings?.settings?.ai_truncate_strategy ?? 'head_tail'
+  );
   const [aiTesting, setAiTesting] = useState<'openai-compatible' | 'ollama' | null>(null);
   const [aiTestResult, setAiTestResult] = useState<AiConnectionTestResult | null>(null);
 
@@ -167,6 +179,10 @@ export function SecuritySystemView({
         systemSettings.settings.ollama_embedding_model || 'nomic-embed-text'
       );
       setOcrLanguage(systemSettings.settings.ocr_language || 'deu+eng');
+      setAiContextMaxTokens(String(systemSettings.settings.ai_context_max_tokens ?? 8192));
+      setAiMaxOutputTokens(String(systemSettings.settings.ai_max_output_tokens ?? 2048));
+      setAiEmbeddingMaxTokens(String(systemSettings.settings.ai_embedding_max_tokens ?? 2048));
+      setAiTruncateStrategy(systemSettings.settings.ai_truncate_strategy ?? 'head_tail');
     }
     if (systemSettings?.db) {
       setMariaHost(systemSettings.db.mariadb.host || '127.0.0.1');
@@ -279,6 +295,14 @@ export function SecuritySystemView({
       if (!envLocks.OLLAMA_EMBEDDING_MODEL)
         payload.ollama_embedding_model = ollamaEmbeddingModel.trim();
       if (!envLocks.OCR_LANGUAGE) payload.ocr_language = ocrLanguage.trim();
+      if (!envLocks.AI_CONTEXT_MAX_TOKENS)
+        payload.ai_context_max_tokens = Number(aiContextMaxTokens);
+      if (!envLocks.AI_MAX_OUTPUT_TOKENS)
+        payload.ai_max_output_tokens = Number(aiMaxOutputTokens);
+      if (!envLocks.AI_EMBEDDING_MAX_TOKENS)
+        payload.ai_embedding_max_tokens = Number(aiEmbeddingMaxTokens);
+      if (!envLocks.AI_TRUNCATE_STRATEGY)
+        payload.ai_truncate_strategy = aiTruncateStrategy;
 
       await apiRequest('/api/v1/system/settings', {
         method: 'PATCH',
@@ -1116,9 +1140,188 @@ export function SecuritySystemView({
               in den Umgebungsvariablen. Über ENV gesetzte Felder haben stets Priorität und sind
               schreibgeschützt.
             </p>
+          </div>
+
+          {/* 4. Kontextlänge & Anfragebegrenzung (Token-Limits) */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Kontextlänge &amp; Anfragebegrenzung (Token-Limits)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Begrenzt die Dokumentlänge für LLM- &amp; Embedding-Anfragen, damit lokale Modelle
+                  (z. B. Ollama <code className="font-mono">num_ctx</code>) und Cloud-APIs nicht
+                  überlaufen.
+                </p>
+              </div>
+              {canEditAi && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      ['Kompakt 4K', 4096, 1024, 1024],
+                      ['Standard 8K', 8192, 2048, 2048],
+                      ['Groß 32K', 32768, 4096, 4096],
+                      ['128K', 131072, 4096, 8192],
+                    ] as const
+                  ).map(([label, ctx, out, emb]) => (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={() => {
+                        if (!envLocks.AI_CONTEXT_MAX_TOKENS) setAiContextMaxTokens(String(ctx));
+                        if (!envLocks.AI_MAX_OUTPUT_TOKENS) setAiMaxOutputTokens(String(out));
+                        if (!envLocks.AI_EMBEDDING_MAX_TOKENS) setAiEmbeddingMaxTokens(String(emb));
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>LLM-Kontextlänge (max. Token)</span>
+                  {envLocks.AI_CONTEXT_MAX_TOKENS && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" />
+                      ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="number"
+                  min={512}
+                  max={262144}
+                  step={256}
+                  disabled={!canEditAi || Boolean(envLocks.AI_CONTEXT_MAX_TOKENS)}
+                  readOnly={Boolean(envLocks.AI_CONTEXT_MAX_TOKENS)}
+                  value={aiContextMaxTokens}
+                  onChange={(e) => setAiContextMaxTokens(e.target.value)}
+                  className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg ${
+                    envLocks.AI_CONTEXT_MAX_TOKENS
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  ≈{' '}
+                  {Math.max(
+                    600,
+                    Math.floor(
+                      Math.max(
+                        200,
+                        (Number(aiContextMaxTokens) || 8192) -
+                          Math.min(
+                            Number(aiMaxOutputTokens) || 2048,
+                            Math.floor((Number(aiContextMaxTokens) || 8192) * 0.45)
+                          ) -
+                          Math.min(350, Math.floor((Number(aiContextMaxTokens) || 8192) * 0.25))
+                      ) * 3.2
+                    )
+                  ).toLocaleString('de-DE')}{' '}
+                  Zeichen Eingabe-Budget pro Dokument (512–262.144 Token)
+                </p>
+              </div>
+
+              <div>
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>Max. Antwortlänge (Output-Token)</span>
+                  {envLocks.AI_MAX_OUTPUT_TOKENS && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" />
+                      ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="number"
+                  min={128}
+                  max={32768}
+                  step={128}
+                  disabled={!canEditAi || Boolean(envLocks.AI_MAX_OUTPUT_TOKENS)}
+                  readOnly={Boolean(envLocks.AI_MAX_OUTPUT_TOKENS)}
+                  value={aiMaxOutputTokens}
+                  onChange={(e) => setAiMaxOutputTokens(e.target.value)}
+                  className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg ${
+                    envLocks.AI_MAX_OUTPUT_TOKENS
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  Begrenzt <code className="font-mono">max_tokens</code> (OpenAI) bzw.{' '}
+                  <code className="font-mono">num_predict</code> (Ollama)
+                </p>
+              </div>
+
+              <div>
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>Embedding-Kontextlänge (max. Token)</span>
+                  {envLocks.AI_EMBEDDING_MAX_TOKENS && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" />
+                      ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="number"
+                  min={128}
+                  max={32768}
+                  step={128}
+                  disabled={!canEditAi || Boolean(envLocks.AI_EMBEDDING_MAX_TOKENS)}
+                  readOnly={Boolean(envLocks.AI_EMBEDDING_MAX_TOKENS)}
+                  value={aiEmbeddingMaxTokens}
+                  onChange={(e) => setAiEmbeddingMaxTokens(e.target.value)}
+                  className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg ${
+                    envLocks.AI_EMBEDDING_MAX_TOKENS
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  ≈ {Math.max(300, Math.floor((Number(aiEmbeddingMaxTokens) || 2048) * 3.0)).toLocaleString('de-DE')}{' '}
+                  Zeichen für Vektor-Indizierung (z. B. 512–2048 für lokale Modelle)
+                </p>
+              </div>
+
+              <div>
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>Kürzungsstrategie bei langen Dokumenten</span>
+                  {envLocks.AI_TRUNCATE_STRATEGY && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" />
+                      ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <select
+                  disabled={!canEditAi || Boolean(envLocks.AI_TRUNCATE_STRATEGY)}
+                  value={aiTruncateStrategy}
+                  onChange={(e) => setAiTruncateStrategy(e.target.value as 'head_tail' | 'head')}
+                  className={`w-full px-3 py-2 text-sm border rounded-lg ${
+                    envLocks.AI_TRUNCATE_STRATEGY
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                >
+                  <option value="head_tail">Anfang + Ende behalten (70 % / 30 % · empfohlen)</option>
+                  <option value="head">Nur Anfang behalten (klassisch am Ende kürzen)</option>
+                </select>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  Bei „Anfang + Ende“ bleiben Kopfdaten sowie Endsummen &amp; Kündigungsfristen auf
+                  den letzten Seiten erhalten.
+                </p>
+              </div>
+            </div>
 
             {canEditAi && (
-              <div className="flex justify-end pt-1">
+              <div className="flex justify-end pt-2 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="submit"
                   className="px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"

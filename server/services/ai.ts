@@ -3,6 +3,16 @@ import { assertSafeExternalUrl } from './security.ts';
 import { resolveEffectiveAppSetting } from './systemVars.ts';
 
 export type AiProviderKind = 'openai-compatible' | 'ollama' | 'unconfigured';
+export type AiTruncateStrategy = 'head_tail' | 'head';
+
+export interface AiContextLimits {
+  contextMaxTokens: number;
+  maxOutputTokens: number;
+  embeddingMaxTokens: number;
+  truncateStrategy: AiTruncateStrategy;
+  maxInputChars: number;
+  maxEmbeddingChars: number;
+}
 
 export interface AiRuntimeStatus {
   enabled: boolean;
@@ -17,6 +27,10 @@ export interface AiRuntimeStatus {
   autoCategorize: boolean;
   autoCalendarExtract: boolean;
   autoEmbed: boolean;
+  contextMaxTokens: number;
+  maxOutputTokens: number;
+  embeddingMaxTokens: number;
+  truncateStrategy: AiTruncateStrategy;
 }
 
 export interface AiConnectionTestResult {
@@ -59,6 +73,75 @@ export async function getSettingMap(db: DbAdapter): Promise<Record<string, strin
     map[r.key] = r.value;
   }
   return map;
+}
+
+function parseBoundedInt(raw: string, fallback: number, min: number, max: number): number {
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+}
+
+export function resolveAiContextLimits(settings: Record<string, string>): AiContextLimits {
+  const contextMaxTokens = parseBoundedInt(
+    resolveEffectiveAppSetting('AI_CONTEXT_MAX_TOKENS', settings).value,
+    8192,
+    512,
+    262144
+  );
+  const rawMaxOutput = parseBoundedInt(
+    resolveEffectiveAppSetting('AI_MAX_OUTPUT_TOKENS', settings).value,
+    2048,
+    128,
+    32768
+  );
+  // Ensure output budget never crowds out the input prompt window
+  const maxOutputTokens = Math.min(rawMaxOutput, Math.max(128, Math.floor(contextMaxTokens * 0.5)));
+  const embeddingMaxTokens = parseBoundedInt(
+    resolveEffectiveAppSetting('AI_EMBEDDING_MAX_TOKENS', settings).value,
+    2048,
+    128,
+    32768
+  );
+  const rawStrat = resolveEffectiveAppSetting('AI_TRUNCATE_STRATEGY', settings).value;
+  const truncateStrategy: AiTruncateStrategy = rawStrat === 'head' ? 'head' : 'head_tail';
+
+  // Conservative German-text ratio (~3.2 chars/token) + ~350 tokens reserved for system prompt & JSON schema
+  const promptOverheadTokens = Math.min(350, Math.floor(contextMaxTokens * 0.25));
+  const reservedOutputTokens = Math.min(maxOutputTokens, Math.floor(contextMaxTokens * 0.45));
+  const availableInputTokens = Math.max(200, contextMaxTokens - reservedOutputTokens - promptOverheadTokens);
+  const maxInputChars = Math.max(600, Math.floor(availableInputTokens * 3.2));
+  const maxEmbeddingChars = Math.max(300, Math.floor(embeddingMaxTokens * 3.0));
+
+  return {
+    contextMaxTokens,
+    maxOutputTokens,
+    embeddingMaxTokens,
+    truncateStrategy,
+    maxInputChars,
+    maxEmbeddingChars,
+  };
+}
+
+export function truncateDocumentText(
+  text: string,
+  maxChars: number,
+  strategy: AiTruncateStrategy = 'head_tail'
+): string {
+  if (!text || text.length <= maxChars) return text;
+  const safeMax = Math.max(200, maxChars);
+
+  if (strategy === 'head') {
+    const omitted = text.length - safeMax;
+    return `${text.slice(0, safeMax)}\n\n[... ${omitted} weitere Zeichen aufgrund der Kontextbegrenzung gekürzt ...]`;
+  }
+
+  // Head + Tail strategy: keep ~70% from the start and ~30% from the end
+  const markerReserve = 96;
+  const usable = Math.max(160, safeMax - markerReserve);
+  const headChars = Math.floor(usable * 0.7);
+  const tailChars = Math.max(40, usable - headChars);
+  const omitted = Math.max(0, text.length - headChars - tailChars);
+  return `${text.slice(0, headChars)}\n\n[... ${omitted} Zeichen in der Dokumentmitte aufgrund der Kontextbegrenzung ausgelassen ...]\n\n${text.slice(text.length - tailChars)}`;
 }
 
 function parseJsonResponse<T>(rawContent: string): T {
@@ -138,6 +221,8 @@ export async function getAiRuntimeStatus(db: DbAdapter): Promise<AiRuntimeStatus
     }
   }
 
+  const limits = resolveAiContextLimits(settings);
+
   return {
     enabled: aiEnabledSetting && provider !== 'unconfigured',
     provider,
@@ -161,6 +246,10 @@ export async function getAiRuntimeStatus(db: DbAdapter): Promise<AiRuntimeStatus
     autoCategorize: settings.ai_auto_categorize !== 'false',
     autoCalendarExtract: settings.ai_auto_calendar !== 'false',
     autoEmbed: settings.ai_auto_embed !== 'false',
+    contextMaxTokens: limits.contextMaxTokens,
+    maxOutputTokens: limits.maxOutputTokens,
+    embeddingMaxTokens: limits.embeddingMaxTokens,
+    truncateStrategy: limits.truncateStrategy,
   };
 }
 
@@ -256,6 +345,8 @@ async function callOpenAiCompatibleJson<T>(
   }
   const finalUrl = buildOpenAiEndpoint(baseUrlRaw, 'chat/completions');
 
+  const limits = resolveAiContextLimits(settings);
+
   const res = await fetch(finalUrl, {
     method: 'POST',
     headers: {
@@ -264,6 +355,7 @@ async function callOpenAiCompatibleJson<T>(
     },
     body: JSON.stringify({
       model,
+      max_tokens: limits.maxOutputTokens,
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: systemPrompt },
@@ -296,6 +388,7 @@ async function callOllamaJson<T>(
     throw new Error('Ollama API ist nicht konfiguriert (OLLAMA_API_BASE_URL).');
   }
   const finalUrl = buildOllamaEndpoint(baseUrlRaw, 'api/chat');
+  const limits = resolveAiContextLimits(settings);
 
   const res = await fetch(finalUrl, {
     method: 'POST',
@@ -304,6 +397,10 @@ async function callOllamaJson<T>(
       model,
       stream: false,
       format: 'json',
+      options: {
+        num_ctx: limits.contextMaxTokens,
+        num_predict: limits.maxOutputTokens,
+      },
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
@@ -345,7 +442,9 @@ export async function verifyOcrWithAi(
   rawOcrText: string,
   title: string
 ): Promise<OcrVerificationResult> {
-  const trimmed = rawOcrText.slice(0, 14000);
+  const settings = await getSettingMap(db);
+  const limits = resolveAiContextLimits(settings);
+  const trimmed = truncateDocumentText(rawOcrText, limits.maxInputChars, limits.truncateStrategy);
   const prompt = `Prüfe und korrigiere das folgende OCR-Ergebnis eines deutschsprachigen Dokuments (Titel: "${title}").
 Korrigiere typische OCR-Fehler (z.B. verwechselte Zeichen wie 0/O, 1/l, defekte Umlaute, falsche Zeilenumbrüche, getrennte Wörter), ohne inhaltliche Fakten, Zahlen oder Datumsangaben zu erfinden.
 
@@ -376,6 +475,9 @@ export async function categorizeDocumentWithAi(
   existingTypes: string[],
   existingTags: string[]
 ): Promise<CategorizationResult> {
+  const settings = await getSettingMap(db);
+  const limits = resolveAiContextLimits(settings);
+  const trimmed = truncateDocumentText(text, limits.maxInputChars, limits.truncateStrategy);
   const prompt = `Analysiere dieses Dokument (Dateiname: "${filename}") und kategorisiere es für ein Paperless-Archiv.
 Bevorzuge nach Möglichkeit bestehende Einträge, lege aber bei Bedarf präzise neue deutsche Bezeichnungen an.
 
@@ -385,7 +487,7 @@ Bestehende Schlagwörter: ${existingTags.join(', ') || 'Keine'}
 
 Dokumentinhalt:
 """
-${text.slice(0, 14000)}
+${trimmed}
 """`;
 
   const parsed = await callActiveLlmJson<Partial<CategorizationResult>>(
@@ -410,21 +512,30 @@ ${text.slice(0, 14000)}
 export async function extractCalendarEventsWithAi(
   db: DbAdapter,
   text: string,
-  documentTitle: string
+  documentTitle: string,
+  existingCategories: string[] = []
 ): Promise<ExtractedCalendarEvent[]> {
+  const settings = await getSettingMap(db);
+  const limits = resolveAiContextLimits(settings);
+  const trimmed = truncateDocumentText(text, limits.maxInputChars, limits.truncateStrategy);
   const today = new Date().toISOString().slice(0, 10);
+  const categoryList =
+    existingCategories.length > 0
+      ? existingCategories
+      : ['Zahlungsfrist', 'Termin', 'Kündigungsfrist', 'Behördenfrist', 'Wiedervorlage'];
   const prompt = `Extrahiere alle konkreten Termine, Zahlungsfristen, Kündigungsfristen, Wiedervorlagen oder Deadlines aus diesem Dokument ("${documentTitle}").
 Heutiges Datum zur Orientierung: ${today}.
+Bevorzugte Kalender-Kategorien: ${categoryList.join(', ')}.
 Extrahiere NUR Termine, die eindeutig im Text genannt sind (mit Datum YYYY-MM-DD). Wenn kein Termin vorkommt, gib ein leeres Array zurück.
 
 Dokumentinhalt:
 """
-${text.slice(0, 12000)}
+${trimmed}
 """`;
 
   const res = await callActiveLlmJson<{ events?: ExtractedCalendarEvent[] }>(
     db,
-    'Antworte ausschließlich als JSON: { "events": [{ "title": string, "eventDate": "YYYY-MM-DD", "eventTime": "HH:MM" | null, "category": "Zahlungsfrist" | "Termin" | "Kündigungsfrist" | "Behördenfrist" | "Wiedervorlage", "description": string, "reminderDays": number }] }.',
+    'Antworte ausschließlich als JSON: { "events": [{ "title": string, "eventDate": "YYYY-MM-DD", "eventTime": "HH:MM" | null, "category": string, "description": string, "reminderDays": number }] }.',
     prompt
   );
 
@@ -441,10 +552,10 @@ export async function generateEmbeddingWithAi(db: DbAdapter, text: string): Prom
     );
   }
 
-  const input = text.slice(0, 8000).trim();
-  if (!input) return [];
-
   const settings = await getSettingMap(db);
+  const limits = resolveAiContextLimits(settings);
+  const input = truncateDocumentText(text, limits.maxEmbeddingChars, limits.truncateStrategy).trim();
+  if (!input) return [];
 
   if (status.provider === 'ollama') {
     const baseUrlRaw = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings).value;
@@ -460,6 +571,7 @@ export async function generateEmbeddingWithAi(db: DbAdapter, text: string): Prom
       body: JSON.stringify({
         model: status.embeddingModel,
         input,
+        truncate: true,
       }),
     });
 
@@ -539,10 +651,17 @@ export async function answerSemanticQueryWithAi(
     excerpt: string;
   }>
 ): Promise<string> {
+  const settings = await getSettingMap(db);
+  const limits = resolveAiContextLimits(settings);
+  const perDocBudget = Math.max(
+    300,
+    Math.floor((limits.maxInputChars - Math.min(800, query.length + 250)) / Math.max(1, documents.length))
+  );
+
   const contextBlock = documents
     .map(
       (d) =>
-        `[${d.asn} — ${d.title} | Absender: ${d.correspondent || 'Unbekannt'} | Datum: ${d.documentDate || 'Unbekannt'}]\n${d.excerpt.slice(0, 1400)}`
+        `[${d.asn} — ${d.title} | Absender: ${d.correspondent || 'Unbekannt'} | Datum: ${d.documentDate || 'Unbekannt'}]\n${truncateDocumentText(d.excerpt, perDocBudget, limits.truncateStrategy)}`
     )
     .join('\n\n---\n\n');
 

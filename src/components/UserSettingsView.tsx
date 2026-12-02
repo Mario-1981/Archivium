@@ -8,7 +8,9 @@ import {
   Lock,
   Plus,
   ShieldCheck,
+  Terminal,
   Trash2,
+  Upload,
   User,
   X,
 } from 'lucide-react';
@@ -86,7 +88,16 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
     rawKey: string;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [copiedSnippet, setCopiedSnippet] = useState<'multipart' | 'json' | null>(null);
   const [confirmDeleteKeyId, setConfirmDeleteKeyId] = useState<number | null>(null);
+
+  const canUploadViaApi =
+    user.permissions.includes('documents.write') ||
+    user.permissions.includes('documents.manage_all');
+  const apiOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+  const snippetApiKey = newlyCreatedKey ? newlyCreatedKey.rawKey : '<IHR_API_KEY>';
+  const multipartSnippet = `curl -X POST "${apiOrigin}/api/v1/documents/upload" \\\n  -H "X-API-Key: ${snippetApiKey}" \\\n  -F "file=@/pfad/zur/rechnung.pdf" \\\n  -F "title=Eingangsrechnung" \\\n  -F "documentDate=2026-12-01" \\\n  -F "runAi=true"`;
+  const jsonSnippet = `curl -X POST "${apiOrigin}/api/v1/documents/upload" \\\n  -H "X-API-Key: ${snippetApiKey}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"title":"Notiz per API","filename":"notiz.pdf","mimeType":"application/pdf","fileBase64":"<BASE64_INHALT>","runAi":true}'`;
 
   useEffect(() => {
     setDisplayName(user.display_name);
@@ -363,6 +374,31 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
     setApiKeyScopes((prev) =>
       prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm]
     );
+  }
+
+  function applyUploadKeyPreset() {
+    setApiKeyName('Dokumenten-Upload (API)');
+    setApiKeyExpiryDays('365');
+    const desired = ['documents.write', 'documents.read'].filter((p) =>
+      user.permissions.includes(p)
+    );
+    if (desired.length > 0) {
+      setApiKeyRestrictScopes(true);
+      setApiKeyScopes(desired);
+    } else {
+      setApiKeyRestrictScopes(false);
+      setApiKeyScopes([]);
+    }
+  }
+
+  async function copyUploadSnippet(kind: 'multipart' | 'json') {
+    try {
+      await navigator.clipboard.writeText(kind === 'multipart' ? multipartSnippet : jsonSnippet);
+      setCopiedSnippet(kind);
+      setTimeout(() => setCopiedSnippet(null), 2200);
+    } catch {
+      // ignore clipboard error
+    }
   }
 
   return (
@@ -840,14 +876,26 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
             onSubmit={handleCreateApiKey}
             className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4 text-xs"
           >
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                <KeyRound className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-                Neuen persönlichen API-Key erstellen
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Für Scanner-Skripte, Automatisierungen oder REST-API-Clients. API-Keys können niemals mehr Rechte ausüben als Ihr eigenes Benutzerkonto und keine Passwort-/2FA-Einstellungen ändern.
-              </p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                  Neuen persönlichen API-Key erstellen
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Für Scanner-Skripte, Automatisierungen oder REST-API-Clients. Über den Key hochgeladene Dokumente werden automatisch Ihrem Benutzerkonto (@{user.username}) zugeordnet.
+                </p>
+              </div>
+              {canUploadViaApi && (
+                <button
+                  type="button"
+                  onClick={applyUploadKeyPreset}
+                  className="px-3 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-800 hover:bg-teal-100 dark:hover:bg-teal-900/50 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Upload-Key vorbelegen
+                </button>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -1034,6 +1082,109 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
                 </table>
               </div>
             )}
+          </div>
+
+          {/* Personal Document Upload API Documentation */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4 text-xs">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Terminal className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                  Dokumente per API hochladen
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Jeder Benutzer mit Schreibrecht kann Dokumente per REST-API direkt in sein persönliches Archiv hochladen (Multipart-Datei-Upload oder JSON mit Base64/Text).
+                </p>
+              </div>
+              <span
+                className={`text-xs font-medium shrink-0 ${
+                  canUploadViaApi
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-amber-700 dark:text-amber-400'
+                }`}
+              >
+                {canUploadViaApi ? 'Upload-Recht aktiv' : 'Schreibrecht erforderlich'}
+              </span>
+            </div>
+
+            {!canUploadViaApi && (
+              <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-300">
+                Ihrem Konto fehlt aktuell das Recht „Dokumente hochladen &amp; bearbeiten“ (
+                <span className="font-mono">documents.write</span>). Ein Administrator muss dieses Recht Ihrem Konto oder einer Ihrer Gruppen zuweisen, bevor API-Uploads angenommen werden.
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    1. Datei-Upload (multipart/form-data)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void copyUploadSnippet('multipart')}
+                    className="px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedSnippet === 'multipart' ? (
+                      <Check className="w-3 h-3 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    {copiedSnippet === 'multipart' ? 'Kopiert' : 'Kopieren'}
+                  </button>
+                </div>
+                <pre className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] leading-relaxed text-slate-800 dark:text-slate-200 overflow-x-auto">
+                  {multipartSnippet}
+                </pre>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    2. JSON-Upload (Base64 oder textContent)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void copyUploadSnippet('json')}
+                    className="px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedSnippet === 'json' ? (
+                      <Check className="w-3 h-3 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    {copiedSnippet === 'json' ? 'Kopiert' : 'Kopieren'}
+                  </button>
+                </div>
+                <pre className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] leading-relaxed text-slate-800 dark:text-slate-200 overflow-x-auto">
+                  {jsonSnippet}
+                </pre>
+              </div>
+            </div>
+
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-1 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <p>
+                <span className="font-medium text-slate-700 dark:text-slate-300">Endpunkte:</span>{' '}
+                <code className="font-mono">POST /api/v1/documents/upload</code> oder{' '}
+                <code className="font-mono">POST /api/v1/documents</code> · Authentifizierung via{' '}
+                <code className="font-mono">X-API-Key</code> oder{' '}
+                <code className="font-mono">Authorization: Bearer</code>.
+              </p>
+              <p>
+                <span className="font-medium text-slate-700 dark:text-slate-300">
+                  Unterstützte Felder:
+                </span>{' '}
+                <code className="font-mono">file</code> (oder <code className="font-mono">document</code>
+                ), <code className="font-mono">fileBase64</code> +{' '}
+                <code className="font-mono">filename</code>/<code className="font-mono">mimeType</code>,{' '}
+                <code className="font-mono">textContent</code>, <code className="font-mono">title</code>
+                , <code className="font-mono">documentDate</code> (JJJJ-MM-TT),{' '}
+                <code className="font-mono">correspondentId</code>,{' '}
+                <code className="font-mono">documentTypeId</code>,{' '}
+                <code className="font-mono">tagIds</code>, <code className="font-mono">runAi</code> (max.
+                25 MB; OCR &amp; KI-Pipeline starten automatisch).
+              </p>
+            </div>
           </div>
         </div>
       )}

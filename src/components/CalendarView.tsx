@@ -7,9 +7,11 @@ import {
   Download,
   Globe,
   Link2,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCw,
+  Tag,
   Trash2,
   Upload,
   X,
@@ -20,7 +22,9 @@ import {
   formatDateDe,
   formatDateTimeDe,
 } from '../lib/api';
+import { COLOR_SWATCHES } from './TaxonomyManagerModal';
 import type {
+  CalendarCategoryItem,
   CalendarEventRecord,
   CalendarFeedSettings,
   CalendarSyncSource,
@@ -30,9 +34,11 @@ import type {
 interface CalendarViewProps {
   events: CalendarEventRecord[];
   documents: DocumentRecord[];
+  calendarCategories: CalendarCategoryItem[];
   canWrite: boolean;
   onRefresh: () => void;
   onSelectDocument: (id: number) => void;
+  onOpenCategoryManager?: () => void;
 }
 
 const WEEKDAYS = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
@@ -114,9 +120,11 @@ function formatDirectionLabel(dir: CalendarSyncSource['sync_direction'], type: C
 export function CalendarView({
   events,
   documents,
+  calendarCategories,
   canWrite,
   onRefresh,
   onSelectDocument,
+  onOpenCategoryManager,
 }: CalendarViewProps) {
   const today = new Date();
   const [viewYear, setViewYear] = useState(today.getFullYear());
@@ -137,11 +145,28 @@ export function CalendarView({
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  // Inline quick-create calendar category
+  const [quickCatTarget, setQuickCatTarget] = useState<'create' | 'edit' | null>(null);
+  const [quickCatName, setQuickCatName] = useState('');
+  const [quickCatColor, setQuickCatColor] = useState(COLOR_SWATCHES[0]);
+  const [quickCatBusy, setQuickCatBusy] = useState(false);
+
+  // Inline edit existing event
+  const [editingEventId, setEditingEventId] = useState<number | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDate, setEditDate] = useState('');
+  const [editTime, setEditTime] = useState('');
+  const [editCategory, setEditCategory] = useState('');
+  const [editDocumentId, setEditDocumentId] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [editSaving, setEditSaving] = useState(false);
+
   // ICS Export & Import state
   const [exportIncludePending, setExportIncludePending] = useState(true);
   const [exportIncludeExternal, setExportIncludeExternal] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [importDocumentId, setImportDocumentId] = useState<string>('');
   const icsInputRef = useRef<HTMLInputElement | null>(null);
 
   // ICS Subscription Feed state
@@ -191,6 +216,44 @@ export function CalendarView({
   useEffect(() => {
     void loadSyncMetadata();
   }, [loadSyncMetadata]);
+
+  useEffect(() => {
+    const firstDocId = documents[0] ? String(documents[0].id) : '';
+    if (!documentId || !documents.some((d) => String(d.id) === documentId)) {
+      setDocumentId(firstDocId);
+    }
+    if (!importDocumentId || !documents.some((d) => String(d.id) === importDocumentId)) {
+      setImportDocumentId(firstDocId);
+    }
+  }, [documents, documentId, importDocumentId]);
+
+  const effectiveCategories = useMemo(() => {
+    if (calendarCategories.length > 0) return calendarCategories;
+    return [
+      { id: -1, name: 'Zahlungsfrist', color: '#d97706' },
+      { id: -2, name: 'Kündigungsfrist', color: '#dc2626' },
+      { id: -3, name: 'Behördenfrist', color: '#7c3aed' },
+      { id: -4, name: 'Termin', color: '#0f766e' },
+      { id: -5, name: 'Wiedervorlage', color: '#2563eb' },
+    ];
+  }, [calendarCategories]);
+
+  const categoryColorMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of effectiveCategories) {
+      map.set(c.name.toLowerCase(), c.color || '#0f766e');
+    }
+    return map;
+  }, [effectiveCategories]);
+
+  useEffect(() => {
+    if (
+      effectiveCategories.length > 0 &&
+      !effectiveCategories.some((c) => c.name === category)
+    ) {
+      setCategory(effectiveCategories[0].name);
+    }
+  }, [effectiveCategories, category]);
 
   const hasExternalEvents = useMemo(
     () => events.some((e) => e.sync_source_id !== null && e.sync_source_id !== undefined),
@@ -286,6 +349,12 @@ export function CalendarView({
     e.preventDefault();
     setError(null);
     setNotice(null);
+    if (!documentId) {
+      setError(
+        'Bitte wählen Sie ein Dokument aus — jeder Kalendereintrag muss mit einem Dokument verknüpft sein.'
+      );
+      return;
+    }
     setSaving(true);
     try {
       await apiRequest('/api/v1/calendar/events', {
@@ -295,20 +364,95 @@ export function CalendarView({
           eventDate,
           eventTime: eventTime || null,
           category,
-          documentId: documentId ? Number(documentId) : null,
+          documentId: Number(documentId),
           description: description.trim(),
         }),
       });
       setShowCreate(false);
       setTitle('');
       setDescription('');
-      setDocumentId('');
-      setNotice('Termin wurde im lokalen Kalender gespeichert.');
+      setNotice('Dokument-Termin wurde im Kalender gespeichert.');
       onRefresh();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Termin konnte nicht erstellt werden.');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleQuickCreateCategory(target: 'create' | 'edit') {
+    const trimmed = quickCatName.trim();
+    if (!trimmed) return;
+    setQuickCatBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const created = await apiRequest<{ id: number; name: string }>(
+        '/api/v1/taxonomy/calendar_categories',
+        {
+          method: 'POST',
+          body: JSON.stringify({ name: trimmed, color: quickCatColor }),
+        }
+      );
+      if (target === 'create') {
+        setCategory(created.name);
+      } else {
+        setEditCategory(created.name);
+      }
+      setQuickCatName('');
+      setQuickCatTarget(null);
+      setNotice(`Kalender-Kategorie „${created.name}“ angelegt.`);
+      onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Kategorie konnte nicht angelegt werden.');
+    } finally {
+      setQuickCatBusy(false);
+    }
+  }
+
+  function startEditEvent(ev: CalendarEventRecord) {
+    setEditingEventId(ev.id);
+    setEditTitle(ev.title);
+    setEditDate(ev.event_date);
+    setEditTime(ev.event_time || '');
+    setEditCategory(ev.category || effectiveCategories[0]?.name || 'Termin');
+    setEditDocumentId(ev.document_id ? String(ev.document_id) : documents[0] ? String(documents[0].id) : '');
+    setEditDescription(ev.description || '');
+    setQuickCatTarget(null);
+    setError(null);
+    setNotice(null);
+  }
+
+  async function handleSaveEventEdit(eventId: number) {
+    if (!editTitle.trim() || !editDate) {
+      setError('Titel und Datum sind Pflichtfelder.');
+      return;
+    }
+    setEditSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const payload: Record<string, unknown> = {
+        title: editTitle.trim(),
+        eventDate: editDate,
+        eventTime: editTime.trim() || null,
+        category: editCategory,
+        description: editDescription.trim(),
+      };
+      if (editDocumentId) {
+        payload.documentId = Number(editDocumentId);
+      }
+      await apiRequest(`/api/v1/calendar/events/${eventId}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      setEditingEventId(null);
+      setNotice('Kalendereintrag wurde aktualisiert.');
+      onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Termin konnte nicht aktualisiert werden.');
+    } finally {
+      setEditSaving(false);
     }
   }
 
@@ -345,6 +489,12 @@ export function CalendarView({
     if (!file) return;
     setError(null);
     setNotice(null);
+    if (!importDocumentId) {
+      setError(
+        'Bitte wählen Sie zuerst ein Ziel-Dokument für den ICS-Import aus — jeder Kalendereintrag muss einem Dokument zugeordnet sein.'
+      );
+      return;
+    }
     if (file.size > 2 * 1024 * 1024) {
       setError('Die ausgewählte .ics-Datei ist größer als 2 MB.');
       return;
@@ -359,10 +509,10 @@ export function CalendarView({
         updated: number;
       }>('/api/v1/calendar/import-ics', {
         method: 'POST',
-        body: JSON.stringify({ icsContent }),
+        body: JSON.stringify({ icsContent, documentId: Number(importDocumentId) }),
       });
       setNotice(
-        `ICS-Import abgeschlossen: ${res.created} neue Termine angelegt, ${res.updated} aktualisiert.`
+        `ICS-Import abgeschlossen: ${res.created} neue Dokument-Termine angelegt, ${res.updated} aktualisiert.`
       );
       onRefresh();
     } catch (err: unknown) {
@@ -1020,7 +1170,7 @@ export function CalendarView({
                   </label>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="space-y-3">
                   <button
                     type="button"
                     disabled={exporting}
@@ -1032,15 +1182,36 @@ export function CalendarView({
                   </button>
 
                   {canWrite && (
-                    <button
-                      type="button"
-                      disabled={importing}
-                      onClick={() => icsInputRef.current?.click()}
-                      className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      {importing ? 'Importiert…' : '.ics-Datei importieren'}
-                    </button>
+                    <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                      <label className="block text-xs text-slate-600 dark:text-slate-400">
+                        Ziel-Dokument für ICS-Import (Pflichtfeld)
+                      </label>
+                      <select
+                        value={importDocumentId}
+                        onChange={(e) => setImportDocumentId(e.target.value)}
+                        disabled={documents.length === 0}
+                        className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg disabled:opacity-50"
+                      >
+                        {documents.length === 0 ? (
+                          <option value="">Keine zugänglichen Dokumente vorhanden</option>
+                        ) : (
+                          documents.map((d) => (
+                            <option key={d.id} value={d.id}>
+                              {d.archive_serial_number} — {d.title}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={importing || !importDocumentId}
+                        onClick={() => icsInputRef.current?.click()}
+                        className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        {importing ? 'Importiert…' : '.ics-Datei zum Dokument importieren'}
+                      </button>
+                    </div>
                   )}
                 </div>
               </div>
@@ -1230,7 +1401,16 @@ export function CalendarView({
                       {formatDateDe(ev.event_date)} {ev.event_time || ''}
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span>{ev.category}</span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className="w-2 h-2 rounded-xs shrink-0"
+                        style={{
+                          backgroundColor:
+                            categoryColorMap.get((ev.category || '').toLowerCase()) || '#0f766e',
+                        }}
+                      />
+                      {ev.category}
+                    </span>
                     {ev.document_id && (
                       <>
                         <span aria-hidden="true">·</span>
@@ -1340,9 +1520,12 @@ export function CalendarView({
                 <button
                   type="button"
                   disabled={importing}
-                  onClick={() => icsInputRef.current?.click()}
+                  onClick={() => {
+                    setSyncTab('export_feed');
+                    setShowSyncPanel(true);
+                  }}
                   className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
-                  title="Termine aus .ics-Datei importieren"
+                  title="Termine aus .ics-Datei einem Dokument zuordnen"
                 >
                   <Upload className="w-3.5 h-3.5" />
                   .ics Import
@@ -1362,6 +1545,18 @@ export function CalendarView({
                 Sync &amp; Abo{syncSources.length > 0 ? ` (${syncSources.length})` : ''}
               </button>
 
+              {canWrite && onOpenCategoryManager && (
+                <button
+                  type="button"
+                  onClick={onOpenCategoryManager}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  title="Kalender-Kategorien anlegen, bearbeiten oder löschen"
+                >
+                  <Tag className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                  Kategorien
+                </button>
+              )}
+
               {canWrite && (
                 <button
                   type="button"
@@ -1369,7 +1564,7 @@ export function CalendarView({
                   className="px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Termin eintragen
+                  Dokument-Termin
                 </button>
               )}
             </div>
@@ -1417,37 +1612,111 @@ export function CalendarView({
                 />
               </div>
               <div className="sm:col-span-2">
-                <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  Kategorie
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs text-slate-600 dark:text-slate-400">
+                    Kategorie
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuickCatTarget((t) => (t === 'create' ? null : 'create'));
+                      setQuickCatName('');
+                    }}
+                    className="text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" /> Neu
+                  </button>
+                </div>
                 <select
                   value={category}
                   onChange={(e) => setCategory(e.target.value)}
                   className="w-full px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
                 >
-                  <option value="Zahlungsfrist">Zahlungsfrist</option>
-                  <option value="Kündigungsfrist">Kündigungsfrist</option>
-                  <option value="Behördenfrist">Behördenfrist</option>
-                  <option value="Termin">Termin</option>
-                  <option value="Wiedervorlage">Wiedervorlage</option>
+                  {effectiveCategories.map((c) => (
+                    <option key={c.id} value={c.name}>
+                      {c.name}
+                    </option>
+                  ))}
+                  {category && !effectiveCategories.some((c) => c.name === category) && (
+                    <option value={category}>{category}</option>
+                  )}
                 </select>
+                {quickCatTarget === 'create' && (
+                  <div className="mt-2 p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        maxLength={60}
+                        value={quickCatName}
+                        onChange={(e) => setQuickCatName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleQuickCreateCategory('create');
+                          }
+                        }}
+                        placeholder="Neue Kategorie…"
+                        className="flex-1 min-w-0 px-2 py-1 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded"
+                      />
+                      <button
+                        type="button"
+                        disabled={quickCatBusy || !quickCatName.trim()}
+                        onClick={() => void handleQuickCreateCategory('create')}
+                        className="px-2 py-1 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded cursor-pointer"
+                      >
+                        OK
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {COLOR_SWATCHES.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => setQuickCatColor(hex)}
+                          className={`w-4 h-4 rounded border cursor-pointer ${
+                            quickCatColor === hex
+                              ? 'ring-2 ring-slate-900 dark:ring-slate-100 border-white'
+                              : 'border-slate-300'
+                          }`}
+                          style={{ backgroundColor: hex }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
               <div className="sm:col-span-4">
                 <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  Verknüpftes Dokument (optional)
+                  Verknüpftes Dokument *
                 </label>
                 <select
+                  required
                   value={documentId}
                   onChange={(e) => setDocumentId(e.target.value)}
-                  className="w-full px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  disabled={documents.length === 0}
+                  className="w-full px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg disabled:opacity-50"
                 >
-                  <option value="">Kein Dokument verknüpft</option>
-                  {documents.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.archive_serial_number} — {d.title}
-                    </option>
-                  ))}
+                  {documents.length === 0 ? (
+                    <option value="">Kein zugängliches Dokument vorhanden</option>
+                  ) : (
+                    <>
+                      <option value="" disabled>
+                        Dokument auswählen…
+                      </option>
+                      {documents.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.archive_serial_number} — {d.title}
+                        </option>
+                      ))}
+                    </>
+                  )}
                 </select>
+                {documents.length === 0 && (
+                  <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+                    Jeder Kalendereintrag muss mit einem Dokument verknüpft sein. Laden Sie zuerst
+                    ein Dokument hoch.
+                  </p>
+                )}
               </div>
               <div className="sm:col-span-6">
                 <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
@@ -1457,7 +1726,7 @@ export function CalendarView({
                   type="text"
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
-                  placeholder="Optionale Details für den Termin & ICS-Export"
+                  placeholder="Optionale Details für den Dokument-Termin & ICS-Export"
                   className="w-full px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
                 />
               </div>
@@ -1471,8 +1740,8 @@ export function CalendarView({
                 </button>
                 <button
                   type="submit"
-                  disabled={saving}
-                  className="px-4 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                  disabled={saving || !documentId || documents.length === 0}
+                  className="px-4 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg cursor-pointer"
                 >
                   {saving ? 'Speichert…' : 'Speichern'}
                 </button>
@@ -1586,6 +1855,167 @@ export function CalendarView({
                 const isExternal =
                   ev.sync_source_id !== null && ev.sync_source_id !== undefined;
                 const extColor = isExternal ? getSourceColorMeta(ev.sync_source_color) : null;
+                const isEditing = editingEventId === ev.id;
+                const catColor =
+                  categoryColorMap.get((ev.category || '').toLowerCase()) || '#0f766e';
+
+                if (isEditing && canWrite && !isExternal) {
+                  return (
+                    <div
+                      key={ev.id}
+                      className="p-4 bg-slate-50/90 dark:bg-slate-950/60 space-y-2.5"
+                    >
+                      <div className="space-y-1">
+                        <label className="block text-[11px] text-slate-500">Titel</label>
+                        <input
+                          type="text"
+                          value={editTitle}
+                          onChange={(e) => setEditTitle(e.target.value)}
+                          className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-slate-500">Datum</label>
+                          <input
+                            type="date"
+                            value={editDate}
+                            onChange={(e) => setEditDate(e.target.value)}
+                            className="w-full px-2 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-slate-500">Uhrzeit</label>
+                          <input
+                            type="time"
+                            value={editTime}
+                            onChange={(e) => setEditTime(e.target.value)}
+                            className="w-full px-2 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                          />
+                        </div>
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <label className="block text-[11px] text-slate-500">Kategorie</label>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQuickCatTarget((t) => (t === 'edit' ? null : 'edit'));
+                              setQuickCatName('');
+                            }}
+                            className="text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" /> Neu
+                          </button>
+                        </div>
+                        <select
+                          value={editCategory}
+                          onChange={(e) => setEditCategory(e.target.value)}
+                          className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                        >
+                          {effectiveCategories.map((c) => (
+                            <option key={c.id} value={c.name}>
+                              {c.name}
+                            </option>
+                          ))}
+                          {editCategory &&
+                            !effectiveCategories.some((c) => c.name === editCategory) && (
+                              <option value={editCategory}>{editCategory}</option>
+                            )}
+                        </select>
+                        {quickCatTarget === 'edit' && (
+                          <div className="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="text"
+                                maxLength={60}
+                                value={quickCatName}
+                                onChange={(e) => setQuickCatName(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void handleQuickCreateCategory('edit');
+                                  }
+                                }}
+                                placeholder="Neue Kategorie…"
+                                className="flex-1 min-w-0 px-2 py-1 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded"
+                              />
+                              <button
+                                type="button"
+                                disabled={quickCatBusy || !quickCatName.trim()}
+                                onClick={() => void handleQuickCreateCategory('edit')}
+                                className="px-2 py-1 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded cursor-pointer"
+                              >
+                                OK
+                              </button>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              {COLOR_SWATCHES.map((hex) => (
+                                <button
+                                  key={hex}
+                                  type="button"
+                                  onClick={() => setQuickCatColor(hex)}
+                                  className={`w-4 h-4 rounded border cursor-pointer ${
+                                    quickCatColor === hex
+                                      ? 'ring-2 ring-slate-900 dark:ring-slate-100 border-white'
+                                      : 'border-slate-300'
+                                  }`}
+                                  style={{ backgroundColor: hex }}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                      {documents.length > 0 && (
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-slate-500">
+                            Verknüpftes Dokument
+                          </label>
+                          <select
+                            value={editDocumentId}
+                            onChange={(e) => setEditDocumentId(e.target.value)}
+                            className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                          >
+                            {documents.map((d) => (
+                              <option key={d.id} value={d.id}>
+                                {d.archive_serial_number} — {d.title}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                      <div className="space-y-1">
+                        <label className="block text-[11px] text-slate-500">Notiz</label>
+                        <input
+                          type="text"
+                          value={editDescription}
+                          onChange={(e) => setEditDescription(e.target.value)}
+                          className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                        />
+                      </div>
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setEditingEventId(null)}
+                          className="px-2.5 py-1 text-xs text-slate-600 dark:text-slate-300 hover:underline cursor-pointer"
+                        >
+                          Abbrechen
+                        </button>
+                        <button
+                          type="button"
+                          disabled={editSaving || !editTitle.trim() || !editDate}
+                          onClick={() => void handleSaveEventEdit(ev.id)}
+                          className="px-3 py-1 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-md flex items-center gap-1 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          {editSaving ? 'Speichert…' : 'Speichern'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
+
                 return (
                   <div key={ev.id} className="p-4 space-y-1.5">
                     <div className="flex items-start justify-between gap-2">
@@ -1613,6 +2043,17 @@ export function CalendarView({
                         {canWrite && !isExternal && (
                           <button
                             type="button"
+                            onClick={() => startEditEvent(ev)}
+                            className="text-slate-400 hover:text-teal-700 dark:hover:text-teal-400 p-0.5 cursor-pointer"
+                            title="Termin & Kategorie bearbeiten"
+                            aria-label="Termin bearbeiten"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {canWrite && !isExternal && (
+                          <button
+                            type="button"
                             onClick={() => void handleDelete(ev.id)}
                             className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 p-0.5 cursor-pointer"
                             aria-label="Termin löschen"
@@ -1627,7 +2068,13 @@ export function CalendarView({
                         {formatDateDe(ev.event_date)} {ev.event_time || ''}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span>{ev.category}</span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className="w-2 h-2 rounded-xs shrink-0"
+                          style={{ backgroundColor: catColor }}
+                        />
+                        {ev.category}
+                      </span>
                       <span aria-hidden="true">·</span>
                       <span>
                         {isExternal

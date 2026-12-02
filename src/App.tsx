@@ -27,9 +27,11 @@ import { SecuritySystemView } from './components/SecuritySystemView';
 import { UserSettingsView } from './components/UserSettingsView';
 import { UploadModal } from './components/UploadModal';
 import { DocumentDetailModal } from './components/DocumentDetailModal';
+import { TaxonomyManagerModal } from './components/TaxonomyManagerModal';
 import {
   type AsyncJobRecord,
   type AuthUser,
+  type CalendarCategoryItem,
   type CalendarEventRecord,
   type DatabasePublicStatus,
   type DirectoryUser,
@@ -37,6 +39,7 @@ import {
   type SystemSettingsPayload,
   type TagItem,
   type TaxonomyItem,
+  type TaxonomyKind,
   type UserGroup,
 } from './types';
 
@@ -66,6 +69,7 @@ const NAV_ITEMS: Array<{
 
 export default function App() {
   const [bootLoading, setBootLoading] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(null);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [dbDriver, setDbDriver] = useState('sqlite');
   const [initialDbStatus, setInitialDbStatus] = useState<DatabasePublicStatus | undefined>(
@@ -86,6 +90,7 @@ export default function App() {
   const [correspondents, setCorrespondents] = useState<TaxonomyItem[]>([]);
   const [documentTypes, setDocumentTypes] = useState<TaxonomyItem[]>([]);
   const [tags, setTags] = useState<TagItem[]>([]);
+  const [calendarCategories, setCalendarCategories] = useState<CalendarCategoryItem[]>([]);
   const [calendarEvents, setCalendarEvents] = useState<CalendarEventRecord[]>([]);
   const [jobs, setJobs] = useState<AsyncJobRecord[]>([]);
   const [users, setUsers] = useState<DirectoryUser[]>([]);
@@ -97,28 +102,44 @@ export default function App() {
   // Modals
   const [uploadOpen, setUploadOpen] = useState(false);
   const [selectedDocumentId, setSelectedDocumentId] = useState<number | null>(null);
+  const [taxonomyModalTab, setTaxonomyModalTab] = useState<TaxonomyKind | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
 
   const loadAuthStatus = useCallback(async () => {
-    try {
-      const status = await apiRequest<{
-        needsSetup: boolean;
-        dbDriver: string;
-        dbStatus?: DatabasePublicStatus;
-        hasPasskeys: boolean;
-        ssoProviders: Array<{ id: number; name: string; provider_type: string; issuer_url: string }>;
-      }>('/api/v1/auth/status');
-      setNeedsSetup(status.needsSetup);
-      setDbDriver(status.dbDriver);
-      setInitialDbStatus(status.dbStatus);
-      setHasPasskeys(status.hasPasskeys);
-      setSsoLoginProviders(status.ssoProviders);
-    } finally {
-      setBootLoading(false);
+    setBootError(null);
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const status = await apiRequest<{
+          needsSetup: boolean;
+          dbDriver: string;
+          dbStatus?: DatabasePublicStatus;
+          hasPasskeys: boolean;
+          ssoProviders: Array<{ id: number; name: string; provider_type: string; issuer_url: string }>;
+        }>('/api/v1/auth/status');
+        setNeedsSetup(status.needsSetup);
+        setDbDriver(status.dbDriver);
+        setInitialDbStatus(status.dbStatus);
+        setHasPasskeys(status.hasPasskeys);
+        setSsoLoginProviders(status.ssoProviders);
+        setBootLoading(false);
+        return;
+      } catch (err) {
+        lastError = err;
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+        }
+      }
     }
+    setBootError(
+      lastError instanceof Error
+        ? lastError.message
+        : 'Verbindung zum Archivium-Server konnte nicht hergestellt werden.'
+    );
+    setBootLoading(false);
   }, []);
 
   useEffect(() => {
@@ -135,9 +156,9 @@ export default function App() {
       const canReadDocsNow =
         has('documents.read') || has('documents.read_all') || has('documents.manage_all');
       const canWriteDocsNow = has('documents.write') || has('documents.manage_all');
-      const canReadTaxNow = canReadDocsNow || canWriteDocsNow;
       const canReadCalNow =
         has('calendar.read') || has('calendar.write') || has('documents.manage_all');
+      const canReadTaxNow = canReadDocsNow || canWriteDocsNow || canReadCalNow;
       const canReadJobsNow = canReadDocsNow || canWriteDocsNow || has('ai.manage');
       const canReadUsersNow =
         has('users.manage') ||
@@ -162,11 +183,13 @@ export default function App() {
               correspondents: TaxonomyItem[];
               documentTypes: TaxonomyItem[];
               tags: TagItem[];
+              calendarCategories?: CalendarCategoryItem[];
             }>('/api/v1/taxonomy')
           : Promise.resolve({
               correspondents: [] as TaxonomyItem[],
               documentTypes: [] as TaxonomyItem[],
               tags: [] as TagItem[],
+              calendarCategories: [] as CalendarCategoryItem[],
             }),
         canReadCalNow
           ? apiRequest<{ events: CalendarEventRecord[] }>('/api/v1/calendar/events')
@@ -188,6 +211,7 @@ export default function App() {
       setCorrespondents(taxRes.correspondents);
       setDocumentTypes(taxRes.documentTypes);
       setTags(taxRes.tags);
+      setCalendarCategories(taxRes.calendarCategories || []);
       setCalendarEvents(calRes.events);
       setJobs(jobRes.jobs);
       setUsers(userRes.users);
@@ -305,6 +329,29 @@ export default function App() {
     );
   }
 
+  if (bootError && !user) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+          <h1 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            Archivium-Server nicht erreichbar
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400">{bootError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setBootLoading(true);
+              void loadAuthStatus();
+            }}
+            className="px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer"
+          >
+            Erneut verbinden
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (!user) {
     return (
       <AuthScreen
@@ -339,13 +386,13 @@ export default function App() {
         />
       )}
 
-      {/* Left Sidebar Navigation (248px) */}
+      {/* Left Sidebar Navigation (248px, viewport-locked so bottom user menu stays fixed) */}
       <aside
-        className={`fixed lg:static inset-y-0 left-0 z-50 w-[248px] shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col transition-transform duration-150 ${
+        className={`fixed lg:sticky lg:top-0 inset-y-0 left-0 z-50 h-dvh lg:h-screen w-[248px] shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col transition-transform duration-150 ${
           mobileNavOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
         }`}
       >
-        <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+        <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
           <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
             Archivium
           </span>
@@ -359,7 +406,7 @@ export default function App() {
           </button>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="Hauptnavigation">
+        <nav className="flex-1 min-h-0 p-3 space-y-1 overflow-y-auto" aria-label="Hauptnavigation">
           {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeNav === item.key;
@@ -397,37 +444,39 @@ export default function App() {
           })}
         </nav>
 
-        {/* Signed-in user footer + Benutzereinstellungen */}
-        <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
-          <button
-            type="button"
-            onClick={() => {
-              setActiveNav('account');
-              setMobileNavOpen(false);
-            }}
-            className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-              activeNav === 'account'
-                ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300'
-                : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
-            }`}
-          >
-            <Settings className="w-4 h-4 shrink-0" />
-            <span className="truncate">Benutzereinstellungen</span>
-          </button>
-
-          <div className="px-1.5 pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
-            <div className="min-w-0">
-              <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                {user.display_name}
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                @{user.username}
-                {user.group_names && user.group_names.length > 0
-                  ? ` · ${user.group_names.join(', ')}`
-                  : user.email
-                    ? ` · ${user.email}`
-                    : ''}
-              </p>
+        {/* Signed-in user footer + Benutzereinstellungen icon (always fixed bottom-left) */}
+        <div className="p-3 border-t border-slate-200 dark:border-slate-800 shrink-0 bg-white dark:bg-slate-900">
+          <div className="px-1.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                  {user.display_name}
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                  @{user.username}
+                  {user.group_names && user.group_names.length > 0
+                    ? ` · ${user.group_names.join(', ')}`
+                    : user.email
+                      ? ` · ${user.email}`
+                      : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveNav('account');
+                  setMobileNavOpen(false);
+                }}
+                title="Benutzereinstellungen"
+                aria-label="Benutzereinstellungen"
+                className={`p-2 rounded-lg transition-colors shrink-0 cursor-pointer ${
+                  activeNav === 'account'
+                    ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300'
+                    : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                <Settings className="w-4 h-4" />
+              </button>
             </div>
             <div className="flex items-center justify-between gap-2">
               <button
@@ -498,6 +547,7 @@ export default function App() {
               canWrite={canWriteDocs}
               onSelectDocument={(id) => setSelectedDocumentId(id)}
               onOpenUpload={() => setUploadOpen(true)}
+              onOpenTaxonomyManager={(tab) => setTaxonomyModalTab(tab)}
             />
           )}
 
@@ -512,9 +562,11 @@ export default function App() {
             <CalendarView
               events={calendarEvents}
               documents={documents}
+              calendarCategories={calendarCategories}
               canWrite={canWriteCalendar}
               onRefresh={() => void loadWorkspaceData()}
               onSelectDocument={(id) => setSelectedDocumentId(id)}
+              onOpenCategoryManager={() => setTaxonomyModalTab('calendar_categories')}
             />
           )}
 
@@ -573,11 +625,15 @@ export default function App() {
       {uploadOpen && canWriteDocs && (
         <UploadModal
           users={users}
+          correspondents={correspondents}
+          documentTypes={documentTypes}
+          tags={tags}
           currentUserId={user.id}
           canAssign={canAssignDocs}
           aiEnabled={aiEnabled}
           onClose={() => setUploadOpen(false)}
           onUploaded={() => void loadWorkspaceData()}
+          onTaxonomyChanged={() => void loadWorkspaceData()}
         />
       )}
 
@@ -595,6 +651,21 @@ export default function App() {
           aiEnabled={aiEnabled}
           onClose={() => setSelectedDocumentId(null)}
           onUpdated={() => void loadWorkspaceData()}
+          onOpenTaxonomyManager={(tab) => setTaxonomyModalTab(tab)}
+        />
+      )}
+
+      {taxonomyModalTab !== null && (canWriteDocs || canWriteCalendar) && (
+        <TaxonomyManagerModal
+          initialTab={taxonomyModalTab}
+          correspondents={correspondents}
+          documentTypes={documentTypes}
+          tags={tags}
+          calendarCategories={calendarCategories}
+          canWriteDocs={canWriteDocs}
+          canWriteCalendar={canWriteCalendar}
+          onClose={() => setTaxonomyModalTab(null)}
+          onChanged={() => loadWorkspaceData()}
         />
       )}
     </div>

@@ -716,12 +716,6 @@ async function pushLocalEventsToCalDav(
       if (await canAccessDocument(db, ownerUser, Number(ev.document_id), 'read')) {
         localEvents.push(ev);
       }
-    } else if (
-      ev.owner_id !== null &&
-      ev.owner_id !== undefined &&
-      Number(ev.owner_id) === ownerUser.id
-    ) {
-      localEvents.push(ev);
     }
   }
 

@@ -21,6 +21,11 @@ import {
 } from './server/db/adapter.ts';
 import { convertDatabase } from './server/db/migration.ts';
 import {
+  generateSearchableArchivePdf,
+  removeArchivePdfFile,
+  resolveSafeArchivePath,
+} from './server/services/archivePdf.ts';
+import {
   ALL_PERMISSIONS,
   assertSafeExternalUrl,
   buildTotpSetupPayload,
@@ -109,11 +114,26 @@ const ALLOWED_EXTENSIONS = new Set([
   '.jpg',
   '.jpeg',
   '.webp',
+  '.gif',
   '.txt',
   '.md',
   '.csv',
   '.json',
 ]);
+
+const SAFE_INLINE_PREVIEW_MIMES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'application/json',
+]);
+
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -125,9 +145,41 @@ const upload = multer({
     },
   }),
   limits: {
-    fileSize: 25 * 1024 * 1024,
+    fileSize: MAX_UPLOAD_BYTES,
   },
 });
+
+const uploadMiddleware = upload.fields([
+  { name: 'file', maxCount: 1 },
+  { name: 'document', maxCount: 1 },
+]);
+
+function inferMimeFromFilename(filename: string, fallback = 'application/octet-stream'): string {
+  const ext = path.extname(filename || '').toLowerCase();
+  switch (ext) {
+    case '.pdf':
+      return 'application/pdf';
+    case '.png':
+      return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.webp':
+      return 'image/webp';
+    case '.gif':
+      return 'image/gif';
+    case '.txt':
+      return 'text/plain';
+    case '.md':
+      return 'text/markdown';
+    case '.csv':
+      return 'text/csv';
+    case '.json':
+      return 'application/json';
+    default:
+      return fallback;
+  }
+}
 
 async function createSession(db: DbAdapter, userId: number, pending2fa = false): Promise<string> {
   const token = generateSessionToken();
@@ -460,7 +512,17 @@ async function startServer(): Promise<void> {
   }
 
   const app = express();
-  app.use(express.json({ limit: '5mb' }));
+  const defaultJsonParser = express.json({ limit: '5mb' });
+  app.use((req, res, next) => {
+    if (
+      req.method === 'POST' &&
+      (req.path === '/api/v1/documents' || req.path === '/api/v1/documents/upload')
+    ) {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   // =========================================================================
   // Health & Auth Status
@@ -1405,79 +1467,256 @@ async function startServer(): Promise<void> {
     res.json({ documents });
   });
 
-  app.post(
-    '/api/v1/documents',
-    requireAuth,
-    requirePermission('documents.write'),
-    upload.single('file'),
-    async (req: AuthedRequest, res) => {
-      try {
-        const titleInput = typeof req.body.title === 'string' ? req.body.title.trim() : '';
-        const textContent = typeof req.body.textContent === 'string' ? req.body.textContent.trim() : '';
-        const ownerIdInput = req.body.ownerId ? Number(req.body.ownerId) : req.user!.id;
-        const runAi = req.body.runAi !== 'false' && req.body.runAi !== false;
+  const uploadJsonParser = express.json({ limit: '36mb' });
 
-        if (!req.file && !textContent) {
-          res.status(400).json({ error: 'Bitte eine Datei hochladen oder Dokumenttext eingeben.' });
+  const parseDocumentUploadBody = (req: Request, res: Response, next: NextFunction): void => {
+    const ct = (req.headers['content-type'] || '').toLowerCase();
+    if (ct.includes('multipart/form-data')) {
+      uploadMiddleware(req, res, (err: unknown) => {
+        if (err) {
+          if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+            res.status(413).json({ error: 'Datei überschreitet das Maximum von 25 MB.' });
+            return;
+          }
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Ungültiger Datei-Upload.',
+          });
+          return;
+        }
+        next();
+      });
+      return;
+    }
+    if (ct.includes('application/json')) {
+      uploadJsonParser(req, res, (err: unknown) => {
+        if (err) {
+          res.status(400).json({ error: 'Ungültiger oder zu großer JSON-Payload (max. 25 MB Datei).' });
+          return;
+        }
+        next();
+      });
+      return;
+    }
+    next();
+  };
+
+  const handleDocumentUpload = async (req: AuthedRequest, res: Response): Promise<void> => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const filesMap = req.files as Record<string, Express.Multer.File[]> | undefined;
+      const uploadedFile = req.file || filesMap?.file?.[0] || filesMap?.document?.[0] || null;
+
+      const titleInput = typeof body.title === 'string' ? body.title.trim().slice(0, 300) : '';
+      const textContent = typeof body.textContent === 'string' ? body.textContent.trim() : '';
+      const fileBase64Raw = typeof body.fileBase64 === 'string' ? body.fileBase64.trim() : '';
+      const documentDateRaw = typeof body.documentDate === 'string' ? body.documentDate.trim() : '';
+      const documentDate = /^\d{4}-\d{2}-\d{2}$/.test(documentDateRaw) ? documentDateRaw : null;
+      const runAi = body.runAi !== 'false' && body.runAi !== false;
+
+      if (!uploadedFile && !fileBase64Raw && !textContent) {
+        res.status(400).json({
+          error:
+            'Bitte eine Datei (multipart „file“/„document“ oder JSON „fileBase64“) hochladen oder „textContent“ übergeben.',
+        });
+        return;
+      }
+
+      const asn = await generateNextAsn(db);
+      let originalFilename = `${titleInput || asn}.txt`;
+      let storedFilename: string | null = null;
+      let mimeType = 'text/plain';
+      let fileSize = Buffer.byteLength(textContent, 'utf8');
+      let checksum = '';
+
+      if (uploadedFile) {
+        originalFilename = path.basename(uploadedFile.originalname || `${asn}.bin`).slice(0, 240);
+        storedFilename = uploadedFile.filename;
+        mimeType =
+          uploadedFile.mimetype && uploadedFile.mimetype !== 'application/octet-stream'
+            ? uploadedFile.mimetype
+            : inferMimeFromFilename(originalFilename, 'application/octet-stream');
+        fileSize = uploadedFile.size;
+        const buf = fs.readFileSync(uploadedFile.path);
+        checksum = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+      } else if (fileBase64Raw) {
+        // Strip optional data URI prefix (e.g. data:application/pdf;base64,...)
+        const dataUriMatch = /^data:([^;]+);base64,(.+)$/i.exec(fileBase64Raw);
+        const rawB64 = dataUriMatch ? dataUriMatch[2] : fileBase64Raw;
+        const cleanedB64 = rawB64.replace(/\s+/g, '');
+        if (!cleanedB64 || !/^[A-Za-z0-9+/=]+$/.test(cleanedB64)) {
+          res.status(400).json({ error: 'Ungültige Base64-Kodierung in fileBase64.' });
+          return;
+        }
+        const buf = Buffer.from(cleanedB64, 'base64');
+        if (buf.length === 0) {
+          res.status(400).json({ error: 'Die übermittelte Base64-Datei ist leer.' });
+          return;
+        }
+        if (buf.length > MAX_UPLOAD_BYTES) {
+          res.status(413).json({ error: 'Datei überschreitet das Maximum von 25 MB.' });
           return;
         }
 
-        const asn = await generateNextAsn(db);
-        const originalFilename = req.file?.originalname || `${titleInput || asn}.txt`;
-        const storedFilename = req.file?.filename || null;
-        const mimeType = req.file?.mimetype || 'text/plain';
-        const fileSize = req.file?.size || Buffer.byteLength(textContent, 'utf8');
-        const title = titleInput || path.parse(originalFilename).name || asn;
-
-        let checksum = '';
-        if (req.file) {
-          const buf = fs.readFileSync(req.file.path);
-          checksum = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
-        } else {
-          checksum = crypto.createHash('sha256').update(textContent).digest('hex').slice(0, 16);
+        const requestedName =
+          typeof body.filename === 'string' && body.filename.trim()
+            ? path.basename(body.filename.trim()).slice(0, 240)
+            : `${titleInput || asn}.pdf`;
+        const ext = path.extname(requestedName).toLowerCase();
+        const safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.bin';
+        storedFilename = `${crypto.randomUUID()}${safeExt}`;
+        const targetPath = path.resolve(UPLOADS_DIR, path.basename(storedFilename));
+        if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+          res.status(400).json({ error: 'Ungültiger Speicherpfad.' });
+          return;
         }
+        fs.writeFileSync(targetPath, buf);
 
-        const finalOwnerId =
-          hasPermission(req.user!, 'documents.assign') && Number.isInteger(ownerIdInput)
-            ? ownerIdInput
-            : req.user!.id;
-
-        const inserted = await db.run(
-          `INSERT INTO documents (
-            archive_serial_number, title, original_filename, stored_filename, mime_type,
-            file_size, checksum, owner_id, ocr_raw_text, ocr_status, ocr_confidence
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            asn,
-            title,
-            originalFilename,
-            storedFilename,
-            mimeType,
-            fileSize,
-            checksum,
-            finalOwnerId,
-            textContent,
-            req.file ? 'pending' : 'extracted',
-            req.file ? 0 : 100,
-          ]
-        );
-
-        const docId = inserted.lastInsertRowid;
-        const jobIds = await enqueueDocumentPipeline(db, docId, {
-          hasFile: Boolean(req.file),
-          runAi,
-        });
-
-        const docRow = await db.get<Record<string, unknown>>('SELECT * FROM documents WHERE id = ?', [
-          docId,
-        ]);
-        const [enriched] = docRow ? await enrichDocuments(db, [docRow], req.user!) : [];
-        res.status(201).json({ document: enriched, queuedJobs: jobIds });
-      } catch (err) {
-        console.error('Upload error:', err);
-        res.status(500).json({ error: 'Dokument konnte nicht gespeichert werden.' });
+        originalFilename = requestedName;
+        const requestedMime =
+          typeof body.mimeType === 'string' && body.mimeType.trim()
+            ? body.mimeType.trim().toLowerCase()
+            : dataUriMatch?.[1]?.toLowerCase() || '';
+        mimeType = requestedMime || inferMimeFromFilename(originalFilename, 'application/octet-stream');
+        fileSize = buf.length;
+        checksum = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+      } else {
+        checksum = crypto.createHash('sha256').update(textContent).digest('hex').slice(0, 16);
       }
+
+      const title = titleInput || path.parse(originalFilename).name || asn;
+
+      // Owner defaults strictly to the authenticated user (works identically for session & personal API keys).
+      // Only users with documents.assign or documents.manage_all may assign to another existing user.
+      let finalOwnerId = req.user!.id;
+      const rawOwnerId = body.ownerId !== undefined && body.ownerId !== '' ? Number(body.ownerId) : null;
+      if (
+        rawOwnerId !== null &&
+        Number.isInteger(rawOwnerId) &&
+        rawOwnerId > 0 &&
+        (hasPermission(req.user!, 'documents.assign') ||
+          hasPermission(req.user!, 'documents.manage_all'))
+      ) {
+        const ownerRow = await db.get<{ id: number }>('SELECT id FROM users WHERE id = ?', [
+          rawOwnerId,
+        ]);
+        if (ownerRow) {
+          finalOwnerId = ownerRow.id;
+        }
+      }
+
+      // Optional taxonomy references (validated against existing DB records)
+      let correspondentId: number | null = null;
+      if (body.correspondentId !== undefined && body.correspondentId !== null && body.correspondentId !== '') {
+        const cid = Number(body.correspondentId);
+        if (Number.isInteger(cid) && cid > 0) {
+          const exists = await db.get<{ id: number }>('SELECT id FROM correspondents WHERE id = ?', [cid]);
+          if (exists) correspondentId = exists.id;
+        }
+      }
+
+      let documentTypeId: number | null = null;
+      if (body.documentTypeId !== undefined && body.documentTypeId !== null && body.documentTypeId !== '') {
+        const dtid = Number(body.documentTypeId);
+        if (Number.isInteger(dtid) && dtid > 0) {
+          const exists = await db.get<{ id: number }>('SELECT id FROM document_types WHERE id = ?', [dtid]);
+          if (exists) documentTypeId = exists.id;
+        }
+      }
+
+      const parsedTagIds: number[] = [];
+      if (Array.isArray(body.tagIds)) {
+        for (const item of body.tagIds) {
+          const n = Number(item);
+          if (Number.isInteger(n) && n > 0) parsedTagIds.push(n);
+        }
+      } else if (typeof body.tagIds === 'string' && body.tagIds.trim()) {
+        const raw = body.tagIds.trim();
+        try {
+          const asJson = JSON.parse(raw);
+          if (Array.isArray(asJson)) {
+            for (const item of asJson) {
+              const n = Number(item);
+              if (Number.isInteger(n) && n > 0) parsedTagIds.push(n);
+            }
+          }
+        } catch {
+          for (const part of raw.split(',')) {
+            const n = Number(part.trim());
+            if (Number.isInteger(n) && n > 0) parsedTagIds.push(n);
+          }
+        }
+      }
+
+      const hasStoredFile = Boolean(storedFilename);
+      const inserted = await db.run(
+        `INSERT INTO documents (
+          archive_serial_number, title, original_filename, stored_filename, mime_type,
+          file_size, checksum, owner_id, correspondent_id, document_type_id, document_date,
+          ocr_raw_text, ocr_status, ocr_confidence
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          asn,
+          title,
+          originalFilename,
+          storedFilename,
+          mimeType,
+          fileSize,
+          checksum,
+          finalOwnerId,
+          correspondentId,
+          documentTypeId,
+          documentDate,
+          textContent,
+          hasStoredFile ? 'pending' : 'extracted',
+          hasStoredFile ? 0 : 100,
+        ]
+      );
+
+      const docId = inserted.lastInsertRowid;
+
+      if (parsedTagIds.length > 0) {
+        const uniqueTagIds = Array.from(new Set(parsedTagIds));
+        for (const tid of uniqueTagIds) {
+          const exists = await db.get<{ id: number }>('SELECT id FROM tags WHERE id = ?', [tid]);
+          if (exists) {
+            await db.run('INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)', [
+              docId,
+              tid,
+            ]);
+          }
+        }
+      }
+
+      const jobIds = await enqueueDocumentPipeline(db, docId, {
+        hasFile: hasStoredFile,
+        runAi,
+      });
+
+      const docRow = await db.get<Record<string, unknown>>('SELECT * FROM documents WHERE id = ?', [
+        docId,
+      ]);
+      const [enriched] = docRow ? await enrichDocuments(db, [docRow], req.user!) : [];
+      res.status(201).json({ document: enriched, queuedJobs: jobIds });
+    } catch (err) {
+      console.error('Upload error:', err);
+      res.status(500).json({ error: 'Dokument konnte nicht gespeichert werden.' });
     }
+  };
+
+  app.post(
+    '/api/v1/documents',
+    requireAuth,
+    requireAnyPermission(['documents.write', 'documents.manage_all']),
+    parseDocumentUploadBody,
+    handleDocumentUpload
+  );
+
+  app.post(
+    '/api/v1/documents/upload',
+    requireAuth,
+    requireAnyPermission(['documents.write', 'documents.manage_all']),
+    parseDocumentUploadBody,
+    handleDocumentUpload
   );
 
   app.get('/api/v1/documents/:id', requireAuth, async (req: AuthedRequest, res) => {
@@ -1593,6 +1832,14 @@ async function startServer(): Promise<void> {
       }
     }
 
+    if (d.ocrVerifiedText !== undefined) {
+      try {
+        await generateSearchableArchivePdf(db, id);
+      } catch (err) {
+        console.warn(`Archiv-PDF-Aktualisierung nach manueller OCR-Bearbeitung fehlgeschlagen (#${id}):`, err);
+      }
+    }
+
     const updated = await db.get<Record<string, unknown>>('SELECT * FROM documents WHERE id = ?', [id]);
     const [document] = updated ? await enrichDocuments(db, [updated], req.user!) : [];
     res.json({ document });
@@ -1608,8 +1855,8 @@ async function startServer(): Promise<void> {
       res.status(403).json({ error: 'Keine Berechtigung zum Löschen dieses Dokuments.' });
       return;
     }
-    const row = await db.get<{ stored_filename: string | null }>(
-      'SELECT stored_filename FROM documents WHERE id = ?',
+    const row = await db.get<{ stored_filename: string | null; archive_filename: string | null }>(
+      'SELECT stored_filename, archive_filename FROM documents WHERE id = ?',
       [id]
     );
     if (row?.stored_filename) {
@@ -1618,9 +1865,32 @@ async function startServer(): Promise<void> {
         fs.unlinkSync(resolved);
       }
     }
+    if (row?.archive_filename) {
+      removeArchivePdfFile(row.archive_filename);
+    }
     await db.run('DELETE FROM calendar_events WHERE document_id = ?', [id]);
     await db.run('DELETE FROM documents WHERE id = ?', [id]);
     res.json({ ok: true });
+  });
+
+  app.post('/api/v1/documents/:id/archive-pdf', requireAuth, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || !(await canAccessDocument(db, req.user!, id, 'write'))) {
+      res.status(403).json({ error: 'Keine Berechtigung zum Erzeugen der Archiv-PDF.' });
+      return;
+    }
+    try {
+      const generated = await generateSearchableArchivePdf(db, id);
+      res.json({
+        archive_filename: generated.archiveFilename,
+        archive_size: generated.archiveSize,
+        has_ocr_layer: generated.hasOcrLayer,
+      });
+    } catch (err: unknown) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Archiv-PDF konnte nicht erzeugt werden.',
+      });
+    }
   });
 
   app.get('/api/v1/documents/:id/file', requireAuth, async (req: AuthedRequest, res) => {
@@ -1631,31 +1901,90 @@ async function startServer(): Promise<void> {
     }
     const row = await db.get<{
       stored_filename: string | null;
+      archive_filename: string | null;
       original_filename: string;
       mime_type: string;
       ocr_verified_text: string;
       ocr_raw_text: string;
     }>(
-      'SELECT stored_filename, original_filename, mime_type, ocr_verified_text, ocr_raw_text FROM documents WHERE id = ?',
+      'SELECT stored_filename, archive_filename, original_filename, mime_type, ocr_verified_text, ocr_raw_text FROM documents WHERE id = ?',
       [id]
     );
     if (!row) {
       res.status(404).json({ error: 'Dokument nicht gefunden.' });
       return;
     }
+
+    const forceDownload = req.query.download === '1' || req.query.download === 'true';
+    const variant = req.query.variant === 'archive' ? 'archive' : 'original';
+    const safeBaseOriginal = path
+      .basename(row.original_filename || `dokument-${id}`)
+      .replace(/["\r\n\\]/g, '');
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+
+    if (variant === 'archive') {
+      try {
+        let archivePath = row.archive_filename
+          ? resolveSafeArchivePath(row.archive_filename)
+          : null;
+        if (!archivePath || !fs.existsSync(archivePath)) {
+          const generated = await generateSearchableArchivePdf(db, id);
+          archivePath = generated.archivePath;
+        }
+        const parsedName = path.parse(safeBaseOriginal);
+        const archiveDownloadName = `${(parsedName.name || `dokument-${id}`).replace(/["\r\n\\]/g, '')}-archiv-ocr.pdf`;
+
+        res.setHeader('X-Archivium-Has-File', '1');
+        res.setHeader('X-Archivium-Variant', 'archive');
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader(
+          'Content-Disposition',
+          `${forceDownload ? 'attachment' : 'inline'}; filename="${archiveDownloadName}"`
+        );
+        res.sendFile(archivePath);
+        return;
+      } catch (err: unknown) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Durchsuchbare Archiv-PDF konnte nicht erstellt werden.',
+        });
+        return;
+      }
+    }
+
+    res.setHeader('X-Archivium-Variant', 'original');
+
     if (row.stored_filename) {
       const resolved = path.resolve(UPLOADS_DIR, path.basename(row.stored_filename));
       if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
-        res.setHeader('Content-Type', row.mime_type);
+        const rawMime = (row.mime_type || '').split(';')[0].trim().toLowerCase();
+        const resolvedMime =
+          rawMime && rawMime !== 'application/octet-stream'
+            ? rawMime
+            : inferMimeFromFilename(row.original_filename, 'application/octet-stream');
+        const allowInline = !forceDownload && SAFE_INLINE_PREVIEW_MIMES.has(resolvedMime);
+
+        res.setHeader('X-Archivium-Has-File', '1');
+        res.setHeader('Content-Type', allowInline ? resolvedMime : 'application/octet-stream');
         res.setHeader(
           'Content-Disposition',
-          `inline; filename="${path.basename(row.original_filename).replace(/"/g, '')}"`
+          `${allowInline ? 'inline' : 'attachment'}; filename="${safeBaseOriginal}"`
         );
         res.sendFile(resolved);
         return;
       }
     }
+
+    res.setHeader('X-Archivium-Has-File', '0');
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `${forceDownload ? 'attachment' : 'inline'}; filename="${safeBaseOriginal}"`
+    );
     res.send(row.ocr_verified_text || row.ocr_raw_text || '');
   });
 
@@ -2045,17 +2374,8 @@ async function startServer(): Promise<void> {
         if (await canAccessDocument(db, user, Number(r.document_id), 'read')) {
           visible.push(r);
         }
-        continue;
       }
-
-      // Standalone (non-document) manual or imported events are private to their owner
-      if (
-        (r.owner_id !== null && r.owner_id !== undefined && Number(r.owner_id) === user.id) ||
-        ((r.owner_id === null || r.owner_id === undefined) &&
-          hasPermission(user, 'documents.manage_all'))
-      ) {
-        visible.push(r);
-      }
+      // Local standalone entries without a linked document are never exposed (document-bound calendar only).
     }
     return visible;
   }
@@ -2120,10 +2440,19 @@ async function startServer(): Promise<void> {
     async (req: AuthedRequest, res) => {
       const schema = z.object({
         icsContent: z.string().min(20).max(2 * 1024 * 1024),
+        documentId: z.number().int().positive(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: 'Bitte eine gültige .ics-Datei (max. 2 MB) übermitteln.' });
+        res.status(400).json({
+          error:
+            'Bitte eine gültige .ics-Datei (max. 2 MB) und ein verknüpftes Dokument angeben.',
+        });
+        return;
+      }
+
+      if (!(await canAccessDocument(db, req.user!, parsed.data.documentId, 'read'))) {
+        res.status(403).json({ error: 'Kein Lesezugriff auf das verknüpfte Dokument.' });
         return;
       }
 
@@ -2139,8 +2468,8 @@ async function startServer(): Promise<void> {
       for (const ev of events) {
         const existing = await db.get<{ id: number }>(
           `SELECT id FROM calendar_events
-           WHERE owner_id = ? AND sync_source_id IS NULL AND external_uid = ?`,
-          [req.user!.id, ev.uid]
+           WHERE document_id = ? AND sync_source_id IS NULL AND external_uid = ?`,
+          [parsed.data.documentId, ev.uid]
         );
         if (existing) {
           await db.run(
@@ -2154,8 +2483,9 @@ async function startServer(): Promise<void> {
           await db.run(
             `INSERT INTO calendar_events
               (document_id, owner_id, title, description, event_date, event_time, category, ai_extracted, status, reminder_days, external_uid, sync_source_id, external_source_name)
-             VALUES (NULL, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, NULL, NULL)`,
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, NULL, NULL)`,
             [
+              parsed.data.documentId,
               req.user!.id,
               ev.title,
               ev.description,
@@ -2695,19 +3025,36 @@ async function startServer(): Promise<void> {
         eventDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
         eventTime: z.string().max(10).nullable().optional(),
         category: z.string().max(60).optional().default('Termin'),
-        documentId: z.number().int().nullable().optional(),
+        documentId: z.number().int().positive(),
         reminderDays: z.number().int().min(0).max(90).optional().default(3),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: 'Bitte gültigen Titel und Datum (JJJJ-MM-TT) angeben.' });
+        res.status(400).json({
+          error:
+            'Jeder Kalendereintrag muss mit einem Dokument verknüpft sein (Titel, Datum und Dokument sind Pflichtfelder).',
+        });
         return;
       }
       const d = parsed.data;
-      if (d.documentId !== null && d.documentId !== undefined) {
-        if (!(await canAccessDocument(db, req.user!, d.documentId, 'read'))) {
-          res.status(403).json({ error: 'Kein Lesezugriff auf das verknüpfte Dokument.' });
-          return;
+      if (!(await canAccessDocument(db, req.user!, d.documentId, 'read'))) {
+        res.status(403).json({ error: 'Kein Lesezugriff auf das verknüpfte Dokument.' });
+        return;
+      }
+      const cleanCategory = d.category.trim() || 'Termin';
+      const existingCat = await db.get<{ name: string }>(
+        'SELECT name FROM calendar_categories WHERE LOWER(name) = LOWER(?)',
+        [cleanCategory]
+      );
+      const finalCategory = existingCat?.name ?? cleanCategory;
+      if (!existingCat) {
+        try {
+          await db.run(
+            'INSERT INTO calendar_categories (name, color, description) VALUES (?, ?, ?)',
+            [finalCategory, '#0f766e', '']
+          );
+        } catch {
+          // ignore duplicate race
         }
       }
       const inserted = await db.run(
@@ -2715,13 +3062,13 @@ async function startServer(): Promise<void> {
           (document_id, owner_id, title, description, event_date, event_time, category, ai_extracted, status, reminder_days)
          VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'confirmed', ?)`,
         [
-          d.documentId ?? null,
+          d.documentId,
           req.user!.id,
           d.title.trim(),
           d.description.trim(),
           d.eventDate,
           d.eventTime || null,
-          d.category,
+          finalCategory,
           d.reminderDays,
         ]
       );
@@ -2786,7 +3133,8 @@ async function startServer(): Promise<void> {
         description: z.string().max(1500).optional(),
         eventDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
         eventTime: z.string().max(10).nullable().optional(),
-        category: z.string().max(60).optional(),
+        category: z.string().min(1).max(60).optional(),
+        documentId: z.number().int().positive().optional(),
         status: z.enum(['pending_review', 'confirmed', 'dismissed']).optional(),
       });
       const parsed = schema.safeParse(req.body);
@@ -2795,16 +3143,46 @@ async function startServer(): Promise<void> {
         return;
       }
       const d = parsed.data;
+      let nextDocumentId = current.document_id;
+      if (d.documentId !== undefined && d.documentId !== Number(current.document_id)) {
+        if (!(await canAccessDocument(db, req.user!, d.documentId, 'read'))) {
+          res.status(403).json({ error: 'Kein Lesezugriff auf das neu gewählte Dokument.' });
+          return;
+        }
+        nextDocumentId = d.documentId;
+      }
+      let nextCategory = String(current.category || 'Termin');
+      if (d.category !== undefined) {
+        const cleanCat = d.category.trim();
+        if (cleanCat) {
+          const existingCat = await db.get<{ name: string }>(
+            'SELECT name FROM calendar_categories WHERE LOWER(name) = LOWER(?)',
+            [cleanCat]
+          );
+          nextCategory = existingCat?.name ?? cleanCat;
+          if (!existingCat) {
+            try {
+              await db.run(
+                'INSERT INTO calendar_categories (name, color, description) VALUES (?, ?, ?)',
+                [nextCategory, '#0f766e', '']
+              );
+            } catch {
+              // ignore duplicate race
+            }
+          }
+        }
+      }
       await db.run(
         `UPDATE calendar_events SET
-          title = ?, description = ?, event_date = ?, event_time = ?, category = ?, status = ?
+          document_id = ?, title = ?, description = ?, event_date = ?, event_time = ?, category = ?, status = ?
          WHERE id = ?`,
         [
-          d.title ?? current.title,
-          d.description ?? current.description,
+          nextDocumentId,
+          d.title !== undefined ? d.title.trim() : current.title,
+          d.description !== undefined ? d.description.trim() : current.description,
           d.eventDate ?? current.event_date,
           d.eventTime !== undefined ? d.eventTime : current.event_time,
-          d.category ?? current.category,
+          nextCategory,
           d.status ?? current.status,
           id,
         ]
@@ -2930,74 +3308,497 @@ async function startServer(): Promise<void> {
   });
 
   // =========================================================================
-  // Taxonomy (Correspondents, Document Types, Tags)
+  // Taxonomy (Correspondents, Document Types, Tags, Calendar Categories)
   // =========================================================================
+
+  const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+  function hasTaxonomyWriteAccess(user: AuthUser, kind: string): boolean {
+    if (kind === 'calendar_categories') {
+      return hasAnyPermission(user, ['calendar.write', 'documents.manage_all']);
+    }
+    return hasAnyPermission(user, ['documents.write', 'documents.manage_all']);
+  }
 
   app.get(
     '/api/v1/taxonomy',
     requireAuth,
-    requireAnyPermission(['documents.read', 'documents.read_all', 'documents.write', 'documents.manage_all']),
+    requireAnyPermission([
+      'documents.read',
+      'documents.read_all',
+      'documents.write',
+      'documents.manage_all',
+      'calendar.read',
+      'calendar.write',
+    ]),
     async (_req, res) => {
-      const [correspondents, documentTypes, tags] = await Promise.all([
-        db.query('SELECT * FROM correspondents ORDER BY name ASC'),
-        db.query('SELECT * FROM document_types ORDER BY name ASC'),
-        db.query('SELECT * FROM tags ORDER BY name ASC'),
+      const [correspondents, documentTypes, tags, calendarCategories] = await Promise.all([
+        db.query(
+          `SELECT c.id, c.name, c.match_pattern, c.description, COUNT(d.id) AS usage_count
+           FROM correspondents c
+           LEFT JOIN documents d ON d.correspondent_id = c.id
+           GROUP BY c.id, c.name, c.match_pattern, c.description
+           ORDER BY c.name ASC`
+        ),
+        db.query(
+          `SELECT dt.id, dt.name, dt.description, COUNT(d.id) AS usage_count
+           FROM document_types dt
+           LEFT JOIN documents d ON d.document_type_id = dt.id
+           GROUP BY dt.id, dt.name, dt.description
+           ORDER BY dt.name ASC`
+        ),
+        db.query(
+          `SELECT t.id, t.name, t.color, COUNT(dt.document_id) AS usage_count
+           FROM tags t
+           LEFT JOIN document_tags dt ON dt.tag_id = t.id
+           GROUP BY t.id, t.name, t.color
+           ORDER BY t.name ASC`
+        ),
+        db.query(
+          `SELECT cc.id, cc.name, cc.color, cc.description, COUNT(ce.id) AS usage_count
+           FROM calendar_categories cc
+           LEFT JOIN calendar_events ce ON LOWER(ce.category) = LOWER(cc.name)
+           GROUP BY cc.id, cc.name, cc.color, cc.description
+           ORDER BY cc.name ASC`
+        ),
       ]);
-      res.json({ correspondents, documentTypes, tags });
+      res.json({
+        correspondents: correspondents.map((r: any) => ({ ...r, usage_count: Number(r.usage_count || 0) })),
+        documentTypes: documentTypes.map((r: any) => ({ ...r, usage_count: Number(r.usage_count || 0) })),
+        tags: tags.map((r: any) => ({ ...r, usage_count: Number(r.usage_count || 0) })),
+        calendarCategories: calendarCategories.map((r: any) => ({
+          ...r,
+          usage_count: Number(r.usage_count || 0),
+        })),
+      });
     }
   );
 
-  app.post(
-    '/api/v1/taxonomy/:kind',
-    requireAuth,
-    requirePermission('documents.write'),
-    async (req, res) => {
-      const kind = req.params.kind;
-      const schema = z.object({
-        name: z.string().min(1).max(120),
-        color: z.string().max(32).optional(),
-        description: z.string().max(300).optional(),
+  app.post('/api/v1/taxonomy/:kind', requireAuth, async (req: AuthedRequest, res) => {
+    const kind = String(req.params.kind || '');
+    if (!['correspondents', 'document_types', 'tags', 'calendar_categories'].includes(kind)) {
+      res.status(400).json({ error: 'Unbekannte Taxonomie-Kategorie.' });
+      return;
+    }
+    if (!hasTaxonomyWriteAccess(req.user!, kind)) {
+      res.status(403).json({
+        error:
+          kind === 'calendar_categories'
+            ? 'Fehlende Berechtigung zum Anlegen von Kalender-Kategorien.'
+            : 'Fehlende Berechtigung zum Anlegen von Stammdaten.',
       });
-      const parsed = schema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: 'Name erforderlich.' });
+      return;
+    }
+
+    const schema = z.object({
+      name: z.string().trim().min(1).max(kind === 'calendar_categories' ? 60 : 120),
+      color: z.string().trim().regex(HEX_COLOR_RE).optional(),
+      description: z.string().trim().max(300).optional(),
+      match_pattern: z.string().trim().max(255).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Bitte geben Sie einen gültigen Namen (und ggf. gültige Hex-Farbe) an.' });
+      return;
+    }
+
+    const cleanName = parsed.data.name;
+    const cleanColor = parsed.data.color || '#0f766e';
+    const cleanDesc = parsed.data.description || '';
+    const cleanPattern = parsed.data.match_pattern || '';
+
+    try {
+      if (kind === 'correspondents') {
+        const dup = await db.get<{ id: number }>(
+          'SELECT id FROM correspondents WHERE LOWER(name) = LOWER(?)',
+          [cleanName]
+        );
+        if (dup) {
+          res.status(409).json({ error: 'Ein Absender mit diesem Namen existiert bereits.' });
+          return;
+        }
+        const r = await db.run(
+          'INSERT INTO correspondents (name, match_pattern, description) VALUES (?, ?, ?)',
+          [cleanName, cleanPattern, cleanDesc]
+        );
+        const item = {
+          id: r.lastInsertRowid,
+          name: cleanName,
+          match_pattern: cleanPattern,
+          description: cleanDesc,
+          usage_count: 0,
+        };
+        res.status(201).json({ ...item, item });
         return;
       }
 
-      try {
-        if (kind === 'correspondents') {
-          const r = await db.run('INSERT INTO correspondents (name) VALUES (?)', [
-            parsed.data.name.trim(),
-          ]);
-          res.status(201).json({ id: r.lastInsertRowid, name: parsed.data.name.trim() });
+      if (kind === 'document_types') {
+        const dup = await db.get<{ id: number }>(
+          'SELECT id FROM document_types WHERE LOWER(name) = LOWER(?)',
+          [cleanName]
+        );
+        if (dup) {
+          res.status(409).json({ error: 'Ein Dokumenttyp mit diesem Namen existiert bereits.' });
           return;
         }
-        if (kind === 'document_types') {
-          const r = await db.run('INSERT INTO document_types (name, description) VALUES (?, ?)', [
-            parsed.data.name.trim(),
-            parsed.data.description || '',
-          ]);
-          res.status(201).json({ id: r.lastInsertRowid, name: parsed.data.name.trim() });
+        const r = await db.run('INSERT INTO document_types (name, description) VALUES (?, ?)', [
+          cleanName,
+          cleanDesc,
+        ]);
+        const item = {
+          id: r.lastInsertRowid,
+          name: cleanName,
+          description: cleanDesc,
+          usage_count: 0,
+        };
+        res.status(201).json({ ...item, item });
+        return;
+      }
+
+      if (kind === 'tags') {
+        const dup = await db.get<{ id: number }>(
+          'SELECT id FROM tags WHERE LOWER(name) = LOWER(?)',
+          [cleanName]
+        );
+        if (dup) {
+          res.status(409).json({ error: 'Ein Schlagwort mit diesem Namen existiert bereits.' });
           return;
         }
-        if (kind === 'tags') {
-          const r = await db.run('INSERT INTO tags (name, color) VALUES (?, ?)', [
-            parsed.data.name.trim(),
-            parsed.data.color || '#0f766e',
-          ]);
-          res.status(201).json({
-            id: r.lastInsertRowid,
-            name: parsed.data.name.trim(),
-            color: parsed.data.color || '#0f766e',
+        const r = await db.run('INSERT INTO tags (name, color) VALUES (?, ?)', [
+          cleanName,
+          cleanColor,
+        ]);
+        const item = {
+          id: r.lastInsertRowid,
+          name: cleanName,
+          color: cleanColor,
+          usage_count: 0,
+        };
+        res.status(201).json({ ...item, item });
+        return;
+      }
+
+      // calendar_categories
+      const dup = await db.get<{ id: number }>(
+        'SELECT id FROM calendar_categories WHERE LOWER(name) = LOWER(?)',
+        [cleanName]
+      );
+      if (dup) {
+        res.status(409).json({ error: 'Eine Kalender-Kategorie mit diesem Namen existiert bereits.' });
+        return;
+      }
+      const r = await db.run(
+        'INSERT INTO calendar_categories (name, color, description) VALUES (?, ?, ?)',
+        [cleanName, cleanColor, cleanDesc]
+      );
+      const item = {
+        id: r.lastInsertRowid,
+        name: cleanName,
+        color: cleanColor,
+        description: cleanDesc,
+        usage_count: 0,
+      };
+      res.status(201).json({ ...item, item });
+    } catch {
+      res.status(409).json({ error: 'Eintrag mit diesem Namen existiert bereits.' });
+    }
+  });
+
+  app.patch('/api/v1/taxonomy/:kind/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const kind = String(req.params.kind || '');
+    const id = Number(req.params.id);
+    if (!['correspondents', 'document_types', 'tags', 'calendar_categories'].includes(kind)) {
+      res.status(400).json({ error: 'Unbekannte Taxonomie-Kategorie.' });
+      return;
+    }
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Ungültige Eintrags-ID.' });
+      return;
+    }
+    if (!hasTaxonomyWriteAccess(req.user!, kind)) {
+      res.status(403).json({
+        error:
+          kind === 'calendar_categories'
+            ? 'Fehlende Berechtigung zum Bearbeiten von Kalender-Kategorien.'
+            : 'Fehlende Berechtigung zum Bearbeiten von Stammdaten.',
+      });
+      return;
+    }
+
+    const schema = z.object({
+      name: z.string().trim().min(1).max(kind === 'calendar_categories' ? 60 : 120).optional(),
+      color: z.string().trim().regex(HEX_COLOR_RE).optional(),
+      description: z.string().trim().max(300).optional(),
+      match_pattern: z.string().trim().max(255).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Ungültige Eingabedaten (Name oder Farbcode prüfen).' });
+      return;
+    }
+
+    const d = parsed.data;
+    try {
+      if (kind === 'correspondents') {
+        const current = await db.get<{
+          id: number;
+          name: string;
+          match_pattern: string;
+          description: string;
+        }>('SELECT id, name, match_pattern, description FROM correspondents WHERE id = ?', [id]);
+        if (!current) {
+          res.status(404).json({ error: 'Absender nicht gefunden.' });
+          return;
+        }
+        const nextName = d.name ?? current.name;
+        const dup = await db.get<{ id: number }>(
+          'SELECT id FROM correspondents WHERE LOWER(name) = LOWER(?) AND id <> ?',
+          [nextName, id]
+        );
+        if (dup) {
+          res.status(409).json({ error: 'Ein anderer Absender trägt bereits diesen Namen.' });
+          return;
+        }
+        const nextPattern = d.match_pattern !== undefined ? d.match_pattern : current.match_pattern;
+        const nextDesc = d.description !== undefined ? d.description : current.description;
+        await db.run(
+          'UPDATE correspondents SET name = ?, match_pattern = ?, description = ? WHERE id = ?',
+          [nextName, nextPattern, nextDesc, id]
+        );
+        const item = { id, name: nextName, match_pattern: nextPattern, description: nextDesc };
+        res.json({ ...item, item });
+        return;
+      }
+
+      if (kind === 'document_types') {
+        const current = await db.get<{ id: number; name: string; description: string }>(
+          'SELECT id, name, description FROM document_types WHERE id = ?',
+          [id]
+        );
+        if (!current) {
+          res.status(404).json({ error: 'Dokumenttyp nicht gefunden.' });
+          return;
+        }
+        const nextName = d.name ?? current.name;
+        const dup = await db.get<{ id: number }>(
+          'SELECT id FROM document_types WHERE LOWER(name) = LOWER(?) AND id <> ?',
+          [nextName, id]
+        );
+        if (dup) {
+          res.status(409).json({ error: 'Ein anderer Dokumenttyp trägt bereits diesen Namen.' });
+          return;
+        }
+        const nextDesc = d.description !== undefined ? d.description : current.description;
+        await db.run('UPDATE document_types SET name = ?, description = ? WHERE id = ?', [
+          nextName,
+          nextDesc,
+          id,
+        ]);
+        const item = { id, name: nextName, description: nextDesc };
+        res.json({ ...item, item });
+        return;
+      }
+
+      if (kind === 'tags') {
+        const current = await db.get<{ id: number; name: string; color: string }>(
+          'SELECT id, name, color FROM tags WHERE id = ?',
+          [id]
+        );
+        if (!current) {
+          res.status(404).json({ error: 'Schlagwort nicht gefunden.' });
+          return;
+        }
+        const nextName = d.name ?? current.name;
+        const dup = await db.get<{ id: number }>(
+          'SELECT id FROM tags WHERE LOWER(name) = LOWER(?) AND id <> ?',
+          [nextName, id]
+        );
+        if (dup) {
+          res.status(409).json({ error: 'Ein anderes Schlagwort trägt bereits diesen Namen.' });
+          return;
+        }
+        const nextColor = d.color ?? current.color;
+        await db.run('UPDATE tags SET name = ?, color = ? WHERE id = ?', [nextName, nextColor, id]);
+        const item = { id, name: nextName, color: nextColor };
+        res.json({ ...item, item });
+        return;
+      }
+
+      // calendar_categories
+      const current = await db.get<{
+        id: number;
+        name: string;
+        color: string;
+        description: string;
+      }>('SELECT id, name, color, description FROM calendar_categories WHERE id = ?', [id]);
+      if (!current) {
+        res.status(404).json({ error: 'Kalender-Kategorie nicht gefunden.' });
+        return;
+      }
+      const nextName = d.name ?? current.name;
+      const dup = await db.get<{ id: number }>(
+        'SELECT id FROM calendar_categories WHERE LOWER(name) = LOWER(?) AND id <> ?',
+        [nextName, id]
+      );
+      if (dup) {
+        res.status(409).json({ error: 'Eine andere Kalender-Kategorie trägt bereits diesen Namen.' });
+        return;
+      }
+      const nextColor = d.color ?? current.color;
+      const nextDesc = d.description !== undefined ? d.description : current.description;
+      await db.run(
+        'UPDATE calendar_categories SET name = ?, color = ?, description = ? WHERE id = ?',
+        [nextName, nextColor, nextDesc, id]
+      );
+      if (nextName !== current.name) {
+        await db.run('UPDATE calendar_events SET category = ? WHERE LOWER(category) = LOWER(?)', [
+          nextName,
+          current.name,
+        ]);
+      }
+      const item = { id, name: nextName, color: nextColor, description: nextDesc };
+      res.json({ ...item, item });
+    } catch {
+      res.status(409).json({ error: 'Name wird bereits verwendet.' });
+    }
+  });
+
+  app.delete('/api/v1/taxonomy/:kind/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const kind = String(req.params.kind || '');
+    const id = Number(req.params.id);
+    if (!['correspondents', 'document_types', 'tags', 'calendar_categories'].includes(kind)) {
+      res.status(400).json({ error: 'Unbekannte Taxonomie-Kategorie.' });
+      return;
+    }
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Ungültige Eintrags-ID.' });
+      return;
+    }
+    if (!hasTaxonomyWriteAccess(req.user!, kind)) {
+      res.status(403).json({
+        error:
+          kind === 'calendar_categories'
+            ? 'Fehlende Berechtigung zum Löschen von Kalender-Kategorien.'
+            : 'Fehlende Berechtigung zum Löschen von Stammdaten.',
+      });
+      return;
+    }
+
+    const canManageAll = hasPermission(req.user!, 'documents.manage_all');
+
+    if (kind === 'correspondents') {
+      const current = await db.get<{ id: number }>('SELECT id FROM correspondents WHERE id = ?', [id]);
+      if (!current) {
+        res.status(404).json({ error: 'Absender nicht gefunden.' });
+        return;
+      }
+      if (!canManageAll) {
+        const refs = await db.query<{ id: number }>(
+          'SELECT id FROM documents WHERE correspondent_id = ?',
+          [id]
+        );
+        for (const ref of refs) {
+          if (!(await canAccessDocument(db, req.user!, ref.id, 'write'))) {
+            res.status(403).json({
+              error: 'Dieser Absender wird noch von Dokumenten anderer Benutzer verwendet und kann nicht gelöscht werden.',
+            });
+            return;
+          }
+        }
+      }
+      await db.run('DELETE FROM correspondents WHERE id = ?', [id]);
+      res.json({ ok: true, id });
+      return;
+    }
+
+    if (kind === 'document_types') {
+      const current = await db.get<{ id: number }>('SELECT id FROM document_types WHERE id = ?', [id]);
+      if (!current) {
+        res.status(404).json({ error: 'Dokumenttyp nicht gefunden.' });
+        return;
+      }
+      if (!canManageAll) {
+        const refs = await db.query<{ id: number }>(
+          'SELECT id FROM documents WHERE document_type_id = ?',
+          [id]
+        );
+        for (const ref of refs) {
+          if (!(await canAccessDocument(db, req.user!, ref.id, 'write'))) {
+            res.status(403).json({
+              error: 'Dieser Dokumenttyp wird noch von Dokumenten anderer Benutzer verwendet und kann nicht gelöscht werden.',
+            });
+            return;
+          }
+        }
+      }
+      await db.run('DELETE FROM document_types WHERE id = ?', [id]);
+      res.json({ ok: true, id });
+      return;
+    }
+
+    if (kind === 'tags') {
+      const current = await db.get<{ id: number }>('SELECT id FROM tags WHERE id = ?', [id]);
+      if (!current) {
+        res.status(404).json({ error: 'Schlagwort nicht gefunden.' });
+        return;
+      }
+      if (!canManageAll) {
+        const refs = await db.query<{ document_id: number }>(
+          'SELECT document_id FROM document_tags WHERE tag_id = ?',
+          [id]
+        );
+        for (const ref of refs) {
+          if (!(await canAccessDocument(db, req.user!, ref.document_id, 'write'))) {
+            res.status(403).json({
+              error: 'Dieses Schlagwort wird noch von Dokumenten anderer Benutzer verwendet und kann nicht gelöscht werden.',
+            });
+            return;
+          }
+        }
+      }
+      await db.run('DELETE FROM tags WHERE id = ?', [id]);
+      res.json({ ok: true, id });
+      return;
+    }
+
+    // calendar_categories
+    const current = await db.get<{ id: number; name: string }>(
+      'SELECT id, name FROM calendar_categories WHERE id = ?',
+      [id]
+    );
+    if (!current) {
+      res.status(404).json({ error: 'Kalender-Kategorie nicht gefunden.' });
+      return;
+    }
+    const totalRow = await db.get<{ count: number }>(
+      'SELECT COUNT(*) as count FROM calendar_categories'
+    );
+    if (!totalRow || Number(totalRow.count) <= 1) {
+      res.status(400).json({ error: 'Mindestens eine Kalender-Kategorie muss bestehen bleiben.' });
+      return;
+    }
+    if (!canManageAll) {
+      const refs = await db.query<{ document_id: number | null; owner_id: number | null }>(
+        'SELECT document_id, owner_id FROM calendar_events WHERE LOWER(category) = LOWER(?)',
+        [current.name]
+      );
+      for (const ref of refs) {
+        const isOwnEvent = ref.owner_id !== null && Number(ref.owner_id) === req.user!.id;
+        const canWriteDoc =
+          ref.document_id !== null
+            ? await canAccessDocument(db, req.user!, Number(ref.document_id), 'write')
+            : false;
+        if (!isOwnEvent && !canWriteDoc) {
+          res.status(403).json({
+            error: 'Diese Kategorie wird noch von Terminen anderer Benutzer verwendet und kann nicht gelöscht werden.',
           });
           return;
         }
-        res.status(400).json({ error: 'Unbekannte Taxonomie-Kategorie.' });
-      } catch {
-        res.status(409).json({ error: 'Eintrag mit diesem Namen existiert bereits.' });
       }
     }
-  );
+    await db.run('DELETE FROM calendar_categories WHERE id = ?', [id]);
+    res.json({ ok: true, id });
+  });
 
   // =========================================================================
   // Users, Groups & Granular Permissions Administration
@@ -3527,6 +4328,10 @@ async function startServer(): Promise<void> {
         ollama_api_base_url: resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings).value,
         ollama_llm_model: resolveEffectiveAppSetting('OLLAMA_LLM_MODEL', settings).value,
         ollama_embedding_model: resolveEffectiveAppSetting('OLLAMA_EMBEDDING_MODEL', settings).value,
+        ai_context_max_tokens: ai.contextMaxTokens,
+        ai_max_output_tokens: ai.maxOutputTokens,
+        ai_embedding_max_tokens: ai.embeddingMaxTokens,
+        ai_truncate_strategy: ai.truncateStrategy,
         app_url: canManageSettings ? resolveEffectiveAppSetting('APP_URL', settings).value : '',
       },
     });
@@ -3760,6 +4565,10 @@ async function startServer(): Promise<void> {
         ollama_api_base_url: z.string().max(500).optional(),
         ollama_llm_model: z.string().min(1).max(120).optional(),
         ollama_embedding_model: z.string().min(1).max(120).optional(),
+        ai_context_max_tokens: z.coerce.number().int().min(512).max(262144).optional(),
+        ai_max_output_tokens: z.coerce.number().int().min(128).max(32768).optional(),
+        ai_embedding_max_tokens: z.coerce.number().int().min(128).max(32768).optional(),
+        ai_truncate_strategy: z.enum(['head_tail', 'head']).optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
@@ -3776,6 +4585,10 @@ async function startServer(): Promise<void> {
         ollama_api_base_url: 'OLLAMA_API_BASE_URL',
         ollama_llm_model: 'OLLAMA_LLM_MODEL',
         ollama_embedding_model: 'OLLAMA_EMBEDDING_MODEL',
+        ai_context_max_tokens: 'AI_CONTEXT_MAX_TOKENS',
+        ai_max_output_tokens: 'AI_MAX_OUTPUT_TOKENS',
+        ai_embedding_max_tokens: 'AI_EMBEDDING_MAX_TOKENS',
+        ai_truncate_strategy: 'AI_TRUNCATE_STRATEGY',
       };
       const skippedEnvLocked: string[] = [];
 

@@ -2,6 +2,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import type { DbAdapter } from '../db/adapter.ts';
 import { extractDocumentText } from './ocr.ts';
+import { generateSearchableArchivePdf } from './archivePdf.ts';
 import {
   categorizeDocumentWithAi,
   extractCalendarEventsWithAi,
@@ -186,7 +187,12 @@ async function executeSingleJob(
         `UPDATE documents SET ocr_status = 'extracted', ocr_confidence = 100, updated_at = datetime('now') WHERE id = ?`,
         [doc.id]
       );
-      return 'Direkttext bereits vorhanden.';
+      try {
+        await generateSearchableArchivePdf(db, doc.id);
+      } catch (err) {
+        console.warn(`Archiv-PDF-Erzeugung fehlgeschlagen (Dokument #${doc.id}):`, err);
+      }
+      return 'Direkttext bereits vorhanden — Archiv-PDF erzeugt.';
     }
     const resolved = path.resolve(UPLOADS_DIR, path.basename(doc.stored_filename));
     if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
@@ -202,7 +208,14 @@ async function executeSingleJob(
        WHERE id = ?`,
       [ocrOut.text, ocrOut.text ? 'extracted' : 'needs_review', ocrOut.confidence, doc.id]
     );
-    return `OCR (${ocrOut.engine}): ${ocrOut.text.length} Zeichen erkannt (${ocrOut.confidence}% Konfidenz).`;
+    let archiveNote = '';
+    try {
+      await generateSearchableArchivePdf(db, doc.id);
+      archiveNote = ' · Durchsuchbare Archiv-PDF erzeugt.';
+    } catch (err) {
+      console.warn(`Archiv-PDF-Erzeugung fehlgeschlagen (Dokument #${doc.id}):`, err);
+    }
+    return `OCR (${ocrOut.engine}): ${ocrOut.text.length} Zeichen erkannt (${ocrOut.confidence}% Konfidenz).${archiveNote}`;
   }
 
   const effectiveText = (doc.ocr_verified_text || doc.ocr_raw_text || '').trim();
@@ -224,7 +237,14 @@ async function executeSingleJob(
        WHERE id = ?`,
       [verification.verifiedText, notes, verification.confidenceScore, doc.id]
     );
-    return `KI-OCR-Prüfung abgeschlossen (${verification.confidenceScore}% Qualität).`;
+    let archiveNote = '';
+    try {
+      await generateSearchableArchivePdf(db, doc.id);
+      archiveNote = ' · Archiv-PDF mit geprüftem Textlayer aktualisiert.';
+    } catch (err) {
+      console.warn(`Archiv-PDF-Aktualisierung fehlgeschlagen (Dokument #${doc.id}):`, err);
+    }
+    return `KI-OCR-Prüfung abgeschlossen (${verification.confidenceScore}% Qualität).${archiveNote}`;
   }
 
   if (jobType === 'ai_categorize') {
@@ -293,7 +313,15 @@ async function executeSingleJob(
   }
 
   if (jobType === 'ai_calendar_extract') {
-    const events = await extractCalendarEventsWithAi(db, effectiveText, doc.title);
+    const existingCatRows = await db.query<{ name: string }>(
+      'SELECT name FROM calendar_categories ORDER BY name ASC'
+    );
+    const events = await extractCalendarEventsWithAi(
+      db,
+      effectiveText,
+      doc.title,
+      existingCatRows.map((c) => c.name)
+    );
     let inserted = 0;
     for (const ev of events) {
       const duplicate = await db.get<{ id: number }>(
@@ -301,6 +329,23 @@ async function executeSingleJob(
         [doc.id, ev.eventDate, ev.title]
       );
       if (duplicate) continue;
+
+      const cleanCategory = String(ev.category || 'Termin').trim().slice(0, 60) || 'Termin';
+      const existingCat = await db.get<{ name: string }>(
+        'SELECT name FROM calendar_categories WHERE LOWER(name) = LOWER(?)',
+        [cleanCategory]
+      );
+      let finalCategory = existingCat?.name ?? cleanCategory;
+      if (!existingCat) {
+        try {
+          await db.run(
+            'INSERT INTO calendar_categories (name, color, description) VALUES (?, ?, ?)',
+            [finalCategory, '#0f766e', '']
+          );
+        } catch {
+          // ignore race condition
+        }
+      }
 
       await db.run(
         `INSERT INTO calendar_events
@@ -313,7 +358,7 @@ async function executeSingleJob(
           ev.description,
           ev.eventDate,
           ev.eventTime || null,
-          ev.category || 'Frist',
+          finalCategory,
           Number.isFinite(ev.reminderDays) ? ev.reminderDays : 3,
         ]
       );

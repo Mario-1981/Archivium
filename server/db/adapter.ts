@@ -101,7 +101,8 @@ CREATE TABLE IF NOT EXISTS user_group_members (
 CREATE TABLE IF NOT EXISTS correspondents (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL UNIQUE,
-  match_pattern TEXT NOT NULL DEFAULT ''
+  match_pattern TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS document_types (
@@ -116,12 +117,21 @@ CREATE TABLE IF NOT EXISTS tags (
   color TEXT NOT NULL DEFAULT '#0f766e'
 );
 
+CREATE TABLE IF NOT EXISTS calendar_categories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  color TEXT NOT NULL DEFAULT '#0f766e',
+  description TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS documents (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   archive_serial_number TEXT NOT NULL UNIQUE,
   title TEXT NOT NULL,
   original_filename TEXT NOT NULL,
   stored_filename TEXT,
+  archive_filename TEXT,
+  archive_size INTEGER NOT NULL DEFAULT 0,
   mime_type TEXT NOT NULL DEFAULT 'text/plain',
   file_size INTEGER NOT NULL DEFAULT 0,
   checksum TEXT NOT NULL DEFAULT '',
@@ -381,7 +391,8 @@ CREATE TABLE IF NOT EXISTS user_group_members (
 CREATE TABLE IF NOT EXISTS correspondents (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(255) NOT NULL UNIQUE,
-  match_pattern VARCHAR(255) NOT NULL DEFAULT ''
+  match_pattern VARCHAR(255) NOT NULL DEFAULT '',
+  description VARCHAR(300) NOT NULL DEFAULT ''
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS document_types (
@@ -396,12 +407,21 @@ CREATE TABLE IF NOT EXISTS tags (
   color VARCHAR(32) NOT NULL DEFAULT '#0f766e'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS calendar_categories (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  name VARCHAR(128) NOT NULL UNIQUE,
+  color VARCHAR(32) NOT NULL DEFAULT '#0f766e',
+  description VARCHAR(300) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS documents (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   archive_serial_number VARCHAR(64) NOT NULL UNIQUE,
   title VARCHAR(512) NOT NULL,
   original_filename VARCHAR(512) NOT NULL,
   stored_filename VARCHAR(512) NULL,
+  archive_filename VARCHAR(512) NULL,
+  archive_size BIGINT NOT NULL DEFAULT 0,
   mime_type VARCHAR(128) NOT NULL DEFAULT 'text/plain',
   file_size BIGINT NOT NULL DEFAULT 0,
   checksum VARCHAR(128) NOT NULL DEFAULT '',
@@ -1168,6 +1188,38 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
         }
       }
     }
+
+    // 6. Ensure correspondents.description exists on legacy SQLite databases
+    const corrCols = await adapter.query<{ name: string }>('PRAGMA table_info(correspondents)');
+    if (corrCols.length > 0) {
+      const corrNames = new Set(corrCols.map((c) => c.name));
+      if (!corrNames.has('description')) {
+        await adapter.exec("ALTER TABLE correspondents ADD COLUMN description TEXT NOT NULL DEFAULT ''");
+      }
+    }
+
+    // 7. Ensure calendar_categories exists and contains defaults + any existing event categories
+    await adapter.exec(`
+      CREATE TABLE IF NOT EXISTS calendar_categories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        color TEXT NOT NULL DEFAULT '#0f766e',
+        description TEXT NOT NULL DEFAULT ''
+      );
+    `);
+    await seedDefaultCalendarCategories(adapter);
+
+    // 8. Ensure documents.archive_filename & archive_size exist for searchable archival PDFs
+    const docCols = await adapter.query<{ name: string }>('PRAGMA table_info(documents)');
+    if (docCols.length > 0) {
+      const docNames = new Set(docCols.map((c) => c.name));
+      if (!docNames.has('archive_filename')) {
+        await adapter.exec('ALTER TABLE documents ADD COLUMN archive_filename TEXT');
+      }
+      if (!docNames.has('archive_size')) {
+        await adapter.exec('ALTER TABLE documents ADD COLUMN archive_size INTEGER NOT NULL DEFAULT 0');
+      }
+    }
     return;
   }
 
@@ -1267,6 +1319,96 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
           can_delete = CASE WHEN access_level = 'admin' THEN 1 ELSE 0 END
       `);
     }
+  }
+
+  const corrColsMaria = await adapter.query<{ COLUMN_NAME: string }>(
+    `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'correspondents'`
+  );
+  const corrColNamesMaria = new Set(corrColsMaria.map((c) => String(c.COLUMN_NAME).toLowerCase()));
+  if (corrColNamesMaria.size > 0 && !corrColNamesMaria.has('description')) {
+    await adapter.exec(
+      "ALTER TABLE correspondents ADD COLUMN description VARCHAR(300) NOT NULL DEFAULT ''"
+    );
+  }
+
+  await adapter.exec(`
+    CREATE TABLE IF NOT EXISTS calendar_categories (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      name VARCHAR(128) NOT NULL UNIQUE,
+      color VARCHAR(32) NOT NULL DEFAULT '#0f766e',
+      description VARCHAR(300) NOT NULL DEFAULT ''
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+  await seedDefaultCalendarCategories(adapter);
+
+  const docColsMaria = await adapter.query<{ COLUMN_NAME: string }>(
+    `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'documents'`
+  );
+  const docColNamesMaria = new Set(docColsMaria.map((c) => String(c.COLUMN_NAME).toLowerCase()));
+  if (docColNamesMaria.size > 0) {
+    if (!docColNamesMaria.has('archive_filename')) {
+      await adapter.exec('ALTER TABLE documents ADD COLUMN archive_filename VARCHAR(512) NULL');
+    }
+    if (!docColNamesMaria.has('archive_size')) {
+      await adapter.exec('ALTER TABLE documents ADD COLUMN archive_size BIGINT NOT NULL DEFAULT 0');
+    }
+  }
+}
+
+const DEFAULT_CALENDAR_CATEGORIES: ReadonlyArray<{
+  name: string;
+  color: string;
+  description: string;
+}> = [
+  { name: 'Zahlungsfrist', color: '#d97706', description: 'Rechnungs- und Überweisungsfristen' },
+  { name: 'Kündigungsfrist', color: '#dc2626', description: 'Vertrags- und Kündigungsstichtage' },
+  { name: 'Behördenfrist', color: '#7c3aed', description: 'Finanzamt, Bescheide und Einspruchsfristen' },
+  { name: 'Termin', color: '#0f766e', description: 'Allgemeine dokumentbezogene Termine' },
+  { name: 'Wiedervorlage', color: '#2563eb', description: 'Erinnerungen und Prüfungs-Wiedervorlagen' },
+];
+
+async function seedDefaultCalendarCategories(adapter: DbAdapter): Promise<void> {
+  const countRow = await adapter.get<{ count: number }>(
+    'SELECT COUNT(*) as count FROM calendar_categories'
+  );
+  if (!countRow || Number(countRow.count) === 0) {
+    for (const cat of DEFAULT_CALENDAR_CATEGORIES) {
+      const existing = await adapter.get<{ id: number }>(
+        'SELECT id FROM calendar_categories WHERE LOWER(name) = LOWER(?)',
+        [cat.name]
+      );
+      if (!existing) {
+        await adapter.run(
+          'INSERT INTO calendar_categories (name, color, description) VALUES (?, ?, ?)',
+          [cat.name, cat.color, cat.description]
+        );
+      }
+    }
+  }
+
+  // Ensure any category string already used on calendar_events is represented
+  try {
+    const usedCats = await adapter.query<{ category: string }>(
+      "SELECT DISTINCT category FROM calendar_events WHERE category IS NOT NULL AND TRIM(category) <> ''"
+    );
+    for (const row of usedCats) {
+      const clean = String(row.category || '').trim().slice(0, 60);
+      if (!clean) continue;
+      const existing = await adapter.get<{ id: number }>(
+        'SELECT id FROM calendar_categories WHERE LOWER(name) = LOWER(?)',
+        [clean]
+      );
+      if (!existing) {
+        await adapter.run(
+          'INSERT INTO calendar_categories (name, color, description) VALUES (?, ?, ?)',
+          [clean, '#0f766e', '']
+        );
+      }
+    }
+  } catch {
+    // calendar_events may not exist yet on fresh bootstrap
   }
 }
 
@@ -1572,6 +1714,7 @@ export async function exportMariaDbMigrationDump(db: DbAdapter): Promise<string>
     'correspondents',
     'document_types',
     'tags',
+    'calendar_categories',
     'sso_providers',
     'documents',
     'document_tags',
@@ -1615,6 +1758,7 @@ export async function exportSqliteMigrationDump(db: DbAdapter): Promise<string> 
     'correspondents',
     'document_types',
     'tags',
+    'calendar_categories',
     'sso_providers',
     'documents',
     'document_tags',

@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { FileUp, Search, SlidersHorizontal } from 'lucide-react';
+import { Eye, FileUp, Search, SlidersHorizontal, Tags } from 'lucide-react';
 import { formatBytes, formatDateDe } from '../lib/api';
-import type { DocumentRecord, TagItem, TaxonomyItem } from '../types';
+import type { DocumentRecord, TagItem, TaxonomyItem, TaxonomyKind } from '../types';
 
 interface DocumentsViewProps {
   documents: DocumentRecord[];
@@ -12,6 +12,7 @@ interface DocumentsViewProps {
   canWrite: boolean;
   onSelectDocument: (id: number) => void;
   onOpenUpload: () => void;
+  onOpenTaxonomyManager?: (tab: TaxonomyKind) => void;
 }
 
 const OCR_LABEL: Record<string, { text: string; cls: string }> = {
@@ -30,6 +31,7 @@ export function DocumentsView({
   canWrite,
   onSelectDocument,
   onOpenUpload,
+  onOpenTaxonomyManager,
 }: DocumentsViewProps) {
   const [search, setSearch] = useState('');
   const [scopeFilter, setScopeFilter] = useState<'all' | 'own' | 'shared'>('all');
@@ -207,6 +209,18 @@ export function DocumentsView({
                 </option>
               ))}
             </select>
+
+            {canWrite && onOpenTaxonomyManager && (
+              <button
+                type="button"
+                onClick={() => onOpenTaxonomyManager('document_types')}
+                className="px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                title="Dokumenttypen, Absender und Schlagwörter anlegen oder bearbeiten"
+              >
+                <Tags className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                Stammdaten
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -223,20 +237,21 @@ export function DocumentsView({
                 <th className="py-3 px-4 font-medium whitespace-nowrap">Eigentümer</th>
                 <th className="py-3 px-4 font-medium whitespace-nowrap">OCR-Status</th>
                 <th className="py-3 px-4 font-medium text-right whitespace-nowrap">Größe</th>
+                <th className="py-3 px-4 font-medium text-right whitespace-nowrap">Aktion</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
               {loading ? (
                 Array.from({ length: 4 }).map((_, i) => (
                   <tr key={i}>
-                    <td colSpan={6} className="py-3.5 px-4">
+                    <td colSpan={7} className="py-3.5 px-4">
                       <div className="h-5 bg-slate-100 dark:bg-slate-800 rounded animate-pulse" />
                     </td>
                   </tr>
                 ))
               ) : filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-12 px-6 text-center">
+                  <td colSpan={7} className="py-12 px-6 text-center">
                     <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
                       Keine Dokumente gefunden
                     </p>
@@ -317,6 +332,20 @@ export function DocumentsView({
                       </td>
                       <td className="py-3 px-4 text-right font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap align-top">
                         {formatBytes(doc.file_size)}
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap align-top">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectDocument(doc.id);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/50 rounded-md transition-colors cursor-pointer"
+                          title="Dokumentenvorschau öffnen"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          Vorschau
+                        </button>
                       </td>
                     </tr>
                   );

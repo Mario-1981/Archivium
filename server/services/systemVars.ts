@@ -51,6 +51,10 @@ export type AppSettingEnvKey =
   | 'OLLAMA_API_BASE_URL'
   | 'OLLAMA_LLM_MODEL'
   | 'OLLAMA_EMBEDDING_MODEL'
+  | 'AI_CONTEXT_MAX_TOKENS'
+  | 'AI_MAX_OUTPUT_TOKENS'
+  | 'AI_EMBEDDING_MAX_TOKENS'
+  | 'AI_TRUNCATE_STRATEGY'
   | 'OCR_LANGUAGE';
 
 const APP_SETTING_KEY_MAP: Record<AppSettingEnvKey, { dbKey: string; defaultValue: string }> = {
@@ -61,6 +65,10 @@ const APP_SETTING_KEY_MAP: Record<AppSettingEnvKey, { dbKey: string; defaultValu
   OLLAMA_API_BASE_URL: { dbKey: 'ollama_api_base_url', defaultValue: '' },
   OLLAMA_LLM_MODEL: { dbKey: 'ollama_llm_model', defaultValue: 'llama3.2' },
   OLLAMA_EMBEDDING_MODEL: { dbKey: 'ollama_embedding_model', defaultValue: 'nomic-embed-text' },
+  AI_CONTEXT_MAX_TOKENS: { dbKey: 'ai_context_max_tokens', defaultValue: '8192' },
+  AI_MAX_OUTPUT_TOKENS: { dbKey: 'ai_max_output_tokens', defaultValue: '2048' },
+  AI_EMBEDDING_MAX_TOKENS: { dbKey: 'ai_embedding_max_tokens', defaultValue: '2048' },
+  AI_TRUNCATE_STRATEGY: { dbKey: 'ai_truncate_strategy', defaultValue: 'head_tail' },
   OCR_LANGUAGE: { dbKey: 'ocr_language', defaultValue: 'deu+eng' },
 };
 
@@ -111,6 +119,10 @@ export function getAllEnvLocks(): Record<string, boolean> {
     OLLAMA_API_BASE_URL: isEnvVarSet('OLLAMA_API_BASE_URL'),
     OLLAMA_LLM_MODEL: isEnvVarSet('OLLAMA_LLM_MODEL'),
     OLLAMA_EMBEDDING_MODEL: isEnvVarSet('OLLAMA_EMBEDDING_MODEL'),
+    AI_CONTEXT_MAX_TOKENS: isEnvVarSet('AI_CONTEXT_MAX_TOKENS'),
+    AI_MAX_OUTPUT_TOKENS: isEnvVarSet('AI_MAX_OUTPUT_TOKENS'),
+    AI_EMBEDDING_MAX_TOKENS: isEnvVarSet('AI_EMBEDDING_MAX_TOKENS'),
+    AI_TRUNCATE_STRATEGY: isEnvVarSet('AI_TRUNCATE_STRATEGY'),
     OCR_LANGUAGE: isEnvVarSet('OCR_LANGUAGE'),
     OPENAI_API_KEY: isEnvVarSet('OPENAI_API_KEY'),
     OLLAMA_API_KEY: isEnvVarSet('OLLAMA_API_KEY'),
@@ -149,6 +161,10 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
   const ollamaBase = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings);
   const ollamaLlm = resolveEffectiveAppSetting('OLLAMA_LLM_MODEL', settings);
   const ollamaEmbed = resolveEffectiveAppSetting('OLLAMA_EMBEDDING_MODEL', settings);
+  const aiContextMax = resolveEffectiveAppSetting('AI_CONTEXT_MAX_TOKENS', settings);
+  const aiMaxOutput = resolveEffectiveAppSetting('AI_MAX_OUTPUT_TOKENS', settings);
+  const aiEmbedMax = resolveEffectiveAppSetting('AI_EMBEDDING_MAX_TOKENS', settings);
+  const aiTruncateStrategy = resolveEffectiveAppSetting('AI_TRUNCATE_STRATEGY', settings);
   const ocrLang = resolveEffectiveAppSetting('OCR_LANGUAGE', settings);
 
   const envLockReason = 'Über Server-Umgebungsvariable (ENV) vorgegeben — schreibgeschützt.';
@@ -405,6 +421,70 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
       placeholder: 'nomic-embed-text',
     },
     {
+      key: 'AI_CONTEXT_MAX_TOKENS',
+      label: 'LLM-Kontextlänge (max. Token)',
+      description:
+        'Maximales Kontextfenster für LLM-Anfragen (512–262.144 Token; setzt bei Ollama auch num_ctx und begrenzt das Dokument-Eingabebudget).',
+      category: 'ai_ocr',
+      inputType: 'number',
+      value: aiContextMax.value,
+      isSet: Boolean(aiContextMax.value),
+      source: aiContextMax.source,
+      lockedByEnv: aiContextMax.lockedByEnv,
+      readOnly: aiContextMax.lockedByEnv,
+      readOnlyReason: aiContextMax.lockedByEnv ? envLockReason : null,
+      defaultValue: '8192',
+      placeholder: '8192',
+    },
+    {
+      key: 'AI_MAX_OUTPUT_TOKENS',
+      label: 'LLM max. Antwortlänge (Output-Token)',
+      description:
+        'Maximale Antwortlänge pro LLM-Aufruf (128–32.768 Token; max_tokens bzw. Ollama num_predict).',
+      category: 'ai_ocr',
+      inputType: 'number',
+      value: aiMaxOutput.value,
+      isSet: Boolean(aiMaxOutput.value),
+      source: aiMaxOutput.source,
+      lockedByEnv: aiMaxOutput.lockedByEnv,
+      readOnly: aiMaxOutput.lockedByEnv,
+      readOnlyReason: aiMaxOutput.lockedByEnv ? envLockReason : null,
+      defaultValue: '2048',
+      placeholder: '2048',
+    },
+    {
+      key: 'AI_EMBEDDING_MAX_TOKENS',
+      label: 'Embedding-Kontextlänge (max. Token)',
+      description:
+        'Maximale Eingabelänge für Vektor-Embeddings (128–32.768 Token; z. B. 512–2048 für lokale Embedding-Modelle).',
+      category: 'ai_ocr',
+      inputType: 'number',
+      value: aiEmbedMax.value,
+      isSet: Boolean(aiEmbedMax.value),
+      source: aiEmbedMax.source,
+      lockedByEnv: aiEmbedMax.lockedByEnv,
+      readOnly: aiEmbedMax.lockedByEnv,
+      readOnlyReason: aiEmbedMax.lockedByEnv ? envLockReason : null,
+      defaultValue: '2048',
+      placeholder: '2048',
+    },
+    {
+      key: 'AI_TRUNCATE_STRATEGY',
+      label: 'Kürzungsstrategie bei langen Dokumenten',
+      description:
+        'Legt fest, wie zu lange Dokumente auf das Kontextlimit gekürzt werden: head_tail (Anfang + Ende) oder head (nur Anfang).',
+      category: 'ai_ocr',
+      inputType: 'select',
+      options: ['head_tail', 'head'],
+      value: aiTruncateStrategy.value,
+      isSet: Boolean(aiTruncateStrategy.value),
+      source: aiTruncateStrategy.source,
+      lockedByEnv: aiTruncateStrategy.lockedByEnv,
+      readOnly: aiTruncateStrategy.lockedByEnv,
+      readOnlyReason: aiTruncateStrategy.lockedByEnv ? envLockReason : null,
+      defaultValue: 'head_tail',
+    },
+    {
       key: 'OCR_LANGUAGE',
       label: 'OCR-Sprachpakete (Tesseract)',
       description: 'Sprachcodes für die integrierte Texterkennung (z. B. deu+eng, deu, eng, fra).',
@@ -542,6 +622,10 @@ export async function updateSystemVariables(
     'OLLAMA_API_BASE_URL',
     'OLLAMA_LLM_MODEL',
     'OLLAMA_EMBEDDING_MODEL',
+    'AI_CONTEXT_MAX_TOKENS',
+    'AI_MAX_OUTPUT_TOKENS',
+    'AI_EMBEDDING_MAX_TOKENS',
+    'AI_TRUNCATE_STRATEGY',
     'OCR_LANGUAGE',
   ];
 
@@ -586,6 +670,42 @@ export async function updateSystemVariables(
         throw new Error('OCR_LANGUAGE muss gültige ISO-Sprachcodes enthalten (z. B. deu+eng oder deu).');
       }
       await upsertAppSetting(db, 'ocr_language', lang);
+      continue;
+    }
+
+    if (envKey === 'AI_CONTEXT_MAX_TOKENS') {
+      const n = strVal ? Number(strVal) : 8192;
+      if (!Number.isInteger(n) || n < 512 || n > 262144) {
+        throw new Error('AI_CONTEXT_MAX_TOKENS muss eine ganze Zahl zwischen 512 und 262144 sein.');
+      }
+      await upsertAppSetting(db, 'ai_context_max_tokens', String(n));
+      continue;
+    }
+
+    if (envKey === 'AI_MAX_OUTPUT_TOKENS') {
+      const n = strVal ? Number(strVal) : 2048;
+      if (!Number.isInteger(n) || n < 128 || n > 32768) {
+        throw new Error('AI_MAX_OUTPUT_TOKENS muss eine ganze Zahl zwischen 128 und 32768 sein.');
+      }
+      await upsertAppSetting(db, 'ai_max_output_tokens', String(n));
+      continue;
+    }
+
+    if (envKey === 'AI_EMBEDDING_MAX_TOKENS') {
+      const n = strVal ? Number(strVal) : 2048;
+      if (!Number.isInteger(n) || n < 128 || n > 32768) {
+        throw new Error('AI_EMBEDDING_MAX_TOKENS muss eine ganze Zahl zwischen 128 und 32768 sein.');
+      }
+      await upsertAppSetting(db, 'ai_embedding_max_tokens', String(n));
+      continue;
+    }
+
+    if (envKey === 'AI_TRUNCATE_STRATEGY') {
+      const strat = strVal || 'head_tail';
+      if (strat !== 'head_tail' && strat !== 'head') {
+        throw new Error('AI_TRUNCATE_STRATEGY erlaubt nur „head_tail“ oder „head“.');
+      }
+      await upsertAppSetting(db, 'ai_truncate_strategy', strat);
       continue;
     }
 

@@ -1,24 +1,33 @@
 import React, { useState } from 'react';
-import { FileUp, FileText, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, FileText, FileUp, Plus, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
-import type { DirectoryUser } from '../types';
+import { COLOR_SWATCHES } from './TaxonomyManagerModal';
+import type { DirectoryUser, TagItem, TaxonomyItem } from '../types';
 
 interface UploadModalProps {
   users: DirectoryUser[];
+  correspondents: TaxonomyItem[];
+  documentTypes: TaxonomyItem[];
+  tags: TagItem[];
   currentUserId: number;
   canAssign: boolean;
   aiEnabled: boolean;
   onClose: () => void;
   onUploaded: () => void;
+  onTaxonomyChanged: () => void;
 }
 
 export function UploadModal({
   users,
+  correspondents,
+  documentTypes,
+  tags,
   currentUserId,
   canAssign,
   aiEnabled,
   onClose,
   onUploaded,
+  onTaxonomyChanged,
 }: UploadModalProps) {
   const [mode, setMode] = useState<'file' | 'text'>('file');
   const [file, setFile] = useState<File | null>(null);
@@ -26,8 +35,55 @@ export function UploadModal({
   const [textContent, setTextContent] = useState('');
   const [ownerId, setOwnerId] = useState<number>(currentUserId);
   const [runAi, setRunAi] = useState(aiEnabled);
+
+  // Manual metadata assignment (works with or without AI)
+  const [showManualMeta, setShowManualMeta] = useState(!aiEnabled);
+  const [correspondentId, setCorrespondentId] = useState('');
+  const [documentTypeId, setDocumentTypeId] = useState('');
+  const [documentDate, setDocumentDate] = useState('');
+  const [selectedTagIds, setSelectedTagIds] = useState<number[]>([]);
+
+  // Inline quick-create states
+  const [quickKind, setQuickKind] = useState<'correspondents' | 'document_types' | 'tags' | null>(null);
+  const [quickName, setQuickName] = useState('');
+  const [quickColor, setQuickColor] = useState(COLOR_SWATCHES[0]);
+  const [quickBusy, setQuickBusy] = useState(false);
+
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  function toggleTag(id: number) {
+    setSelectedTagIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }
+
+  async function handleQuickCreate(kind: 'correspondents' | 'document_types' | 'tags') {
+    const trimmed = quickName.trim();
+    if (!trimmed) return;
+    setQuickBusy(true);
+    setError(null);
+    try {
+      const payload: Record<string, string> = { name: trimmed };
+      if (kind === 'tags') payload.color = quickColor;
+      const created = await apiRequest<{ id: number; name: string }>(`/api/v1/taxonomy/${kind}`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (kind === 'correspondents') {
+        setCorrespondentId(String(created.id));
+      } else if (kind === 'document_types') {
+        setDocumentTypeId(String(created.id));
+      } else {
+        setSelectedTagIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
+      }
+      setQuickName('');
+      setQuickKind(null);
+      onTaxonomyChanged();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Eintrag konnte nicht angelegt werden.');
+    } finally {
+      setQuickBusy(false);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -48,6 +104,10 @@ export function UploadModal({
       if (title.trim()) form.append('title', title.trim());
       if (canAssign) form.append('ownerId', String(ownerId));
       form.append('runAi', String(runAi));
+      if (correspondentId) form.append('correspondentId', correspondentId);
+      if (documentTypeId) form.append('documentTypeId', documentTypeId);
+      if (documentDate) form.append('documentDate', documentDate);
+      if (selectedTagIds.length > 0) form.append('tagIds', JSON.stringify(selectedTagIds));
       if (mode === 'file' && file) {
         form.append('file', file);
       } else {
@@ -74,8 +134,8 @@ export function UploadModal({
       aria-modal="true"
       aria-label="Dokument hochladen"
     >
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-xl overflow-hidden">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-xl max-h-[90vh] flex flex-col overflow-hidden">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800 shrink-0">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
             Dokument ins Archiv aufnehmen
           </h2>
@@ -89,7 +149,7 @@ export function UploadModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-5">
+        <form onSubmit={handleSubmit} className="p-6 space-y-5 overflow-y-auto flex-1 min-h-0">
           <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
             <button
               type="button"
@@ -169,7 +229,7 @@ export function UploadModal({
                 Dokumentinhalt / OCR-Rohtext
               </label>
               <textarea
-                rows={6}
+                rows={5}
                 value={textContent}
                 onChange={(e) => setTextContent(e.target.value)}
                 placeholder="Fügen Sie hier den erkannten Scan-Text, eine E-Mail oder eine Rechnung mit Datum/Fristen ein…"
@@ -177,6 +237,207 @@ export function UploadModal({
               />
             </div>
           )}
+
+          {/* Optional Manual Classification (works even without AI) */}
+          <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowManualMeta((v) => !v)}
+              className="w-full px-4 py-2.5 bg-slate-50/80 dark:bg-slate-950/50 flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+            >
+              <span>
+                Manuelle Zuordnung: Absender, Dokumenttyp &amp; Schlagwörter (optional)
+              </span>
+              {showManualMeta ? (
+                <ChevronUp className="w-4 h-4 text-slate-400" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-slate-400" />
+              )}
+            </button>
+
+            {showManualMeta && (
+              <div className="p-4 space-y-3.5 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* Absender */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs text-slate-600 dark:text-slate-400">Absender</label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuickKind((k) => (k === 'correspondents' ? null : 'correspondents'));
+                          setQuickName('');
+                        }}
+                        className="text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" /> Neu
+                      </button>
+                    </div>
+                    <select
+                      value={correspondentId}
+                      onChange={(e) => setCorrespondentId(e.target.value)}
+                      className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="">Nicht zugeordnet</option>
+                      {correspondents.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Dokumenttyp */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs text-slate-600 dark:text-slate-400">
+                        Dokumenttyp
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuickKind((k) => (k === 'document_types' ? null : 'document_types'));
+                          setQuickName('');
+                        }}
+                        className="text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" /> Neu
+                      </button>
+                    </div>
+                    <select
+                      value={documentTypeId}
+                      onChange={(e) => setDocumentTypeId(e.target.value)}
+                      className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="">Nicht zugeordnet</option>
+                      {documentTypes.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-2 space-y-1">
+                    <label className="block text-xs text-slate-600 dark:text-slate-400">
+                      Dokumentdatum (optional)
+                    </label>
+                    <input
+                      type="date"
+                      value={documentDate}
+                      onChange={(e) => setDocumentDate(e.target.value)}
+                      className="w-full sm:w-48 px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                </div>
+
+                {/* Inline Quick-Create Input */}
+                {quickKind && (
+                  <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={quickName}
+                        onChange={(e) => setQuickName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleQuickCreate(quickKind);
+                          }
+                        }}
+                        placeholder={
+                          quickKind === 'correspondents'
+                            ? 'Neuer Absender…'
+                            : quickKind === 'document_types'
+                              ? 'Neuer Dokumenttyp…'
+                              : 'Neues Schlagwort…'
+                        }
+                        className="flex-1 px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                      />
+                      <button
+                        type="button"
+                        disabled={quickBusy || !quickName.trim()}
+                        onClick={() => void handleQuickCreate(quickKind)}
+                        className="px-2.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-md cursor-pointer"
+                      >
+                        Anlegen
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setQuickKind(null)}
+                        className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                        aria-label="Abbrechen"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {quickKind === 'tags' && (
+                      <div className="flex items-center gap-1.5">
+                        {COLOR_SWATCHES.map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => setQuickColor(hex)}
+                            className={`w-4 h-4 rounded border cursor-pointer ${
+                              quickColor === hex
+                                ? 'ring-2 ring-slate-900 dark:ring-slate-100 border-white'
+                                : 'border-slate-300'
+                            }`}
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Tags */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs text-slate-600 dark:text-slate-400">
+                      Schlagwörter
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickKind((k) => (k === 'tags' ? null : 'tags'));
+                        setQuickName('');
+                      }}
+                      className="text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" /> Neues Schlagwort
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {tags.map((t) => {
+                      const active = selectedTagIds.includes(t.id);
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => toggleTag(t.id)}
+                          className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors flex items-center gap-1.5 cursor-pointer ${
+                            active
+                              ? 'bg-teal-700 text-white border-teal-700'
+                              : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:border-slate-400'
+                          }`}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-xs shrink-0"
+                            style={{ backgroundColor: active ? '#ffffff' : t.color || '#0f766e' }}
+                          />
+                          {t.name}
+                        </button>
+                      );
+                    })}
+                    {tags.length === 0 && (
+                      <span className="text-xs text-slate-400">Noch keine Schlagwörter angelegt.</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             {canAssign ? (

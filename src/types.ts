@@ -34,16 +34,33 @@ export interface UserGroup {
   created_at: string;
 }
 
+export type TaxonomyKind =
+  | 'document_types'
+  | 'correspondents'
+  | 'tags'
+  | 'calendar_categories';
+
 export interface TagItem {
   id: number;
   name: string;
   color: string;
+  usage_count?: number;
 }
 
 export interface TaxonomyItem {
   id: number;
   name: string;
   description?: string;
+  match_pattern?: string;
+  usage_count?: number;
+}
+
+export interface CalendarCategoryItem {
+  id: number;
+  name: string;
+  color: string;
+  description?: string;
+  usage_count?: number;
 }
 
 export interface DocumentPermission {
@@ -74,6 +91,8 @@ export interface DocumentRecord {
   stored_filename: string | null;
   mime_type: string;
   file_size: number;
+  archive_filename?: string | null;
+  archive_size?: number;
   checksum: string;
   owner_id: number | null;
   owner_name: string;
@@ -381,6 +400,10 @@ export interface SystemSettingsPayload {
     autoCategorize: boolean;
     autoCalendarExtract: boolean;
     autoEmbed: boolean;
+    contextMaxTokens?: number;
+    maxOutputTokens?: number;
+    embeddingMaxTokens?: number;
+    truncateStrategy?: 'head_tail' | 'head';
   };
   settings?: {
     ai_enabled: boolean;
@@ -396,6 +419,10 @@ export interface SystemSettingsPayload {
     ollama_api_base_url?: string;
     ollama_llm_model?: string;
     ollama_embedding_model?: string;
+    ai_context_max_tokens?: number;
+    ai_max_output_tokens?: number;
+    ai_embedding_max_tokens?: number;
+    ai_truncate_strategy?: 'head_tail' | 'head';
     app_url?: string;
   };
 }

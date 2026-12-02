@@ -44,12 +44,42 @@ export async function apiRequest<T = unknown>(
   return (await response.text()) as unknown as T;
 }
 
-export async function downloadAuthenticatedFile(url: string, fallbackFilename: string): Promise<void> {
+export async function fetchAuthenticatedFileBlob(url: string): Promise<{
+  blob: Blob;
+  contentType: string;
+  hasStoredFile: boolean;
+}> {
   const headers = new Headers();
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
   const res = await fetch(url, { headers });
+  if (!res.ok) {
+    let errMsg = `Vorschau konnte nicht geladen werden (${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) errMsg = data.error;
+    } catch {
+      // ignore non-json error
+    }
+    throw new Error(errMsg);
+  }
+  const contentType = (res.headers.get('content-type') || 'application/octet-stream')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  const hasStoredFile = res.headers.get('x-archivium-has-file') === '1';
+  const blob = await res.blob();
+  return { blob, contentType, hasStoredFile };
+}
+
+export async function downloadAuthenticatedFile(url: string, fallbackFilename: string): Promise<void> {
+  const headers = new Headers();
+  if (authToken) {
+    headers.set('Authorization', `Bearer ${authToken}`);
+  }
+  const sep = url.includes('?') ? '&' : '?';
+  const res = await fetch(`${url}${sep}download=1`, { headers });
   if (!res.ok) {
     throw new Error(`Download fehlgeschlagen (${res.status})`);
   }

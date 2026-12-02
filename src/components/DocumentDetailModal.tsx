@@ -1,24 +1,35 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Calendar,
   Check,
+  Copy,
   Cpu,
   Download,
+  Eye,
   FileSearch,
+  FileText,
   Lock,
+  Maximize2,
+  Minimize2,
   Plus,
   RefreshCw,
+  RotateCw,
   Save,
+  SlidersHorizontal,
   Trash2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   apiRequest,
   downloadAuthenticatedFile,
+  fetchAuthenticatedFileBlob,
   formatBytes,
   formatDateDe,
   formatDateTimeDe,
 } from '../lib/api';
+import { COLOR_SWATCHES } from './TaxonomyManagerModal';
 import type {
   AsyncJobRecord,
   CalendarEventRecord,
@@ -27,6 +38,7 @@ import type {
   DocumentRecord,
   TagItem,
   TaxonomyItem,
+  TaxonomyKind,
   UserGroup,
 } from '../types';
 
@@ -43,6 +55,7 @@ interface DocumentDetailModalProps {
   aiEnabled: boolean;
   onClose: () => void;
   onUpdated: () => void;
+  onOpenTaxonomyManager?: (tab: TaxonomyKind) => void;
 }
 
 const JOB_LABELS: Record<string, string> = {
@@ -60,6 +73,12 @@ const OCR_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
   needs_review: { label: 'Prüfung erforderlich', cls: 'text-red-700 dark:text-red-400' },
 };
 
+function buildArchiveDownloadName(originalFilename: string, asn: string): string {
+  const cleaned = (originalFilename || asn || 'dokument').trim();
+  const base = cleaned.replace(/\.[^/.]+$/, '') || asn || 'dokument';
+  return `${base}-archiv-ocr.pdf`;
+}
+
 export function DocumentDetailModal({
   documentId,
   users,
@@ -73,8 +92,10 @@ export function DocumentDetailModal({
   aiEnabled,
   onClose,
   onUpdated,
+  onOpenTaxonomyManager,
 }: DocumentDetailModalProps) {
-  const [tab, setTab] = useState<'meta' | 'ocr' | 'acl' | 'history'>('meta');
+  const [tab, setTab] = useState<'preview' | 'meta' | 'ocr' | 'acl' | 'history'>('preview');
+  const [fullscreen, setFullscreen] = useState(false);
   const [doc, setDoc] = useState<DocumentRecord | null>(null);
   const [jobs, setJobs] = useState<AsyncJobRecord[]>([]);
   const [events, setEvents] = useState<CalendarEventRecord[]>([]);
@@ -82,6 +103,21 @@ export function DocumentDetailModal({
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Document preview & download state
+  const [previewVariant, setPreviewVariant] = useState<'original' | 'archive'>('original');
+  const [downloadingVariant, setDownloadingVariant] = useState<'original' | 'archive' | null>(null);
+  const [rebuildingArchive, setRebuildingArchive] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewMime, setPreviewMime] = useState<string>('');
+  const [previewHasFile, setPreviewHasFile] = useState<boolean>(false);
+  const [previewText, setPreviewText] = useState<string>('');
+  const [previewZoom, setPreviewZoom] = useState<number>(100);
+  const [previewRotation, setPreviewRotation] = useState<number>(0);
+  const [previewMono, setPreviewMono] = useState<boolean>(false);
+  const [copiedPreviewText, setCopiedPreviewText] = useState<boolean>(false);
 
   // Editable fields
   const [title, setTitle] = useState('');
@@ -92,6 +128,14 @@ export function DocumentDetailModal({
   const [selectedTagIds, setSelectedTagIds] = useState<number[]>([]);
   const [verifiedText, setVerifiedText] = useState('');
 
+  // Inline quick-create taxonomy state
+  const [quickKind, setQuickKind] = useState<'correspondents' | 'document_types' | 'tags' | null>(
+    null
+  );
+  const [quickName, setQuickName] = useState('');
+  const [quickColor, setQuickColor] = useState(COLOR_SWATCHES[0]);
+  const [quickBusy, setQuickBusy] = useState(false);
+
   // ACL editor
   const [ownerId, setOwnerId] = useState<string>('');
   const [aclList, setAclList] = useState<DocumentPermission[]>([]);
@@ -100,6 +144,41 @@ export function DocumentDetailModal({
   const [newCanRead, setNewCanRead] = useState<boolean>(true);
   const [newCanWrite, setNewCanWrite] = useState<boolean>(false);
   const [newCanDelete, setNewCanDelete] = useState<boolean>(false);
+
+  async function handleQuickCreateTaxonomy(
+    kind: 'correspondents' | 'document_types' | 'tags'
+  ) {
+    const trimmed = quickName.trim();
+    if (!trimmed) return;
+    setQuickBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const payload: Record<string, string> = { name: trimmed };
+      if (kind === 'tags') payload.color = quickColor;
+      const created = await apiRequest<{ id: number; name: string }>(`/api/v1/taxonomy/${kind}`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (kind === 'correspondents') {
+        setCorrespondentId(String(created.id));
+        setFeedback(`Absender „${created.name}“ angelegt und ausgewählt (bitte Änderungen speichern).`);
+      } else if (kind === 'document_types') {
+        setDocumentTypeId(String(created.id));
+        setFeedback(`Dokumenttyp „${created.name}“ angelegt und ausgewählt (bitte Änderungen speichern).`);
+      } else {
+        setSelectedTagIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
+        setFeedback(`Schlagwort „${created.name}“ angelegt und aktiviert (bitte Änderungen speichern).`);
+      }
+      setQuickName('');
+      setQuickKind(null);
+      onUpdated();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Eintrag konnte nicht angelegt werden.');
+    } finally {
+      setQuickBusy(false);
+    }
+  }
 
   async function loadDetail() {
     setLoading(true);
@@ -130,8 +209,94 @@ export function DocumentDetailModal({
   }
 
   useEffect(() => {
+    setPreviewVariant('original');
     void loadDetail();
   }, [documentId]);
+
+  const loadPreview = useCallback(
+    async (
+      docIdToLoad: number,
+      canLoadFile: boolean,
+      fallbackText: string,
+      variant: 'original' | 'archive' = 'original'
+    ) => {
+      if (!canLoadFile) {
+        setPreviewUrl(null);
+        setPreviewText('');
+        setPreviewMime('');
+        setPreviewHasFile(false);
+        setPreviewError('Keine Berechtigung zum Abrufen dieser Datei.');
+        return;
+      }
+
+      setPreviewLoading(true);
+      setPreviewError(null);
+      setPreviewZoom(100);
+      setPreviewRotation(0);
+
+      let createdObjectUrl: string | null = null;
+      try {
+        const suffix = variant === 'archive' ? '?variant=archive' : '';
+        const { blob, contentType, hasStoredFile } = await fetchAuthenticatedFileBlob(
+          `/api/v1/documents/${docIdToLoad}/file${suffix}`
+        );
+        setPreviewMime(contentType);
+        setPreviewHasFile(hasStoredFile);
+
+        const isTextual =
+          variant !== 'archive' &&
+          (contentType.startsWith('text/') ||
+            contentType === 'application/json' ||
+            !hasStoredFile);
+
+        if (isTextual) {
+          const textVal = await blob.text();
+          setPreviewText(textVal || fallbackText || '');
+          setPreviewUrl((prev) => {
+            if (prev) URL.revokeObjectURL(prev);
+            return null;
+          });
+        } else {
+          createdObjectUrl = URL.createObjectURL(blob);
+          setPreviewText('');
+          setPreviewUrl((prev) => {
+            if (prev) URL.revokeObjectURL(prev);
+            return createdObjectUrl;
+          });
+        }
+      } catch (err: unknown) {
+        if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
+        setPreviewError(
+          err instanceof Error ? err.message : 'Dokumentenvorschau konnte nicht geladen werden.'
+        );
+      } finally {
+        setPreviewLoading(false);
+      }
+    },
+    []
+  );
+
+  // Load authenticated file preview whenever the document or selected variant changes
+  useEffect(() => {
+    if (!doc) return;
+    const canDownloadNow = doc.access?.canDownload ?? true;
+    const fallbackText = doc.ocr_verified_text || doc.ocr_raw_text || '';
+    void loadPreview(doc.id, canDownloadNow, fallbackText, previewVariant);
+  }, [
+    doc?.id,
+    doc?.stored_filename,
+    doc?.archive_filename,
+    doc?.access?.canDownload,
+    previewVariant,
+    loadPreview,
+  ]);
+
+  // Revoke object URL on unmount
+  useEffect(() => {
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
 
   // Auto-refresh while document has active queued/running jobs
   useEffect(() => {
@@ -170,6 +335,51 @@ export function DocumentDetailModal({
     }
   }
 
+  async function handleDownload(variant: 'original' | 'archive') {
+    if (!doc) return;
+    setDownloadingVariant(variant);
+    setError(null);
+    try {
+      const url =
+        variant === 'archive'
+          ? `/api/v1/documents/${doc.id}/file?variant=archive`
+          : `/api/v1/documents/${doc.id}/file`;
+      const filename =
+        variant === 'archive'
+          ? buildArchiveDownloadName(doc.original_filename, doc.archive_serial_number)
+          : doc.original_filename;
+      await downloadAuthenticatedFile(url, filename);
+      if (variant === 'archive' && !doc.archive_filename) {
+        void loadDetail();
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Download fehlgeschlagen.');
+    } finally {
+      setDownloadingVariant(null);
+    }
+  }
+
+  async function handleRebuildArchivePdf() {
+    if (!doc) return;
+    setRebuildingArchive(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/v1/documents/${doc.id}/archive-pdf`, {
+        method: 'POST',
+      });
+      setFeedback('Durchsuchbares Archiv-PDF (OCR) wurde neu erzeugt.');
+      await loadDetail();
+      onUpdated();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Archiv-PDF konnte nicht erzeugt werden.'
+      );
+    } finally {
+      setRebuildingArchive(false);
+    }
+  }
+
   async function handleSaveOcr() {
     if (!doc) return;
     setSaving(true);
@@ -183,7 +393,7 @@ export function DocumentDetailModal({
           ocrStatus: 'ai_verified',
         }),
       });
-      setFeedback('Geprüfter OCR-Text übernommen.');
+      setFeedback('Geprüfter OCR-Text übernommen und Archiv-PDF (OCR) aktualisiert.');
       await loadDetail();
       onUpdated();
     } catch (err: unknown) {
@@ -322,7 +532,11 @@ export function DocumentDetailModal({
       aria-modal="true"
       aria-label="Dokumentdetails"
     >
-      <div className="bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 w-full max-w-4xl h-full flex flex-col">
+      <div
+        className={`bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 w-full h-full flex flex-col transition-all ${
+          fullscreen ? 'max-w-none' : 'max-w-5xl'
+        }`}
+      >
         {/* Header */}
         <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 shrink-0">
           <div className="min-w-0">
@@ -350,22 +564,44 @@ export function DocumentDetailModal({
             )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
             {doc && effectiveCanDownload && (
-              <button
-                type="button"
-                onClick={() =>
-                  void downloadAuthenticatedFile(
-                    `/api/v1/documents/${doc.id}/file`,
-                    doc.original_filename
-                  )
-                }
-                className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Datei
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={downloadingVariant !== null}
+                  onClick={() => void handleDownload('original')}
+                  title={`Unveränderte Originaldatei herunterladen (${doc.original_filename})`}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  {downloadingVariant === 'original' ? 'Lädt…' : 'Original'}
+                </button>
+                <button
+                  type="button"
+                  disabled={downloadingVariant !== null}
+                  onClick={() => void handleDownload('archive')}
+                  title={
+                    doc.archive_size
+                      ? `Durchsuchbares Archiv-PDF mit eingebetteter OCR-Textebene herunterladen (${formatBytes(doc.archive_size)})`
+                      : 'Durchsuchbares Archiv-PDF mit eingebetteter OCR-Textebene erzeugen & herunterladen'
+                  }
+                  className="px-3 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-800 rounded-lg hover:bg-teal-100 dark:hover:bg-teal-900/50 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <FileSearch className="w-3.5 h-3.5" />
+                  {downloadingVariant === 'archive' ? 'Erzeugt PDF…' : 'Archiv-PDF (OCR)'}
+                </button>
+              </>
             )}
+            <button
+              type="button"
+              onClick={() => setFullscreen((v) => !v)}
+              className="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg cursor-pointer"
+              aria-label={fullscreen ? 'Normale Ansicht' : 'Vollbild'}
+              title={fullscreen ? 'Normale Ansicht' : 'Vollbild'}
+            >
+              {fullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+            </button>
             <button
               type="button"
               onClick={onClose}
@@ -382,6 +618,7 @@ export function DocumentDetailModal({
           <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
             {(
               [
+                ['preview', 'Vorschau'],
                 ['meta', 'Metadaten & KI'],
                 ['ocr', 'OCR-Prüfung'],
                 ['acl', 'Zugriffsrechte'],
@@ -392,12 +629,13 @@ export function DocumentDetailModal({
                 key={key}
                 type="button"
                 onClick={() => setTab(key)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
                   tab === key
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
+                {key === 'preview' && <Eye className="w-3.5 h-3.5" />}
                 {label}
               </button>
             ))}
@@ -433,6 +671,269 @@ export function DocumentDetailModal({
             <div className="space-y-4">
               <div className="h-10 bg-slate-100 dark:bg-slate-800 rounded-lg animate-pulse" />
               <div className="h-32 bg-slate-100 dark:bg-slate-800 rounded-lg animate-pulse" />
+            </div>
+          ) : tab === 'preview' ? (
+            <div className="space-y-4">
+              {/* Preview Toolbar */}
+              <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-xs">
+                <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
+                  <div className="inline-flex items-center p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded-md shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewVariant('original')}
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                        previewVariant === 'original'
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      Original
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewVariant('archive')}
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                        previewVariant === 'archive'
+                          ? 'bg-white dark:bg-slate-900 text-teal-800 dark:text-teal-300 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      Archiv-PDF (OCR)
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <FileText className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
+                    <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {previewVariant === 'archive'
+                        ? buildArchiveDownloadName(doc.original_filename, doc.archive_serial_number)
+                        : doc.original_filename}
+                    </span>
+                    <span className="text-slate-400" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+                      {previewVariant === 'archive'
+                        ? 'application/pdf · OCR-Textebene'
+                        : previewHasFile
+                          ? previewMime || doc.mime_type
+                          : 'Archivtext-Vorschau'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {(previewMime.startsWith('image/') ||
+                    previewMime.startsWith('text/') ||
+                    previewMime === 'application/json' ||
+                    !previewHasFile) && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewZoom((z) => Math.max(60, z - 15))}
+                        className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                        title="Verkleinern"
+                        aria-label="Verkleinern"
+                      >
+                        <ZoomOut className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreviewZoom(100);
+                          setPreviewRotation(0);
+                        }}
+                        className="px-2 py-1 font-mono text-[11px] tabular-nums text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                        title="Zurücksetzen"
+                      >
+                        {previewZoom}%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewZoom((z) => Math.min(220, z + 15))}
+                        className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                        title="Vergrößern"
+                        aria-label="Vergrößern"
+                      >
+                        <ZoomIn className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  )}
+
+                  {previewMime.startsWith('image/') && previewHasFile && (
+                    <button
+                      type="button"
+                      onClick={() => setPreviewRotation((r) => (r + 90) % 360)}
+                      className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                      title="Um 90° drehen"
+                      aria-label="Um 90° drehen"
+                    >
+                      <RotateCw className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+
+                  {(!previewHasFile ||
+                    previewMime.startsWith('text/') ||
+                    previewMime === 'application/json') && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewMono((m) => !m)}
+                        className={`px-2 py-1 text-[11px] rounded-md border transition-colors cursor-pointer ${
+                          previewMono
+                            ? 'bg-teal-700 text-white border-teal-700'
+                            : 'text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-200/60 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        Monospace
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(
+                              previewText || doc.ocr_verified_text || doc.ocr_raw_text || ''
+                            );
+                            setCopiedPreviewText(true);
+                            setTimeout(() => setCopiedPreviewText(false), 2000);
+                          } catch {
+                            // ignore clipboard error
+                          }
+                        }}
+                        className="px-2 py-1 text-[11px] text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-200/60 dark:hover:bg-slate-800 rounded-md flex items-center gap-1 cursor-pointer"
+                      >
+                        {copiedPreviewText ? (
+                          <Check className="w-3 h-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        {copiedPreviewText ? 'Kopiert' : 'Text kopieren'}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {previewLoading ? (
+                <div className="h-[60vh] bg-slate-100 dark:bg-slate-800/60 rounded-xl animate-pulse flex items-center justify-center text-xs text-slate-500">
+                  Dokumentenvorschau wird geladen…
+                </div>
+              ) : previewError ? (
+                <div className="p-6 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-sm text-red-700 dark:text-red-300 space-y-3">
+                  <p>{previewError}</p>
+                  {effectiveCanDownload && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void loadPreview(
+                          doc.id,
+                          effectiveCanDownload,
+                          doc.ocr_verified_text || doc.ocr_raw_text || '',
+                          previewVariant
+                        )
+                      }
+                      className="px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                    >
+                      Vorschau neu laden
+                    </button>
+                  )}
+                </div>
+              ) : previewHasFile && previewMime === 'application/pdf' && previewUrl ? (
+                <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950">
+                  <iframe
+                    src={previewUrl}
+                    title={`PDF-Vorschau: ${doc.title}`}
+                    className={`w-full border-0 ${fullscreen ? 'h-[78vh]' : 'h-[68vh]'}`}
+                  />
+                </div>
+              ) : previewHasFile && previewMime.startsWith('image/') && previewUrl ? (
+                <div
+                  className={`rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 overflow-auto flex items-center justify-center p-6 ${
+                    fullscreen ? 'min-h-[76vh]' : 'min-h-[60vh] max-h-[70vh]'
+                  }`}
+                >
+                  <img
+                    src={previewUrl}
+                    alt={doc.title}
+                    style={{
+                      transform: `scale(${previewZoom / 100}) rotate(${previewRotation}deg)`,
+                      transformOrigin: 'center center',
+                    }}
+                    className="max-w-full max-h-[62vh] object-contain rounded shadow-sm transition-transform duration-150"
+                  />
+                </div>
+              ) : !previewHasFile ||
+                previewMime.startsWith('text/') ||
+                previewMime === 'application/json' ? (
+                <div className="space-y-3">
+                  {!previewHasFile && (
+                    <div className="px-3.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
+                      Für diesen Archiveintrag liegt keine hochgeladene Originaldatei (PDF/Bild) vor — angezeigt wird der archivierte Dokumentinhalt.
+                    </div>
+                  )}
+                  <div className="bg-slate-100/80 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-6 overflow-auto max-h-[68vh]">
+                    <article className="max-w-3xl mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 sm:p-8 shadow-xs space-y-5">
+                      <header className="pb-4 border-b border-slate-200 dark:border-slate-800 space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                          <span>{doc.archive_serial_number}</span>
+                          <span>{formatDateDe(doc.document_date || doc.created_at)}</span>
+                        </div>
+                        <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                          {doc.title}
+                        </h3>
+                        {(doc.correspondent_name || doc.document_type_name) && (
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            {[doc.document_type_name, doc.correspondent_name]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </p>
+                        )}
+                      </header>
+                      <pre
+                        style={{ fontSize: `${Math.round((14 * previewZoom) / 100)}px` }}
+                        className={`whitespace-pre-wrap break-words leading-relaxed text-slate-800 dark:text-slate-200 ${
+                          previewMono ? 'font-mono' : 'font-sans'
+                        }`}
+                      >
+                        {previewText ||
+                          doc.ocr_verified_text ||
+                          doc.ocr_raw_text ||
+                          'Kein Dokumenttext vorhanden.'}
+                      </pre>
+                    </article>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-10 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-center space-y-3">
+                  <FileText className="w-8 h-8 text-slate-400 mx-auto" />
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                    Direkte Vorschau für diesen Dateityp nicht verfügbar
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Dateityp: {previewMime || doc.mime_type} · {formatBytes(doc.file_size)}
+                  </p>
+                  {effectiveCanDownload && (
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleDownload('original')}
+                        className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Originaldatei herunterladen
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDownload('archive')}
+                        className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <FileSearch className="w-3.5 h-3.5" />
+                        Archiv-PDF (OCR) herunterladen
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ) : tab === 'meta' ? (
             <div className="space-y-6">
@@ -496,9 +997,39 @@ export function DocumentDetailModal({
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Korrespondent / Absender
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Korrespondent / Absender
+                    </label>
+                    {effectiveCanWrite && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuickKind((k) =>
+                              k === 'correspondents' ? null : 'correspondents'
+                            );
+                            setQuickName('');
+                          }}
+                          className="text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          Neu
+                        </button>
+                        {onOpenTaxonomyManager && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenTaxonomyManager('correspondents')}
+                            className="text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 flex items-center gap-0.5 cursor-pointer"
+                            title="Absender bearbeiten oder löschen"
+                          >
+                            <SlidersHorizontal className="w-3 h-3" />
+                            Verwalten
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                   <select
                     disabled={!effectiveCanWrite}
                     value={correspondentId}
@@ -512,12 +1043,75 @@ export function DocumentDetailModal({
                       </option>
                     ))}
                   </select>
+                  {effectiveCanWrite && quickKind === 'correspondents' && (
+                    <div className="flex items-center gap-1.5 pt-1">
+                      <input
+                        type="text"
+                        value={quickName}
+                        onChange={(e) => setQuickName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleQuickCreateTaxonomy('correspondents');
+                          }
+                        }}
+                        placeholder="Neuer Absender…"
+                        className="flex-1 px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                      />
+                      <button
+                        type="button"
+                        disabled={quickBusy || !quickName.trim()}
+                        onClick={() => void handleQuickCreateTaxonomy('correspondents')}
+                        className="px-2.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-md cursor-pointer"
+                      >
+                        Anlegen
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setQuickKind(null)}
+                        className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                        aria-label="Abbrechen"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Dokumenttyp
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Dokumenttyp
+                    </label>
+                    {effectiveCanWrite && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuickKind((k) =>
+                              k === 'document_types' ? null : 'document_types'
+                            );
+                            setQuickName('');
+                          }}
+                          className="text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          Neu
+                        </button>
+                        {onOpenTaxonomyManager && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenTaxonomyManager('document_types')}
+                            className="text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 flex items-center gap-0.5 cursor-pointer"
+                            title="Dokumenttypen bearbeiten oder löschen"
+                          >
+                            <SlidersHorizontal className="w-3 h-3" />
+                            Verwalten
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                   <select
                     disabled={!effectiveCanWrite}
                     value={documentTypeId}
@@ -531,6 +1125,39 @@ export function DocumentDetailModal({
                       </option>
                     ))}
                   </select>
+                  {effectiveCanWrite && quickKind === 'document_types' && (
+                    <div className="flex items-center gap-1.5 pt-1">
+                      <input
+                        type="text"
+                        value={quickName}
+                        onChange={(e) => setQuickName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleQuickCreateTaxonomy('document_types');
+                          }
+                        }}
+                        placeholder="Neuer Dokumenttyp…"
+                        className="flex-1 px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                      />
+                      <button
+                        type="button"
+                        disabled={quickBusy || !quickName.trim()}
+                        onClick={() => void handleQuickCreateTaxonomy('document_types')}
+                        className="px-2.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-md cursor-pointer"
+                      >
+                        Anlegen
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setQuickKind(null)}
+                        className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                        aria-label="Abbrechen"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div className="space-y-1.5">
@@ -555,10 +1182,38 @@ export function DocumentDetailModal({
                   </div>
                 </div>
 
-                <div className="sm:col-span-2 space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Schlagwörter
-                  </label>
+                <div className="sm:col-span-2 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Schlagwörter
+                    </label>
+                    {effectiveCanWrite && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuickKind((k) => (k === 'tags' ? null : 'tags'));
+                            setQuickName('');
+                          }}
+                          className="text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          Neues Schlagwort
+                        </button>
+                        {onOpenTaxonomyManager && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenTaxonomyManager('tags')}
+                            className="text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 flex items-center gap-0.5 cursor-pointer"
+                            title="Schlagwörter bearbeiten oder löschen"
+                          >
+                            <SlidersHorizontal className="w-3 h-3" />
+                            Verwalten
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                   <div className="flex flex-wrap gap-2">
                     {tags.map((t) => {
                       const active = selectedTagIds.includes(t.id);
@@ -568,17 +1223,71 @@ export function DocumentDetailModal({
                           type="button"
                           disabled={!effectiveCanWrite}
                           onClick={() => toggleTag(t.id)}
-                          className={`px-3 py-1 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                          className={`px-3 py-1 text-xs font-medium rounded-md border transition-colors flex items-center gap-1.5 cursor-pointer ${
                             active
                               ? 'bg-teal-700 text-white border-teal-700'
                               : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:border-slate-400'
                           }`}
                         >
+                          <span
+                            className="w-2 h-2 rounded-xs shrink-0"
+                            style={{ backgroundColor: active ? '#ffffff' : t.color || '#0f766e' }}
+                          />
                           {t.name}
                         </button>
                       );
                     })}
                   </div>
+                  {effectiveCanWrite && quickKind === 'tags' && (
+                    <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={quickName}
+                          onChange={(e) => setQuickName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleQuickCreateTaxonomy('tags');
+                            }
+                          }}
+                          placeholder="Neues Schlagwort…"
+                          className="flex-1 px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                        />
+                        <button
+                          type="button"
+                          disabled={quickBusy || !quickName.trim()}
+                          onClick={() => void handleQuickCreateTaxonomy('tags')}
+                          className="px-2.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-md cursor-pointer"
+                        >
+                          Anlegen
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setQuickKind(null)}
+                          className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                          aria-label="Abbrechen"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {COLOR_SWATCHES.map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => setQuickColor(hex)}
+                            className={`w-4 h-4 rounded border cursor-pointer ${
+                              quickColor === hex
+                                ? 'ring-2 ring-slate-900 dark:ring-slate-100 border-white'
+                                : 'border-slate-300'
+                            }`}
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="sm:col-span-2 space-y-1.5">
@@ -631,18 +1340,34 @@ export function DocumentDetailModal({
                     Prüfprotokoll: {doc.ocr_verification_notes || 'Noch keine KI-Prüfung durchgeführt.'}
                   </p>
                   <p className="font-mono tabular-nums">
-                    Status: {ocrMeta?.label} · Konfidenz: {doc.ocr_confidence} %
+                    Status: {ocrMeta?.label} · Konfidenz: {doc.ocr_confidence} % · Archiv-PDF (OCR):{' '}
+                    {doc.archive_filename && doc.archive_size
+                      ? `bereit (${formatBytes(doc.archive_size)})`
+                      : 'wird beim Download erzeugt'}
                   </p>
                 </div>
-                {effectiveCanWrite && aiEnabled && (
-                  <button
-                    type="button"
-                    onClick={() => void handleTriggerJobs(['ai_ocr_verify'])}
-                    className="px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    KI-OCR-Prüfung jetzt starten
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {effectiveCanWrite && (
+                    <button
+                      type="button"
+                      disabled={rebuildingArchive}
+                      onClick={() => void handleRebuildArchivePdf()}
+                      className="px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <FileSearch className="w-3.5 h-3.5" />
+                      {rebuildingArchive ? 'Erzeugt PDF…' : 'Archiv-PDF (OCR) neu erzeugen'}
+                    </button>
+                  )}
+                  {effectiveCanWrite && aiEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => void handleTriggerJobs(['ai_ocr_verify'])}
+                      className="px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      KI-OCR-Prüfung jetzt starten
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -673,7 +1398,10 @@ export function DocumentDetailModal({
               </div>
 
               {effectiveCanWrite && (
-                <div className="flex justify-end">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Beim Speichern wird das durchsuchbare Archiv-PDF automatisch mit der aktuellen OCR-Textebene aktualisiert. Die Originaldatei bleibt unverändert.
+                  </p>
                   <button
                     type="button"
                     onClick={() => void handleSaveOcr()}
