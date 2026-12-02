@@ -1,13 +1,56 @@
 import fs from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { createWorker } from 'tesseract.js';
-
-const require = createRequire(import.meta.url);
 
 export interface OcrExtractionOutput {
   text: string;
   engine: string;
   confidence: number;
+}
+
+interface PdfParseV2Result {
+  text?: string;
+  pages?: Array<{ num?: number; text?: string }>;
+}
+
+interface PdfParseV2Instance {
+  getText(): Promise<PdfParseV2Result>;
+  destroy(): Promise<void>;
+}
+
+interface PdfParseModuleShape {
+  PDFParse?: new (options: { data: Uint8Array | Buffer }) => PdfParseV2Instance;
+  default?: ((data: Buffer) => Promise<{ text?: string }>) | { PDFParse?: PdfParseModuleShape['PDFParse'] };
+}
+
+async function extractPdfTextWithPdfParse(buffer: Buffer): Promise<string> {
+  const mod = (await import('pdf-parse')) as unknown as PdfParseModuleShape;
+  const PDFParseCtor =
+    mod.PDFParse ??
+    (typeof mod.default === 'object' && mod.default !== null ? mod.default.PDFParse : undefined);
+
+  if (typeof PDFParseCtor === 'function') {
+    const parser = new PDFParseCtor({ data: new Uint8Array(buffer) });
+    try {
+      const parsed = await parser.getText();
+      if (Array.isArray(parsed.pages) && parsed.pages.length > 0) {
+        return parsed.pages
+          .map((page) => (page.text || '').trim())
+          .filter(Boolean)
+          .join('\n\n')
+          .trim();
+      }
+      return (parsed.text || '').replace(/--\s*\d+\s+of\s+\d+\s*--/gi, '').trim();
+    } finally {
+      await parser.destroy().catch(() => {});
+    }
+  }
+
+  if (typeof mod.default === 'function') {
+    const parsed = await mod.default(buffer);
+    return (parsed?.text || '').trim();
+  }
+
+  throw new Error('Unsupported pdf-parse module export');
 }
 
 export async function extractDocumentText(
@@ -31,9 +74,7 @@ export async function extractDocumentText(
 
   if (mimeType === 'application/pdf') {
     try {
-      const pdfParse = require('pdf-parse') as (data: Buffer) => Promise<{ text: string }>;
-      const parsed = await pdfParse(buffer);
-      const text = (parsed.text || '').trim();
+      const text = await extractPdfTextWithPdfParse(buffer);
       if (text.length >= 20) {
         return {
           text,

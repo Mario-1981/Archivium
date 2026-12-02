@@ -8,6 +8,7 @@ import {
   Mail,
   Menu,
   Moon,
+  ScanLine,
   Search,
   Settings,
   Shield,
@@ -28,6 +29,9 @@ import { UserSettingsView } from './components/UserSettingsView';
 import { UploadModal } from './components/UploadModal';
 import { DocumentDetailModal } from './components/DocumentDetailModal';
 import { TaxonomyManagerModal } from './components/TaxonomyManagerModal';
+import { DocumentScannerModal } from './components/DocumentScannerModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import {
   type AsyncJobRecord,
   type AuthUser,
@@ -101,11 +105,29 @@ export default function App() {
 
   // Modals
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [pendingScan, setPendingScan] = useState<{
+    file: File;
+    suggestedTitle: string | null;
+  } | null>(null);
   const [selectedDocumentId, setSelectedDocumentId] = useState<number | null>(null);
   const [taxonomyModalTab, setTaxonomyModalTab] = useState<TaxonomyKind | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
+    const color = darkMode ? '#020617' : '#f8fafc';
+    document.querySelectorAll('meta[name="theme-color"]').forEach((meta) => {
+      if (!meta.getAttribute('media')) {
+        meta.setAttribute('content', color);
+      }
+    });
+    let dynamicMeta = document.querySelector('meta[name="theme-color"]:not([media])');
+    if (!dynamicMeta) {
+      dynamicMeta = document.createElement('meta');
+      dynamicMeta.setAttribute('name', 'theme-color');
+      document.head.appendChild(dynamicMeta);
+    }
+    dynamicMeta.setAttribute('content', color);
   }, [darkMode]);
 
   const loadAuthStatus = useCallback(async () => {
@@ -354,14 +376,20 @@ export default function App() {
 
   if (!user) {
     return (
-      <AuthScreen
-        needsSetup={needsSetup}
-        dbDriver={dbDriver}
-        initialDbStatus={initialDbStatus}
-        hasPasskeys={hasPasskeys}
-        ssoProviders={ssoLoginProviders}
-        onAuthenticated={handleAuthenticated}
-      />
+      <>
+        <AuthScreen
+          needsSetup={needsSetup}
+          dbDriver={dbDriver}
+          initialDbStatus={initialDbStatus}
+          hasPasskeys={hasPasskeys}
+          ssoProviders={ssoLoginProviders}
+          onAuthenticated={handleAuthenticated}
+        />
+        <div className="fixed top-4 right-4 pt-safe z-40">
+          <PWAInstallButton variant="header" />
+        </div>
+        <OfflineIndicator />
+      </>
     );
   }
 
@@ -388,7 +416,7 @@ export default function App() {
 
       {/* Left Sidebar Navigation (248px, viewport-locked so bottom user menu stays fixed) */}
       <aside
-        className={`fixed lg:sticky lg:top-0 inset-y-0 left-0 z-50 h-dvh lg:h-screen w-[248px] shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col transition-transform duration-150 ${
+        className={`fixed lg:sticky lg:top-0 inset-y-0 left-0 z-50 h-dvh lg:h-screen w-[264px] lg:w-[248px] shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col pt-safe pb-safe transition-transform duration-150 ${
           mobileNavOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
         }`}
       >
@@ -399,10 +427,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => setMobileNavOpen(false)}
-            className="lg:hidden p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+            className="lg:hidden min-h-[44px] min-w-[44px] -mr-2 flex items-center justify-center text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
             aria-label="Menü schließen"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5" />
           </button>
         </div>
 
@@ -445,7 +473,8 @@ export default function App() {
         </nav>
 
         {/* Signed-in user footer + Benutzereinstellungen icon (always fixed bottom-left) */}
-        <div className="p-3 border-t border-slate-200 dark:border-slate-800 shrink-0 bg-white dark:bg-slate-900">
+        <div className="p-3 border-t border-slate-200 dark:border-slate-800 shrink-0 bg-white dark:bg-slate-900 space-y-2.5">
+          <PWAInstallButton variant="sidebar" />
           <div className="px-1.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0 flex-1">
@@ -503,40 +532,60 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Workspace Top Bar (Breadcrumb + Primary CTA) */}
-        <header className="h-14 px-6 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-6 sticky top-0 z-30">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
-              aria-label="Navigation öffnen"
-            >
-              <Menu className="w-4 h-4" />
-            </button>
-            <div className="flex items-center gap-2 text-sm truncate">
-              <span className="text-slate-400 dark:text-slate-500 hidden sm:inline">Archivium</span>
-              <span className="text-slate-300 dark:text-slate-700 hidden sm:inline">/</span>
-              <h1 className="font-semibold text-slate-900 dark:text-slate-100 truncate">
-                {activeNavLabel}
-              </h1>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-3 shrink-0">
-            {canWriteDocs && (
+        <header className="pt-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 sticky top-0 z-30">
+          <div className="h-14 px-4 sm:px-6 flex items-center justify-between gap-3 sm:gap-6">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
               <button
                 type="button"
-                onClick={() => setUploadOpen(true)}
-                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                onClick={() => setMobileNavOpen(true)}
+                className="lg:hidden min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                aria-label="Navigation öffnen"
               >
-                <FileUp className="w-3.5 h-3.5" />
-                Dokument hochladen
+                <Menu className="w-5 h-5" />
               </button>
-            )}
+              <div className="flex items-center gap-2 text-sm truncate">
+                <span className="text-slate-400 dark:text-slate-500 hidden sm:inline">Archivium</span>
+                <span className="text-slate-300 dark:text-slate-700 hidden sm:inline">/</span>
+                <h1 className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {activeNavLabel}
+                </h1>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+              <div className="hidden sm:flex">
+                <PWAInstallButton variant="header" />
+              </div>
+              {canWriteDocs && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setScannerOpen(true)}
+                    className="min-h-[40px] px-3 py-2 text-xs font-medium text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-800 hover:bg-teal-100 dark:hover:bg-teal-900/50 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    title="Papierdokument mit Kamera scannen & automatisch zuschneiden"
+                  >
+                    <ScanLine className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                    <span>Scannen</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingScan(null);
+                      setUploadOpen(true);
+                    }}
+                    className="min-h-[40px] px-3 sm:px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center gap-1.5 sm:gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <FileUp className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                    <span className="sm:hidden">Upload</span>
+                    <span className="hidden sm:inline">Dokument hochladen</span>
+                  </button>
+                </>
+              )}
+            </div>
           </div>
         </header>
 
-        <main className="flex-1 p-6 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 pb-24 md:pb-6 max-w-[1440px] w-full mx-auto">
           {activeNav === 'documents' && canReadDocs && (
             <DocumentsView
               documents={documents}
@@ -620,6 +669,81 @@ export default function App() {
             />
           )}
         </main>
+
+        {/* Mobile Bottom Tab Bar (Thumb-Zone Navigation for iPhone & Android) */}
+        <nav
+          aria-label="Schnellnavigation"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe"
+        >
+          <div className="flex items-stretch justify-around h-14 px-1">
+            {visibleNavItems.slice(0, 4).map((item) => {
+              const Icon = item.icon;
+              const isActive = activeNav === item.key;
+              const shortLabel =
+                item.key === 'documents'
+                  ? 'Dokumente'
+                  : item.key === 'search'
+                    ? 'Suche'
+                    : item.key === 'calendar'
+                      ? 'Kalender'
+                      : item.key === 'mail'
+                        ? 'E-Mail'
+                        : item.key === 'jobs'
+                          ? 'Aufgaben'
+                          : item.label;
+              const count =
+                item.key === 'calendar'
+                  ? pendingCalendarCount
+                  : item.key === 'jobs'
+                    ? activeJobCount
+                    : 0;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => {
+                    setActiveNav(item.key);
+                    setMobileNavOpen(false);
+                  }}
+                  className={`flex-1 min-h-[44px] flex flex-col items-center justify-center gap-0.5 px-1 transition-colors cursor-pointer ${
+                    isActive
+                      ? 'text-teal-700 dark:text-teal-400'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <span className="relative flex items-center justify-center">
+                    <Icon className="w-5 h-5" />
+                    {count > 0 && (
+                      <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-600 text-white font-mono text-[10px] leading-4 tabular-nums text-center">
+                        {count > 9 ? '9+' : count}
+                      </span>
+                    )}
+                  </span>
+                  <span className="text-[10px] font-medium whitespace-nowrap truncate max-w-[72px]">
+                    {shortLabel}
+                  </span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              className={`flex-1 min-h-[44px] flex flex-col items-center justify-center gap-0.5 px-1 transition-colors cursor-pointer ${
+                mobileNavOpen ||
+                activeNav === 'account' ||
+                activeNav === 'users' ||
+                activeNav === 'security' ||
+                activeNav === 'mail'
+                  ? 'text-teal-700 dark:text-teal-400'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+              aria-label="Alle Bereiche und Einstellungen öffnen"
+            >
+              <Menu className="w-5 h-5" />
+              <span className="text-[10px] font-medium whitespace-nowrap">Menü</span>
+            </button>
+          </div>
+        </nav>
       </div>
 
       {uploadOpen && canWriteDocs && (
@@ -631,9 +755,29 @@ export default function App() {
           currentUserId={user.id}
           canAssign={canAssignDocs}
           aiEnabled={aiEnabled}
-          onClose={() => setUploadOpen(false)}
-          onUploaded={() => void loadWorkspaceData()}
+          initialFile={pendingScan?.file ?? null}
+          initialTitle={pendingScan?.suggestedTitle ?? null}
+          onClose={() => {
+            setUploadOpen(false);
+            setPendingScan(null);
+          }}
+          onUploaded={() => {
+            setPendingScan(null);
+            void loadWorkspaceData();
+          }}
           onTaxonomyChanged={() => void loadWorkspaceData()}
+        />
+      )}
+
+      {scannerOpen && canWriteDocs && (
+        <DocumentScannerModal
+          aiEnabled={aiEnabled}
+          onClose={() => setScannerOpen(false)}
+          onComplete={({ file, suggestedTitle }) => {
+            setScannerOpen(false);
+            setPendingScan({ file, suggestedTitle });
+            setUploadOpen(true);
+          }}
         />
       )}
 
@@ -668,6 +812,7 @@ export default function App() {
           onChanged={() => loadWorkspaceData()}
         />
       )}
+      <OfflineIndicator />
     </div>
   );
 }

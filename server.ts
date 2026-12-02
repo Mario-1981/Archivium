@@ -51,6 +51,7 @@ import {
 import {
   answerSemanticQueryWithAi,
   cosineSimilarity,
+  detectDocumentScanWithAi,
   generateEmbeddingWithAi,
   getAiRuntimeStatus,
   getSettingMap,
@@ -1717,6 +1718,48 @@ async function startServer(): Promise<void> {
     requireAnyPermission(['documents.write', 'documents.manage_all']),
     parseDocumentUploadBody,
     handleDocumentUpload
+  );
+
+  // Optional Vision-LLM refinement for mobile/tablet photo document scanner
+  app.post(
+    '/api/v1/documents/scan-detect',
+    requireAuth,
+    requireAnyPermission(['documents.write', 'documents.manage_all']),
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        imageBase64: z.string().min(64).max(4_200_000),
+        mimeType: z.enum(['image/jpeg', 'image/png', 'image/webp']).optional().default('image/jpeg'),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Bilddaten für die KI-Scan-Erkennung.' });
+        return;
+      }
+
+      const aiStatus = await getAiRuntimeStatus(db);
+      if (!aiStatus.enabled) {
+        res.status(400).json({
+          error: 'KI-API ist nicht konfiguriert oder deaktiviert — es wird die lokale Kantenerkennung genutzt.',
+        });
+        return;
+      }
+
+      try {
+        const result = await detectDocumentScanWithAi(
+          db,
+          parsed.data.imageBase64,
+          parsed.data.mimeType
+        );
+        res.json(result);
+      } catch (err: unknown) {
+        res.status(422).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Vision-LLM-Erkennung fehlgeschlagen — lokale Kantenerkennung bleibt aktiv.',
+        });
+      }
+    }
   );
 
   app.get('/api/v1/documents/:id', requireAuth, async (req: AuthedRequest, res) => {
@@ -5210,7 +5253,18 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('sw.js') || filePath.endsWith('registerSW.js')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (filePath.endsWith('.webmanifest')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });

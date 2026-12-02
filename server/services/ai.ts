@@ -679,3 +679,275 @@ ${contextBlock}`;
   );
   return (res.answer || '').trim();
 }
+
+export interface NormalizedScanPoint {
+  x: number;
+  y: number;
+}
+
+export interface DocumentScanDetectionResult {
+  documentDetected: boolean;
+  corners: [NormalizedScanPoint, NormalizedScanPoint, NormalizedScanPoint, NormalizedScanPoint] | null;
+  rotation: 0 | 90 | 180 | 270;
+  suggestedFilter: 'enhanced' | 'color' | 'grayscale' | 'bw';
+  suggestedTitle: string | null;
+  notes: string;
+  provider: AiProviderKind;
+  model: string;
+}
+
+function normalizeCornerQuad(
+  raw: unknown
+): [NormalizedScanPoint, NormalizedScanPoint, NormalizedScanPoint, NormalizedScanPoint] | null {
+  if (!Array.isArray(raw) || raw.length !== 4) return null;
+  const pts: NormalizedScanPoint[] = [];
+  for (const entry of raw) {
+    let x: number;
+    let y: number;
+    if (Array.isArray(entry) && entry.length >= 2) {
+      x = Number(entry[0]);
+      y = Number(entry[1]);
+    } else if (entry && typeof entry === 'object') {
+      const obj = entry as Record<string, unknown>;
+      x = Number(obj.x);
+      y = Number(obj.y);
+    } else {
+      return null;
+    }
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    // Allow 0..100 or 0..1000 percentage scales if a model returns them
+    if (x > 1.5 || y > 1.5) {
+      const scale = x > 100 || y > 100 ? 1000 : 100;
+      x /= scale;
+      y /= scale;
+    }
+    pts.push({
+      x: Math.max(0.005, Math.min(0.995, x)),
+      y: Math.max(0.005, Math.min(0.995, y)),
+    });
+  }
+
+  // Order consistently: TL, TR, BR, BL using centroid angle then top-left rotation
+  const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4;
+  const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
+  pts.sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx));
+
+  // Rotate array so index 0 is top-left (smallest x + y)
+  let tlIdx = 0;
+  let bestSum = Infinity;
+  for (let i = 0; i < 4; i++) {
+    const s = pts[i].x + pts[i].y;
+    if (s < bestSum) {
+      bestSum = s;
+      tlIdx = i;
+    }
+  }
+  const ordered = [
+    pts[tlIdx % 4],
+    pts[(tlIdx + 1) % 4],
+    pts[(tlIdx + 2) % 4],
+    pts[(tlIdx + 3) % 4],
+  ] as [NormalizedScanPoint, NormalizedScanPoint, NormalizedScanPoint, NormalizedScanPoint];
+
+  // Shoelace area check (reject degenerate or tiny boxes < 6% of image)
+  let area2 = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = ordered[i];
+    const b = ordered[(i + 1) % 4];
+    area2 += a.x * b.y - b.x * a.y;
+  }
+  const area = Math.abs(area2) / 2;
+  if (!Number.isFinite(area) || area < 0.06) return null;
+
+  // Convexity check: all 4 cross products must have the same sign
+  let sign = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = ordered[i];
+    const b = ordered[(i + 1) % 4];
+    const c = ordered[(i + 2) % 4];
+    const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+    if (Math.abs(cross) < 1e-5) return null;
+    if (sign === 0) sign = cross > 0 ? 1 : -1;
+    else if ((cross > 0 ? 1 : -1) !== sign) return null;
+  }
+
+  return ordered;
+}
+
+export async function detectDocumentScanWithAi(
+  db: DbAdapter,
+  imageBase64: string,
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp'
+): Promise<DocumentScanDetectionResult> {
+  const status = await getAiRuntimeStatus(db);
+  if (!status.enabled || status.provider === 'unconfigured') {
+    throw new Error('KI-API ist nicht konfiguriert oder deaktiviert.');
+  }
+
+  const settings = await getSettingMap(db);
+  const limits = resolveAiContextLimits(settings);
+  const cleanBase64 = imageBase64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').trim();
+  const dataUrl = `data:${mimeType};base64,${cleanBase64}`;
+
+  const systemPrompt =
+    'Du bist ein präziser Dokumenten-Scanner-Assistent. Analysiere das Foto eines Papierdokuments (Brief, Rechnung, Quittung, Vertrag) und gib die exakten 4 Ecken des physischen Blattes, die benötigte Drehung zum aufrechten Lesen sowie den idealen Scan-Filter zurück. Antworte ausschließlich als gültiges JSON ohne Markdown.';
+
+  const userPrompt = `Finde das Hauptdokument in diesem Foto und antworte exakt mit diesem JSON-Schema:
+{
+  "documentDetected": boolean,
+  "corners": [
+    { "x": number, "y": number },
+    { "x": number, "y": number },
+    { "x": number, "y": number },
+    { "x": number, "y": number }
+  ],
+  "rotation": 0 | 90 | 180 | 270,
+  "suggestedFilter": "enhanced" | "color" | "grayscale" | "bw",
+  "suggestedTitle": string | null,
+  "notes": string
+}
+
+Regeln:
+- corners sind exakt die 4 äußeren Ecken des Papierblattes in der Reihenfolge [oben-links, oben-rechts, unten-rechts, unten-links] als normalisierte Koordinaten zwischen 0.0 und 1.0 (x=0 links, x=1 rechts, y=0 oben, y=1 unten).
+- rotation ist die Drehung im Uhrzeigersinn in Grad (0, 90, 180, 270), damit der Text aufrecht lesbar ist.
+- suggestedFilter: "enhanced" für weiße Textdokumente/Rechnungen, "color" für farbige Ausweise/Broschüren/Fotos, "bw" für kontrastarme Kassenbons.
+- suggestedTitle: kurzer deutscher Dokumenttitel (z.B. "Stromrechnung Stadtwerke"), falls direkt lesbar, sonst null.
+- notes: 1 kurzer Satz auf Deutsch.`;
+
+  let rawContent = '';
+
+  if (status.provider === 'openai-compatible') {
+    const baseUrlRaw = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value;
+    const apiKey = (process.env.OPENAI_API_KEY || '').trim();
+    if (!baseUrlRaw || !apiKey) {
+      throw new Error('OpenAI-kompatible API ist nicht vollständig konfiguriert.');
+    }
+    const finalUrl = buildOpenAiEndpoint(baseUrlRaw, 'chat/completions');
+    const res = await fetch(finalUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      signal: AbortSignal.timeout(25000),
+      body: JSON.stringify({
+        model: status.llmModel,
+        max_tokens: Math.min(600, limits.maxOutputTokens),
+        temperature: 0.1,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: userPrompt },
+              {
+                type: 'image_url',
+                image_url: {
+                  url: dataUrl,
+                  detail: 'high',
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      if (res.status === 400 || res.status === 422) {
+        throw new Error(
+          `Das konfigurierte Modell (${status.llmModel}) unterstützt möglicherweise keine Bilderkennung (Vision): ${body.slice(0, 160)}`
+        );
+      }
+      throw new Error(`KI-API Fehler (${res.status}): ${body.slice(0, 180)}`);
+    }
+    const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+    rawContent = data.choices?.[0]?.message?.content || '';
+  } else {
+    const baseUrlRaw = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings).value;
+    if (!baseUrlRaw) {
+      throw new Error('Ollama API ist nicht konfiguriert.');
+    }
+    const finalUrl = buildOllamaEndpoint(baseUrlRaw, 'api/chat');
+    const res = await fetch(finalUrl, {
+      method: 'POST',
+      headers: buildOllamaHeaders(),
+      signal: AbortSignal.timeout(25000),
+      body: JSON.stringify({
+        model: status.llmModel,
+        stream: false,
+        format: 'json',
+        options: {
+          num_ctx: limits.contextMaxTokens,
+          num_predict: Math.min(600, limits.maxOutputTokens),
+          temperature: 0.1,
+        },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          {
+            role: 'user',
+            content: userPrompt,
+            images: [cleanBase64],
+          },
+        ],
+      }),
+    });
+
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      if (res.status === 400 || res.status === 422) {
+        throw new Error(
+          `Das konfigurierte Ollama-Modell (${status.llmModel}) unterstützt keine Bilderkennung (Vision).`
+        );
+      }
+      throw new Error(`Ollama API Fehler (${res.status}): ${body.slice(0, 180)}`);
+    }
+    const data = (await res.json()) as { message?: { content?: string }; response?: string };
+    rawContent = data.message?.content || data.response || '';
+  }
+
+  if (!rawContent.trim()) {
+    throw new Error('Leere Antwort vom Vision-LLM erhalten.');
+  }
+
+  const parsed = parseJsonResponse<{
+    documentDetected?: boolean;
+    corners?: unknown;
+    rotation?: number;
+    suggestedFilter?: string;
+    suggestedTitle?: string | null;
+    notes?: string;
+  }>(rawContent);
+
+  const normalizedCorners = normalizeCornerQuad(parsed.corners);
+  const rawRot = Number(parsed.rotation);
+  const rotation: 0 | 90 | 180 | 270 =
+    rawRot === 90 || rawRot === 180 || rawRot === 270 ? rawRot : 0;
+  const rawFilter = parsed.suggestedFilter;
+  const suggestedFilter: 'enhanced' | 'color' | 'grayscale' | 'bw' =
+    rawFilter === 'color' || rawFilter === 'grayscale' || rawFilter === 'bw'
+      ? rawFilter
+      : 'enhanced';
+  const suggestedTitle =
+    typeof parsed.suggestedTitle === 'string' && parsed.suggestedTitle.trim().length > 1
+      ? parsed.suggestedTitle.trim().slice(0, 120)
+      : null;
+
+  return {
+    documentDetected: Boolean(parsed.documentDetected && normalizedCorners),
+    corners: normalizedCorners,
+    rotation,
+    suggestedFilter,
+    suggestedTitle,
+    notes:
+      typeof parsed.notes === 'string' && parsed.notes.trim()
+        ? parsed.notes.trim().slice(0, 240)
+        : normalizedCorners
+          ? 'Dokumentgrenzen wurden per Vision-LLM verfeinert.'
+          : 'Keine eindeutigen Dokumentkanten vom Vision-LLM erkannt.',
+    provider: status.provider,
+    model: status.llmModel,
+  };
+}

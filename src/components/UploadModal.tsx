@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronUp, FileText, FileUp, Plus, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, FileText, FileUp, Plus, ScanLine, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { COLOR_SWATCHES } from './TaxonomyManagerModal';
+import { DocumentScannerModal } from './DocumentScannerModal';
 import type { DirectoryUser, TagItem, TaxonomyItem } from '../types';
 
 interface UploadModalProps {
@@ -12,6 +13,8 @@ interface UploadModalProps {
   currentUserId: number;
   canAssign: boolean;
   aiEnabled: boolean;
+  initialFile?: File | null;
+  initialTitle?: string | null;
   onClose: () => void;
   onUploaded: () => void;
   onTaxonomyChanged: () => void;
@@ -25,13 +28,17 @@ export function UploadModal({
   currentUserId,
   canAssign,
   aiEnabled,
+  initialFile = null,
+  initialTitle = null,
   onClose,
   onUploaded,
   onTaxonomyChanged,
 }: UploadModalProps) {
   const [mode, setMode] = useState<'file' | 'text'>('file');
-  const [file, setFile] = useState<File | null>(null);
-  const [title, setTitle] = useState('');
+  const [file, setFile] = useState<File | null>(initialFile);
+  const [title, setTitle] = useState(initialTitle || '');
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [scanPageCount, setScanPageCount] = useState<number | null>(null);
   const [textContent, setTextContent] = useState('');
   const [ownerId, setOwnerId] = useState<number>(currentUserId);
   const [runAi, setRunAi] = useState(aiEnabled);
@@ -129,27 +136,28 @@ export function UploadModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-950/50 flex items-end sm:items-center justify-center sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Dokument hochladen"
     >
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-xl max-h-[90vh] flex flex-col overflow-hidden">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800 shrink-0">
+      <div className="bg-white dark:bg-slate-900 border-t sm:border border-slate-200 dark:border-slate-800 rounded-t-2xl sm:rounded-xl w-full max-w-xl max-h-[92dvh] sm:max-h-[90vh] flex flex-col overflow-hidden pb-safe">
+        <div className="w-10 h-1 bg-slate-300 dark:bg-slate-700 rounded-full mx-auto mt-2.5 sm:hidden shrink-0" />
+        <div className="flex items-center justify-between px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 dark:border-slate-800 shrink-0">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
             Dokument ins Archiv aufnehmen
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg cursor-pointer"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg cursor-pointer"
             aria-label="Schließen"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-5 overflow-y-auto flex-1 min-h-0">
+        <form onSubmit={handleSubmit} className="p-4 sm:p-6 space-y-5 overflow-y-auto flex-1 min-h-0">
           <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
             <button
               type="button"
@@ -197,20 +205,20 @@ export function UploadModal({
           </div>
 
           {mode === 'file' ? (
-            <div className="space-y-1.5">
+            <div className="space-y-2.5">
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Dokumentdatei (PDF, PNG, JPG, WebP, TXT — max. 25 MB)
+                Dokumentdatei oder Kamera-Scan (PDF, PNG, JPG, WebP, TXT — max. 25 MB)
               </label>
-              <label className="block border border-dashed border-slate-300 dark:border-slate-700 rounded-lg p-6 text-center hover:border-teal-700 dark:hover:border-teal-500 transition-colors cursor-pointer bg-slate-50/60 dark:bg-slate-950/50">
+              <label className="block border border-dashed border-slate-300 dark:border-slate-700 rounded-lg p-5 sm:p-6 text-center hover:border-teal-700 dark:hover:border-teal-500 transition-colors cursor-pointer bg-slate-50/60 dark:bg-slate-950/50">
                 <input
                   type="file"
-                  accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv"
+                  accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,application/pdf,image/*"
                   onChange={(e) => setFile(e.target.files?.[0] || null)}
                   className="hidden"
                 />
                 <FileUp className="w-6 h-6 text-slate-400 mx-auto mb-2" />
                 {file ? (
-                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100 break-all">
                     {file.name}{' '}
                     <span className="text-slate-500 font-mono text-xs tabular-nums">
                       ({(file.size / 1024).toFixed(1)} KB)
@@ -222,6 +230,24 @@ export function UploadModal({
                   </p>
                 )}
               </label>
+
+              {/* Full Photo Document Scanner with Auto-Edge Crop & Optional Vision-LLM */}
+              <button
+                type="button"
+                onClick={() => setScannerOpen(true)}
+                className="w-full min-h-[44px] px-4 py-2.5 rounded-lg border border-teal-300 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/40 hover:bg-teal-100/80 dark:hover:bg-teal-900/50 text-xs font-medium text-teal-800 dark:text-teal-200 flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <ScanLine className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
+                <span>
+                  Foto-Scanner öffnen (Auto-Erkennung &amp; Zuschnitt{aiEnabled ? ' + KI' : ''})
+                </span>
+              </button>
+              {scanPageCount !== null && file && (
+                <p className="text-xs text-teal-700 dark:text-teal-400">
+                  Zugeschnittener Scan übernommen ({scanPageCount}{' '}
+                  {scanPageCount === 1 ? 'Seite' : 'Seiten'}).
+                </p>
+              )}
             </div>
           ) : (
             <div className="space-y-1.5">
@@ -499,6 +525,22 @@ export function UploadModal({
           </div>
         </form>
       </div>
+
+      {scannerOpen && (
+        <DocumentScannerModal
+          aiEnabled={aiEnabled}
+          onClose={() => setScannerOpen(false)}
+          onComplete={({ file: scannedFile, suggestedTitle, pageCount }) => {
+            setFile(scannedFile);
+            setScanPageCount(pageCount);
+            if (suggestedTitle && !title.trim()) {
+              setTitle(suggestedTitle);
+            }
+            setMode('file');
+            setScannerOpen(false);
+          }}
+        />
+      )}
     </div>
   );
 }

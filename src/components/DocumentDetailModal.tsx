@@ -533,16 +533,16 @@ export function DocumentDetailModal({
       aria-label="Dokumentdetails"
     >
       <div
-        className={`bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 w-full h-full flex flex-col transition-all ${
+        className={`bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 w-full h-dvh flex flex-col pt-safe pb-safe transition-all ${
           fullscreen ? 'max-w-none' : 'max-w-5xl'
         }`}
       >
         {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 shrink-0">
-          <div className="min-w-0">
+        <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 sm:gap-4 shrink-0">
+          <div className="min-w-0 flex-1">
             {doc ? (
               <>
-                <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
                   <span className="font-mono tabular-nums font-medium text-slate-700 dark:text-slate-300">
                     {doc.archive_serial_number}
                   </span>
@@ -553,7 +553,7 @@ export function DocumentDetailModal({
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums">{doc.ocr_confidence} % OCR</span>
                 </div>
-                <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100 truncate mt-0.5">
+                <h2 className="text-base sm:text-lg font-semibold text-slate-900 dark:text-slate-100 truncate mt-0.5">
                   {doc.title}
                 </h2>
               </>
@@ -564,7 +564,7 @@ export function DocumentDetailModal({
             )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 flex-wrap justify-end w-full sm:w-auto">
             {doc && effectiveCanDownload && (
               <>
                 <button
@@ -572,7 +572,7 @@ export function DocumentDetailModal({
                   disabled={downloadingVariant !== null}
                   onClick={() => void handleDownload('original')}
                   title={`Unveränderte Originaldatei herunterladen (${doc.original_filename})`}
-                  className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  className="min-h-[40px] px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
                   {downloadingVariant === 'original' ? 'Lädt…' : 'Original'}
@@ -586,7 +586,7 @@ export function DocumentDetailModal({
                       ? `Durchsuchbares Archiv-PDF mit eingebetteter OCR-Textebene herunterladen (${formatBytes(doc.archive_size)})`
                       : 'Durchsuchbares Archiv-PDF mit eingebetteter OCR-Textebene erzeugen & herunterladen'
                   }
-                  className="px-3 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-800 rounded-lg hover:bg-teal-100 dark:hover:bg-teal-900/50 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  className="min-h-[40px] px-3 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-800 rounded-lg hover:bg-teal-100 dark:hover:bg-teal-900/50 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
                   <FileSearch className="w-3.5 h-3.5" />
                   {downloadingVariant === 'archive' ? 'Erzeugt PDF…' : 'Archiv-PDF (OCR)'}
@@ -596,7 +596,7 @@ export function DocumentDetailModal({
             <button
               type="button"
               onClick={() => setFullscreen((v) => !v)}
-              className="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg cursor-pointer"
+              className="hidden sm:flex min-h-[40px] min-w-[40px] items-center justify-center text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg cursor-pointer"
               aria-label={fullscreen ? 'Normale Ansicht' : 'Vollbild'}
               title={fullscreen ? 'Normale Ansicht' : 'Vollbild'}
             >
@@ -605,16 +605,16 @@ export function DocumentDetailModal({
             <button
               type="button"
               onClick={onClose}
-              className="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg cursor-pointer"
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg cursor-pointer ml-auto sm:ml-0"
               aria-label="Schließen"
             >
-              <X className="w-4 h-4" />
+              <X className="w-5 h-5 sm:w-4 sm:h-4" />
             </button>
           </div>
         </div>
 
         {/* Sub-navigation tabs */}
-        <div className="px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 shrink-0 overflow-x-auto">
+        <div className="px-4 sm:px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 shrink-0 overflow-x-auto">
           <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
             {(
               [
@@ -654,7 +654,7 @@ export function DocumentDetailModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
           {error && (
             <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-sm text-red-700 dark:text-red-300">
               {error}
