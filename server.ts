@@ -5231,6 +5231,18 @@ async function startServer(): Promise<void> {
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Archivium server listening on http://0.0.0.0:${port} (DB: ${db.driver})`);
   });
+
+  const gracefulShutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down Archivium gracefully...`);
+    clearInterval(backgroundSyncTimer);
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

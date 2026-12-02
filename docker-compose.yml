@@ -1,0 +1,24 @@
+services:
+  archivium:
+    # For local builds, use `build: .`
+    # For prebuilt GitHub Container Registry images, comment out `build` and set:
+    # image: ghcr.io/<github-user>/<repo-name>:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: archivium
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DB_DRIVER: ${DB_DRIVER:-sqlite}
+      SQLITE_PATH: /app/data/archivium.db
+      OCR_LANGUAGE: ${OCR_LANGUAGE:-deu+eng}
+      TZ: ${TZ:-Europe/Berlin}
+    volumes:
+      - archivium_data:/app/data
+
+volumes:
+  archivium_data:

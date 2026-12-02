@@ -1,0 +1,22 @@
+# Dependencies & build outputs
+node_modules
+dist
+build
+coverage
+
+# Local runtime data & secrets (never bake into container image)
+data
+.env
+.env.*
+!.env.example
+
+# VCS & CI metadata
+.git
+.gitignore
+.github
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+*.swp
