@@ -55,7 +55,8 @@ export type AppSettingEnvKey =
   | 'AI_MAX_OUTPUT_TOKENS'
   | 'AI_EMBEDDING_MAX_TOKENS'
   | 'AI_TRUNCATE_STRATEGY'
-  | 'OCR_LANGUAGE';
+  | 'OCR_LANGUAGE'
+  | 'EMAIL_LEDGER_RETENTION_DAYS';
 
 const APP_SETTING_KEY_MAP: Record<AppSettingEnvKey, { dbKey: string; defaultValue: string }> = {
   APP_URL: { dbKey: 'app_url', defaultValue: '' },
@@ -70,6 +71,7 @@ const APP_SETTING_KEY_MAP: Record<AppSettingEnvKey, { dbKey: string; defaultValu
   AI_EMBEDDING_MAX_TOKENS: { dbKey: 'ai_embedding_max_tokens', defaultValue: '2048' },
   AI_TRUNCATE_STRATEGY: { dbKey: 'ai_truncate_strategy', defaultValue: 'head_tail' },
   OCR_LANGUAGE: { dbKey: 'ocr_language', defaultValue: 'deu+eng' },
+  EMAIL_LEDGER_RETENTION_DAYS: { dbKey: 'email_ledger_retention_days', defaultValue: '0' },
 };
 
 const SERVER_SECRET_ONLY_KEYS = new Set([
@@ -124,6 +126,7 @@ export function getAllEnvLocks(): Record<string, boolean> {
     AI_EMBEDDING_MAX_TOKENS: isEnvVarSet('AI_EMBEDDING_MAX_TOKENS'),
     AI_TRUNCATE_STRATEGY: isEnvVarSet('AI_TRUNCATE_STRATEGY'),
     OCR_LANGUAGE: isEnvVarSet('OCR_LANGUAGE'),
+    EMAIL_LEDGER_RETENTION_DAYS: isEnvVarSet('EMAIL_LEDGER_RETENTION_DAYS'),
     OPENAI_API_KEY: isEnvVarSet('OPENAI_API_KEY'),
     OLLAMA_API_KEY: isEnvVarSet('OLLAMA_API_KEY'),
     SSO_CLIENT_SECRET: isEnvVarSet('SSO_CLIENT_SECRET'),
@@ -166,6 +169,7 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
   const aiEmbedMax = resolveEffectiveAppSetting('AI_EMBEDDING_MAX_TOKENS', settings);
   const aiTruncateStrategy = resolveEffectiveAppSetting('AI_TRUNCATE_STRATEGY', settings);
   const ocrLang = resolveEffectiveAppSetting('OCR_LANGUAGE', settings);
+  const emailLedgerRetention = resolveEffectiveAppSetting('EMAIL_LEDGER_RETENTION_DAYS', settings);
 
   const envLockReason = 'Über Server-Umgebungsvariable (ENV) vorgegeben — schreibgeschützt.';
   const secretOnlyReason =
@@ -325,6 +329,22 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
       readOnlyReason: dbLocks.MARIADB_PASSWORD ? envLockReason : null,
       defaultValue: '',
       placeholder: dbStatus.mariadbPasswordSet ? '•••••••• (gesetzt)' : 'Passwort für Laufzeit setzen',
+    },
+    {
+      key: 'EMAIL_LEDGER_RETENTION_DAYS',
+      label: 'E-Mail-Merkliste Speicherfrist (Tage)',
+      description:
+        'Wie lange Archivium bereits gelesene E-Mails und Abrufprotokolle speichert, um Doppelimporte zu verhindern (0 = für immer, 365 = 1 Jahr, 730 = 2 Jahre, 7–36500 Tage). Archivierte Dokumente bleiben stets erhalten.',
+      category: 'database',
+      inputType: 'number',
+      value: emailLedgerRetention.value,
+      isSet: Boolean(emailLedgerRetention.value),
+      source: emailLedgerRetention.source,
+      lockedByEnv: emailLedgerRetention.lockedByEnv,
+      readOnly: emailLedgerRetention.lockedByEnv,
+      readOnlyReason: emailLedgerRetention.lockedByEnv ? envLockReason : null,
+      defaultValue: '0',
+      placeholder: '0 (für immer)',
     },
 
     // --- KI & OCR ---
@@ -627,6 +647,7 @@ export async function updateSystemVariables(
     'AI_EMBEDDING_MAX_TOKENS',
     'AI_TRUNCATE_STRATEGY',
     'OCR_LANGUAGE',
+    'EMAIL_LEDGER_RETENTION_DAYS',
   ];
 
   for (const envKey of appSettingKeys) {
@@ -670,6 +691,17 @@ export async function updateSystemVariables(
         throw new Error('OCR_LANGUAGE muss gültige ISO-Sprachcodes enthalten (z. B. deu+eng oder deu).');
       }
       await upsertAppSetting(db, 'ocr_language', lang);
+      continue;
+    }
+
+    if (envKey === 'EMAIL_LEDGER_RETENTION_DAYS') {
+      const n = strVal === '' ? 0 : Number(strVal);
+      if (!Number.isInteger(n) || (n !== 0 && (n < 7 || n > 36500))) {
+        throw new Error(
+          'EMAIL_LEDGER_RETENTION_DAYS muss 0 (für immer) oder eine ganze Zahl zwischen 7 und 36500 Tagen sein.'
+        );
+      }
+      await upsertAppSetting(db, 'email_ledger_retention_days', String(n));
       continue;
     }
 

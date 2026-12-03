@@ -51,6 +51,7 @@ const MIGRATION_TABLES = [
   'calendar_feed_tokens',
   'email_accounts',
   'email_import_logs',
+  'email_processed_messages',
   'async_jobs',
   'passkeys',
   'api_keys',

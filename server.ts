@@ -87,9 +87,13 @@ import {
   DEFAULT_EMAIL_PDF_KEYWORDS,
   assertSafeImapHost,
   clearRuntimeMailPassword,
+  getEmailLedgerStats,
   hasMailAccountPassword,
+  parseEmailLedgerRetentionDays,
   pollEmailAccount,
+  purgeExpiredEmailLedgerEntries,
   runDueEmailPolls,
+  runPeriodicEmailLedgerPurge,
   setRuntimeMailPassword,
   testImapConnectionAndListFolders,
   type EmailAccountRow,
@@ -4350,8 +4354,10 @@ async function startServer(): Promise<void> {
 
     const settings = await getSettingMap(db);
     const envLocks = getAllEnvLocks();
+    const emailLedger = canManageSettings ? await getEmailLedgerStats(db) : undefined;
     res.json({
       db: canManageSettings ? getDatabasePublicStatus() : undefined,
+      emailLedger,
       ai,
       envLocks,
       settings: {
@@ -4377,6 +4383,11 @@ async function startServer(): Promise<void> {
         ai_embedding_max_tokens: ai.embeddingMaxTokens,
         ai_truncate_strategy: ai.truncateStrategy,
         app_url: canManageSettings ? resolveEffectiveAppSetting('APP_URL', settings).value : '',
+        email_ledger_retention_days: canManageSettings
+          ? parseEmailLedgerRetentionDays(
+              resolveEffectiveAppSetting('EMAIL_LEDGER_RETENTION_DAYS', settings).value
+            )
+          : undefined,
       },
     });
   });
@@ -4594,7 +4605,7 @@ async function startServer(): Promise<void> {
     '/api/v1/system/settings',
     requireAuth,
     requireAnyPermission(['settings.manage', 'ai.manage']),
-    async (req, res) => {
+    async (req: AuthedRequest, res) => {
       const schema = z.object({
         ai_enabled: z.boolean().optional(),
         ai_auto_verify_ocr: z.boolean().optional(),
@@ -4613,10 +4624,27 @@ async function startServer(): Promise<void> {
         ai_max_output_tokens: z.coerce.number().int().min(128).max(32768).optional(),
         ai_embedding_max_tokens: z.coerce.number().int().min(128).max(32768).optional(),
         ai_truncate_strategy: z.enum(['head_tail', 'head']).optional(),
+        email_ledger_retention_days: z.coerce
+          .number()
+          .int()
+          .refine((v) => v === 0 || (v >= 7 && v <= 36500), {
+            message: 'Speicherfrist muss 0 (für immer) oder zwischen 7 und 36500 Tagen liegen.',
+          })
+          .optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: 'Ungültige Einstellungen.' });
+        return;
+      }
+
+      if (
+        parsed.data.email_ledger_retention_days !== undefined &&
+        !hasPermission(req.user!, 'settings.manage')
+      ) {
+        res.status(403).json({
+          error: 'Nur Administratoren (settings.manage) dürfen die E-Mail-Speicherfrist ändern.',
+        });
         return;
       }
 
@@ -4633,6 +4661,7 @@ async function startServer(): Promise<void> {
         ai_max_output_tokens: 'AI_MAX_OUTPUT_TOKENS',
         ai_embedding_max_tokens: 'AI_EMBEDDING_MAX_TOKENS',
         ai_truncate_strategy: 'AI_TRUNCATE_STRATEGY',
+        email_ledger_retention_days: 'EMAIL_LEDGER_RETENTION_DAYS',
       };
       const skippedEnvLocked: string[] = [];
 
@@ -4670,7 +4699,27 @@ async function startServer(): Promise<void> {
       }
 
       const ai = await getAiRuntimeStatus(db);
-      res.json({ ok: true, ai, skippedEnvLocked });
+      const emailLedger = hasPermission(req.user!, 'settings.manage')
+        ? await getEmailLedgerStats(db)
+        : undefined;
+      res.json({ ok: true, ai, emailLedger, skippedEnvLocked });
+    }
+  );
+
+  app.post(
+    '/api/v1/system/email-ledger/purge',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (_req, res) => {
+      try {
+        const result = await purgeExpiredEmailLedgerEntries(db);
+        const emailLedger = await getEmailLedgerStats(db);
+        res.json({ ok: true, result, emailLedger });
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error ? err.message : 'Bereinigung der E-Mail-Merkliste fehlgeschlagen.';
+        res.status(500).json({ error: msg });
+      }
     }
   );
 
@@ -4769,6 +4818,11 @@ async function startServer(): Promise<void> {
     );
     const tagMap = new Map(tagRows.map((t) => [t.id, t]));
 
+    const processedRows = await db.query<{ account_id: number; cnt: number }>(
+      'SELECT account_id, COUNT(*) as cnt FROM email_processed_messages GROUP BY account_id'
+    );
+    const processedCountMap = new Map(processedRows.map((r) => [Number(r.account_id), Number(r.cnt || 0)]));
+
     return accounts.map((acc) => {
       const pwState = hasMailAccountPassword(acc.id);
       const owner = ownerMap.get(acc.owner_id);
@@ -4803,6 +4857,7 @@ async function startServer(): Promise<void> {
         last_poll_status: acc.last_poll_status,
         last_poll_message: acc.last_poll_message,
         total_imported_docs: Number(acc.total_imported_docs || 0),
+        processed_messages_count: processedCountMap.get(acc.id) || 0,
         has_password: pwState.hasPassword,
         password_from_env: pwState.fromEnv,
         created_at: acc.created_at,
@@ -5286,13 +5341,16 @@ async function startServer(): Promise<void> {
     });
   }
 
-  // Periodic auto-sync for enabled external calendars & IMAP email accounts (checks every 60 seconds)
+  // Periodic auto-sync for enabled external calendars, IMAP email accounts & email ledger retention purge
   const backgroundSyncTimer = setInterval(() => {
     void runDueCalendarSyncs(db).catch((err) => {
       console.warn('Scheduled calendar sync tick error:', err);
     });
     void runDueEmailPolls(db).catch((err) => {
       console.warn('Scheduled email poll tick error:', err);
+    });
+    void runPeriodicEmailLedgerPurge(db).catch((err) => {
+      console.warn('Scheduled email ledger retention purge error:', err);
     });
   }, 60 * 1000);
   backgroundSyncTimer.unref();

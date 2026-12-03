@@ -8,13 +8,33 @@ import { simpleParser, type ParsedMail } from 'mailparser';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import type { DbAdapter } from '../db/adapter.ts';
 import { generateSearchableArchivePdf } from './archivePdf.ts';
+import { resolveEffectiveAppSetting } from './systemVars.ts';
 import { enqueueDocumentPipeline } from './worker.ts';
 
 export type ImapSecurityMode = 'tls' | 'starttls' | 'none';
 export type MailPostAction = 'mark_read' | 'none' | 'move_folder' | 'delete';
 
+export const DEFAULT_EMAIL_LEDGER_RETENTION_DAYS = 0; // 0 = für immer
+
 export const DEFAULT_EMAIL_PDF_KEYWORDS =
   'Rechnung, Invoice, Beleg, Quittung, Gutschrift, Zahlungsbeleg, Bestellbestätigung, Abrechnung, Mahnung, Zahlungserinnerung';
+
+export interface EmailLedgerStats {
+  processedCount: number;
+  logsCount: number;
+  oldestProcessedAt: string | null;
+  retentionDays: number;
+  retentionLockedByEnv: boolean;
+}
+
+export interface EmailLedgerPurgeResult {
+  retentionDays: number;
+  cutoffDate: string | null;
+  deletedProcessed: number;
+  deletedLogs: number;
+  remainingProcessed: number;
+  remainingLogs: number;
+}
 
 export interface EmailAccountRow {
   id: number;
@@ -1095,6 +1115,172 @@ export async function ingestMailItemAsDocuments(
   };
 }
 
+function normalizeMessageIdHeader(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw.trim().replace(/^<+|>+$/g, '').replace(/\s+/g, '').toLowerCase();
+}
+
+export function computeMessageFingerprint(input: {
+  messageId?: string | null;
+  from?: string | null;
+  subject?: string | null;
+  date?: Date | string | null;
+}): { fingerprint: string; messageIdHeader: string } {
+  const normalizedMid = normalizeMessageIdHeader(input.messageId);
+  if (normalizedMid) {
+    const hash = crypto.createHash('sha256').update(normalizedMid).digest('hex');
+    return {
+      fingerprint: `mid:${hash}`,
+      messageIdHeader: normalizedMid.slice(0, 500),
+    };
+  }
+
+  const fromNorm = (input.from || '').trim().toLowerCase();
+  const subjectNorm = (input.subject || '').trim().toLowerCase();
+  let dateNorm = '';
+  if (input.date instanceof Date && !Number.isNaN(input.date.getTime())) {
+    dateNorm = input.date.toISOString();
+  } else if (typeof input.date === 'string' && input.date.trim()) {
+    const parsedDate = new Date(input.date);
+    dateNorm = Number.isNaN(parsedDate.getTime()) ? input.date.trim() : parsedDate.toISOString();
+  }
+  const hash = crypto
+    .createHash('sha256')
+    .update(`${fromNorm}|${subjectNorm}|${dateNorm}`)
+    .digest('hex');
+  return {
+    fingerprint: `env:${hash}`,
+    messageIdHeader: '',
+  };
+}
+
+export async function loadKnownUidKeys(db: DbAdapter, accountId: number): Promise<Set<string>> {
+  const keys = new Set<string>();
+  const ledgerRows = await db.query<{ last_uid_key: string; legacy_uid_key: string }>(
+    'SELECT last_uid_key, legacy_uid_key FROM email_processed_messages WHERE account_id = ?',
+    [accountId]
+  );
+  for (const row of ledgerRows) {
+    if (row.last_uid_key) keys.add(row.last_uid_key);
+    if (row.legacy_uid_key) keys.add(row.legacy_uid_key);
+  }
+  const logRows = await db.query<{ message_uid: string }>(
+    'SELECT message_uid FROM email_import_logs WHERE account_id = ?',
+    [accountId]
+  );
+  for (const row of logRows) {
+    if (row.message_uid) keys.add(row.message_uid);
+  }
+  return keys;
+}
+
+export async function findProcessedEmailByFingerprint(
+  db: DbAdapter,
+  accountId: number,
+  fingerprint: string
+): Promise<{ id: number; status: string } | null> {
+  const row = await db.get<{ id: number; status: string }>(
+    'SELECT id, status FROM email_processed_messages WHERE account_id = ? AND message_fingerprint = ?',
+    [accountId, fingerprint]
+  );
+  return row ?? null;
+}
+
+export async function recordProcessedEmail(
+  db: DbAdapter,
+  params: {
+    accountId: number;
+    ownerId: number;
+    fingerprint: string;
+    messageIdHeader: string;
+    uidKey: string;
+    legacyUidKey: string;
+    status: 'imported' | 'skipped' | 'parse_error';
+  }
+): Promise<void> {
+  const existing = await findProcessedEmailByFingerprint(db, params.accountId, params.fingerprint);
+  if (existing) {
+    await db.run(
+      `UPDATE email_processed_messages
+       SET last_uid_key = ?, legacy_uid_key = ?, last_seen_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [params.uidKey, params.legacyUidKey, existing.id]
+    );
+    return;
+  }
+
+  try {
+    await db.run(
+      `INSERT INTO email_processed_messages (
+        account_id, owner_id, message_fingerprint, message_id_header,
+        last_uid_key, legacy_uid_key, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        params.accountId,
+        params.ownerId,
+        params.fingerprint,
+        params.messageIdHeader.slice(0, 500),
+        params.uidKey.slice(0, 250),
+        params.legacyUidKey.slice(0, 250),
+        params.status,
+      ]
+    );
+  } catch {
+    // Handle concurrent insert race cleanly
+    await db.run(
+      `UPDATE email_processed_messages
+       SET last_uid_key = ?, legacy_uid_key = ?, last_seen_at = CURRENT_TIMESTAMP
+       WHERE account_id = ? AND message_fingerprint = ?`,
+      [params.uidKey, params.legacyUidKey, params.accountId, params.fingerprint]
+    );
+  }
+}
+
+async function insertImportLogSafe(
+  db: DbAdapter,
+  params: {
+    accountId: number;
+    ownerId: number;
+    uidKey: string;
+    subject: string;
+    fromDisplay: string;
+    mailDate: string | null;
+    attachmentsImported: number;
+    documentIds: number[];
+    status: 'imported' | 'skipped' | 'error';
+    notes: string;
+  }
+): Promise<void> {
+  const existing = await db.get<{ id: number }>(
+    'SELECT id FROM email_import_logs WHERE account_id = ? AND message_uid = ?',
+    [params.accountId, params.uidKey]
+  );
+  if (existing) return;
+
+  try {
+    await db.run(
+      `INSERT INTO email_import_logs (
+        account_id, owner_id, message_uid, message_subject, message_from,
+        message_date, attachments_imported, document_ids_json, status, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        params.accountId,
+        params.ownerId,
+        params.uidKey.slice(0, 250),
+        params.subject.slice(0, 240),
+        params.fromDisplay.slice(0, 240),
+        params.mailDate,
+        params.attachmentsImported,
+        JSON.stringify(params.documentIds),
+        params.status,
+        params.notes.slice(0, 260),
+      ]
+    );
+  } catch {
+    // Ignore duplicate log row race
+  }
+}
+
 export async function pollEmailAccount(
   db: DbAdapter,
   account: EmailAccountRow,
@@ -1135,26 +1321,77 @@ export async function pollEmailAccount(
     const lock = await client.getMailboxLock(folderPath);
 
     try {
+      const mailboxObj = client.mailbox && typeof client.mailbox === 'object' ? client.mailbox : null;
+      const uidValidity =
+        mailboxObj && 'uidValidity' in mailboxObj && mailboxObj.uidValidity != null
+          ? String(mailboxObj.uidValidity)
+          : '0';
+
+      // Layer 1 (Zero-fetch): load all UIDs already remembered in Archivium's database
+      const knownUidKeys = await loadKnownUidKeys(db, account.id);
+
       const searchCriteria = account.only_unread ? { seen: false } : { all: true };
       const matchedUidsRaw = await client.search(searchCriteria, { uid: true });
-      const matchedUids = Array.isArray(matchedUidsRaw)
-        ? matchedUidsRaw.slice(-MAX_MESSAGES_PER_POLL)
-        : [];
+      const unseenUids = (Array.isArray(matchedUidsRaw) ? matchedUidsRaw : []).filter((uid) => {
+        const uidKey = `${folderPath}:${uidValidity}:${uid}`;
+        const legacyUidKey = `${folderPath}:${uid}`;
+        return !knownUidKeys.has(uidKey) && !knownUidKeys.has(legacyUidKey);
+      });
 
-      for (const uid of matchedUids) {
-        const uidKey = `${folderPath}:${uid}`;
-        const alreadyLogged = await db.get<{ id: number }>(
-          'SELECT id FROM email_import_logs WHERE account_id = ? AND message_uid = ?',
-          [account.id, uidKey]
+      const candidateUids = unseenUids.slice(-MAX_MESSAGES_PER_POLL);
+
+      for (const uid of candidateUids) {
+        const uidKey = `${folderPath}:${uidValidity}:${uid}`;
+        const legacyUidKey = `${folderPath}:${uid}`;
+
+        // Layer 2 (Lightweight Envelope check): verify immutable RFC 5322 Message-ID / envelope
+        // fingerprint BEFORE downloading full email source & attachments.
+        // Protects against user marking unread, moving folders, or IMAP UID changes.
+        const envMsg = await client.fetchOne(
+          String(uid),
+          { uid: true, envelope: true },
+          { uid: true }
         );
-        if (alreadyLogged) {
+        if (!envMsg) {
           continue;
         }
 
+        const envFromAddr = envMsg.envelope?.from?.[0]?.address || '';
+        const envSubject = envMsg.envelope?.subject || '';
+        const envDate = envMsg.envelope?.date ?? null;
+        const envFingerprint = computeMessageFingerprint({
+          messageId: envMsg.envelope?.messageId,
+          from: envFromAddr,
+          subject: envSubject,
+          date: envDate,
+        });
+
+        const alreadyRemembered = await findProcessedEmailByFingerprint(
+          db,
+          account.id,
+          envFingerprint.fingerprint
+        );
+        if (alreadyRemembered) {
+          // Bind new UID to existing Archivium ledger entry so next poll skips at Layer 1 with zero fetch
+          await recordProcessedEmail(db, {
+            accountId: account.id,
+            ownerId: account.owner_id,
+            fingerprint: envFingerprint.fingerprint,
+            messageIdHeader: envFingerprint.messageIdHeader,
+            uidKey,
+            legacyUidKey,
+            status: 'skipped',
+          });
+          knownUidKeys.add(uidKey);
+          knownUidKeys.add(legacyUidKey);
+          continue;
+        }
+
+        // Layer 3: Truly unseen email — download full source once and permanently record in Archivium
         scannedMessages += 1;
         const msg = await client.fetchOne(
           String(uid),
-          { uid: true, source: true, envelope: true },
+          { uid: true, source: true },
           { uid: true }
         );
         if (!msg || !msg.source) {
@@ -1167,35 +1404,110 @@ export async function pollEmailAccount(
           parsed = await simpleParser(msg.source);
         } catch (parseErr) {
           skippedMessages += 1;
-          await db.run(
-            `INSERT INTO email_import_logs (
-              account_id, owner_id, message_uid, message_subject, message_from,
-              message_date, attachments_imported, document_ids_json, status, notes
-            ) VALUES (?, ?, ?, ?, ?, NULL, 0, '[]', 'error', ?)`,
-            [
-              account.id,
-              account.owner_id,
-              uidKey,
-              msg.envelope?.subject || 'Unlesbare E-Mail',
-              msg.envelope?.from?.[0]?.address || 'Unbekannt',
-              parseErr instanceof Error ? parseErr.message.slice(0, 260) : 'MIME-Parsing fehlgeschlagen',
-            ]
-          );
+          await recordProcessedEmail(db, {
+            accountId: account.id,
+            ownerId: account.owner_id,
+            fingerprint: envFingerprint.fingerprint,
+            messageIdHeader: envFingerprint.messageIdHeader,
+            uidKey,
+            legacyUidKey,
+            status: 'parse_error',
+          });
+          await insertImportLogSafe(db, {
+            accountId: account.id,
+            ownerId: account.owner_id,
+            uidKey,
+            subject: envSubject || 'Unlesbare E-Mail',
+            fromDisplay: envFromAddr || 'Unbekannt',
+            mailDate: null,
+            attachmentsImported: 0,
+            documentIds: [],
+            status: 'error',
+            notes:
+              parseErr instanceof Error ? parseErr.message : 'MIME-Parsing fehlgeschlagen',
+          });
           continue;
         }
 
         const subject = (parsed.subject || '').trim() || '(Kein Betreff)';
-        const fromDisplay = parsed.from?.text?.trim() || parsed.from?.value?.[0]?.address || 'Unbekannt';
+        const fromDisplay =
+          parsed.from?.text?.trim() || parsed.from?.value?.[0]?.address || envFromAddr || 'Unbekannt';
+        const fromAddrParsed = parsed.from?.value?.[0]?.address || envFromAddr;
         const mailDate = formatDateIso(parsed.date);
+
+        const parsedFingerprint = computeMessageFingerprint({
+          messageId: parsed.messageId || envMsg.envelope?.messageId,
+          from: fromAddrParsed,
+          subject,
+          date: parsed.date || envDate,
+        });
+
+        // Double-check parsed Message-ID fingerprint in case envelope omitted Message-ID header
+        if (parsedFingerprint.fingerprint !== envFingerprint.fingerprint) {
+          const alreadyByParsedMid = await findProcessedEmailByFingerprint(
+            db,
+            account.id,
+            parsedFingerprint.fingerprint
+          );
+          if (alreadyByParsedMid) {
+            await recordProcessedEmail(db, {
+              accountId: account.id,
+              ownerId: account.owner_id,
+              fingerprint: parsedFingerprint.fingerprint,
+              messageIdHeader: parsedFingerprint.messageIdHeader,
+              uidKey,
+              legacyUidKey,
+              status: 'skipped',
+            });
+            await recordProcessedEmail(db, {
+              accountId: account.id,
+              ownerId: account.owner_id,
+              fingerprint: envFingerprint.fingerprint,
+              messageIdHeader: envFingerprint.messageIdHeader,
+              uidKey,
+              legacyUidKey,
+              status: 'skipped',
+            });
+            scannedMessages = Math.max(0, scannedMessages - 1);
+            continue;
+          }
+        }
 
         const ingestRes = await ingestMailItemAsDocuments(db, account, parsed);
         duplicateAttachments += ingestRes.duplicateCount;
+
+        const outcomeStatus: 'imported' | 'skipped' =
+          ingestRes.createdDocIds.length > 0 ? 'imported' : 'skipped';
+
+        // Permanently remember in Archivium DB (independent of user's mailbox state)
+        await recordProcessedEmail(db, {
+          accountId: account.id,
+          ownerId: account.owner_id,
+          fingerprint: parsedFingerprint.fingerprint,
+          messageIdHeader: parsedFingerprint.messageIdHeader,
+          uidKey,
+          legacyUidKey,
+          status: outcomeStatus,
+        });
+        if (envFingerprint.fingerprint !== parsedFingerprint.fingerprint) {
+          await recordProcessedEmail(db, {
+            accountId: account.id,
+            ownerId: account.owner_id,
+            fingerprint: envFingerprint.fingerprint,
+            messageIdHeader: envFingerprint.messageIdHeader,
+            uidKey,
+            legacyUidKey,
+            status: outcomeStatus,
+          });
+        }
+        knownUidKeys.add(uidKey);
+        knownUidKeys.add(legacyUidKey);
 
         if (ingestRes.createdDocIds.length > 0) {
           importedDocuments += ingestRes.createdDocIds.length;
           createdDocumentIds.push(...ingestRes.createdDocIds);
 
-          // Apply post-processing action on IMAP server only after successful import
+          // Apply optional post-processing action on IMAP server after successful import
           try {
             if (account.post_action === 'mark_read') {
               await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
@@ -1213,43 +1525,34 @@ export async function pollEmailAccount(
             );
           }
 
-          await db.run(
-            `INSERT INTO email_import_logs (
-              account_id, owner_id, message_uid, message_subject, message_from,
-              message_date, attachments_imported, document_ids_json, status, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'imported', ?)`,
-            [
-              account.id,
-              account.owner_id,
-              uidKey,
-              subject.slice(0, 240),
-              fromDisplay.slice(0, 240),
-              mailDate,
-              ingestRes.createdDocIds.length,
-              JSON.stringify(ingestRes.createdDocIds),
-              (
-                ingestRes.importSummary ||
-                `${ingestRes.createdDocIds.length} Dokument(e) importiert & Benutzer zugewiesen`
-              ).slice(0, 260),
-            ]
-          );
+          await insertImportLogSafe(db, {
+            accountId: account.id,
+            ownerId: account.owner_id,
+            uidKey,
+            subject,
+            fromDisplay,
+            mailDate,
+            attachmentsImported: ingestRes.createdDocIds.length,
+            documentIds: ingestRes.createdDocIds,
+            status: 'imported',
+            notes:
+              ingestRes.importSummary ||
+              `${ingestRes.createdDocIds.length} Dokument(e) importiert & Benutzer zugewiesen`,
+          });
         } else {
           skippedMessages += 1;
-          await db.run(
-            `INSERT INTO email_import_logs (
-              account_id, owner_id, message_uid, message_subject, message_from,
-              message_date, attachments_imported, document_ids_json, status, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, 0, '[]', 'skipped', ?)`,
-            [
-              account.id,
-              account.owner_id,
-              uidKey,
-              subject.slice(0, 240),
-              fromDisplay.slice(0, 240),
-              mailDate,
-              (ingestRes.skippedReason || 'Übersprungen').slice(0, 260),
-            ]
-          );
+          await insertImportLogSafe(db, {
+            accountId: account.id,
+            ownerId: account.owner_id,
+            uidKey,
+            subject,
+            fromDisplay,
+            mailDate,
+            attachmentsImported: 0,
+            documentIds: [],
+            status: 'skipped',
+            notes: ingestRes.skippedReason || 'Übersprungen',
+          });
         }
       }
     } finally {
@@ -1326,3 +1629,117 @@ export async function runDueEmailPolls(db: DbAdapter): Promise<void> {
     }
   }
 }
+
+export function parseEmailLedgerRetentionDays(raw?: string | number | null): number {
+  if (raw === null || raw === undefined) return DEFAULT_EMAIL_LEDGER_RETENTION_DAYS;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return DEFAULT_EMAIL_LEDGER_RETENTION_DAYS;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed)) return DEFAULT_EMAIL_LEDGER_RETENTION_DAYS;
+  if (parsed === 0) return 0;
+  if (parsed < 7) return 7;
+  if (parsed > 36500) return 36500;
+  return parsed;
+}
+
+async function loadEffectiveRetentionConfig(
+  db: DbAdapter
+): Promise<{ retentionDays: number; lockedByEnv: boolean }> {
+  const rows = await db.query<{ key: string; value: string }>(
+    'SELECT key, value FROM app_settings WHERE key = ?',
+    ['email_ledger_retention_days']
+  );
+  const settingsMap: Record<string, string> = {};
+  for (const r of rows) {
+    settingsMap[r.key] = r.value;
+  }
+  const resolved = resolveEffectiveAppSetting('EMAIL_LEDGER_RETENTION_DAYS', settingsMap);
+  return {
+    retentionDays: parseEmailLedgerRetentionDays(resolved.value),
+    lockedByEnv: resolved.lockedByEnv,
+  };
+}
+
+export async function getEmailLedgerStats(db: DbAdapter): Promise<EmailLedgerStats> {
+  const [processedRow, logsRow, retentionCfg] = await Promise.all([
+    db.get<{ cnt: number; oldest: string | null }>(
+      'SELECT COUNT(*) AS cnt, MIN(last_seen_at) AS oldest FROM email_processed_messages'
+    ),
+    db.get<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM email_import_logs'),
+    loadEffectiveRetentionConfig(db),
+  ]);
+
+  return {
+    processedCount: Number(processedRow?.cnt || 0),
+    logsCount: Number(logsRow?.cnt || 0),
+    oldestProcessedAt: processedRow?.oldest ? String(processedRow.oldest) : null,
+    retentionDays: retentionCfg.retentionDays,
+    retentionLockedByEnv: retentionCfg.lockedByEnv,
+  };
+}
+
+function formatSqlUtcTimestamp(date: Date): string {
+  return date.toISOString().slice(0, 19).replace('T', ' ');
+}
+
+export async function purgeExpiredEmailLedgerEntries(
+  db: DbAdapter,
+  overrideRetentionDays?: number
+): Promise<EmailLedgerPurgeResult> {
+  const retentionDays =
+    overrideRetentionDays !== undefined
+      ? parseEmailLedgerRetentionDays(overrideRetentionDays)
+      : (await loadEffectiveRetentionConfig(db)).retentionDays;
+
+  if (retentionDays <= 0) {
+    const stats = await getEmailLedgerStats(db);
+    return {
+      retentionDays: 0,
+      cutoffDate: null,
+      deletedProcessed: 0,
+      deletedLogs: 0,
+      remainingProcessed: stats.processedCount,
+      remainingLogs: stats.logsCount,
+    };
+  }
+
+  const cutoffDateObj = new Date(Date.now() - retentionDays * 86_400_000);
+  const cutoffSql = formatSqlUtcTimestamp(cutoffDateObj);
+
+  const deletedProcessedRes = await db.run(
+    'DELETE FROM email_processed_messages WHERE last_seen_at < ?',
+    [cutoffSql]
+  );
+  const deletedLogsRes = await db.run(
+    'DELETE FROM email_import_logs WHERE created_at < ?',
+    [cutoffSql]
+  );
+
+  const stats = await getEmailLedgerStats(db);
+  return {
+    retentionDays,
+    cutoffDate: cutoffDateObj.toISOString(),
+    deletedProcessed: Number(deletedProcessedRes.changes || 0),
+    deletedLogs: Number(deletedLogsRes.changes || 0),
+    remainingProcessed: stats.processedCount,
+    remainingLogs: stats.logsCount,
+  };
+}
+
+let lastPeriodicEmailLedgerPurgeMs = 0;
+const PERIODIC_PURGE_INTERVAL_MS = 6 * 60 * 60 * 1000; // every 6 hours
+
+export async function runPeriodicEmailLedgerPurge(db: DbAdapter): Promise<void> {
+  const now = Date.now();
+  if (now - lastPeriodicEmailLedgerPurgeMs < PERIODIC_PURGE_INTERVAL_MS) {
+    return;
+  }
+  lastPeriodicEmailLedgerPurgeMs = now;
+  const result = await purgeExpiredEmailLedgerEntries(db);
+  if (result.deletedProcessed > 0 || result.deletedLogs > 0) {
+    console.log(
+      `Email ledger retention purge (${result.retentionDays}d): removed ${result.deletedProcessed} processed entries and ${result.deletedLogs} import logs.`
+    );
+  }
+}
+

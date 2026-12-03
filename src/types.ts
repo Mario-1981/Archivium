@@ -201,6 +201,7 @@ export interface EmailAccountRecord {
   last_poll_status: 'idle' | 'ok' | 'error' | string;
   last_poll_message: string;
   total_imported_docs: number;
+  processed_messages_count?: number;
   has_password: boolean;
   password_from_env: boolean;
   created_at: string;
@@ -385,9 +386,27 @@ export interface AiConnectionTestResult {
   models: string[];
 }
 
+export interface EmailLedgerStats {
+  processedCount: number;
+  logsCount: number;
+  oldestProcessedAt: string | null;
+  retentionDays: number;
+  retentionLockedByEnv: boolean;
+}
+
+export interface EmailLedgerPurgeResult {
+  retentionDays: number;
+  cutoffDate: string | null;
+  deletedProcessed: number;
+  deletedLogs: number;
+  remainingProcessed: number;
+  remainingLogs: number;
+}
+
 export interface SystemSettingsPayload {
   restricted?: boolean;
   db?: DatabasePublicStatus;
+  emailLedger?: EmailLedgerStats;
   envLocks?: Record<string, boolean>;
   ai: {
     enabled: boolean;
@@ -426,6 +445,7 @@ export interface SystemSettingsPayload {
     ai_embedding_max_tokens?: number;
     ai_truncate_strategy?: 'head_tail' | 'head';
     app_url?: string;
+    email_ledger_retention_days?: number;
   };
 }
 

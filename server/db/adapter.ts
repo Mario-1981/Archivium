@@ -276,6 +276,22 @@ CREATE TABLE IF NOT EXISTS email_import_logs (
   UNIQUE(account_id, message_uid)
 );
 
+CREATE TABLE IF NOT EXISTS email_processed_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES email_accounts(id) ON DELETE CASCADE,
+  owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  message_fingerprint TEXT NOT NULL,
+  message_id_header TEXT NOT NULL DEFAULT '',
+  last_uid_key TEXT NOT NULL DEFAULT '',
+  legacy_uid_key TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'processed',
+  first_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+  last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(account_id, message_fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_epm_account_uid ON email_processed_messages(account_id, last_uid_key);
+CREATE INDEX IF NOT EXISTS idx_epm_account_legacy_uid ON email_processed_messages(account_id, legacy_uid_key);
+
 CREATE TABLE IF NOT EXISTS api_keys (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -588,6 +604,24 @@ CREATE TABLE IF NOT EXISTS email_import_logs (
   CONSTRAINT fk_eil_account FOREIGN KEY (account_id) REFERENCES email_accounts(id) ON DELETE CASCADE,
   CONSTRAINT fk_eil_owner FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
   INDEX idx_eil_account (account_id, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS email_processed_messages (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  account_id BIGINT NOT NULL,
+  owner_id BIGINT NOT NULL,
+  message_fingerprint VARCHAR(128) NOT NULL,
+  message_id_header VARCHAR(512) NOT NULL DEFAULT '',
+  last_uid_key VARCHAR(255) NOT NULL DEFAULT '',
+  legacy_uid_key VARCHAR(255) NOT NULL DEFAULT '',
+  status VARCHAR(32) NOT NULL DEFAULT 'processed',
+  first_seen_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_seen_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_epm_acc_fp (account_id, message_fingerprint),
+  CONSTRAINT fk_epm_account FOREIGN KEY (account_id) REFERENCES email_accounts(id) ON DELETE CASCADE,
+  CONSTRAINT fk_epm_owner FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
+  INDEX idx_epm_account_uid (account_id, last_uid_key),
+  INDEX idx_epm_account_legacy_uid (account_id, legacy_uid_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS api_keys (
@@ -1240,6 +1274,25 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
         );
       }
     }
+
+    // 10. Ensure permanent tamper-proof email_processed_messages ledger exists
+    await adapter.exec(`
+      CREATE TABLE IF NOT EXISTS email_processed_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES email_accounts(id) ON DELETE CASCADE,
+        owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        message_fingerprint TEXT NOT NULL,
+        message_id_header TEXT NOT NULL DEFAULT '',
+        last_uid_key TEXT NOT NULL DEFAULT '',
+        legacy_uid_key TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'processed',
+        first_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+        last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(account_id, message_fingerprint)
+      );
+      CREATE INDEX IF NOT EXISTS idx_epm_account_uid ON email_processed_messages(account_id, last_uid_key);
+      CREATE INDEX IF NOT EXISTS idx_epm_account_legacy_uid ON email_processed_messages(account_id, legacy_uid_key);
+    `);
     return;
   }
 
@@ -1398,6 +1451,26 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
       await adapter.exec('ALTER TABLE email_accounts MODIFY COLUMN email_pdf_keywords TEXT NOT NULL');
     }
   }
+
+  await adapter.exec(`
+    CREATE TABLE IF NOT EXISTS email_processed_messages (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      account_id BIGINT NOT NULL,
+      owner_id BIGINT NOT NULL,
+      message_fingerprint VARCHAR(128) NOT NULL,
+      message_id_header VARCHAR(512) NOT NULL DEFAULT '',
+      last_uid_key VARCHAR(255) NOT NULL DEFAULT '',
+      legacy_uid_key VARCHAR(255) NOT NULL DEFAULT '',
+      status VARCHAR(32) NOT NULL DEFAULT 'processed',
+      first_seen_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_seen_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY uq_epm_acc_fp (account_id, message_fingerprint),
+      CONSTRAINT fk_epm_account FOREIGN KEY (account_id) REFERENCES email_accounts(id) ON DELETE CASCADE,
+      CONSTRAINT fk_epm_owner FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
+      INDEX idx_epm_account_uid (account_id, last_uid_key),
+      INDEX idx_epm_account_legacy_uid (account_id, legacy_uid_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
 }
 
 const DEFAULT_CALENDAR_CATEGORIES: ReadonlyArray<{
@@ -1765,6 +1838,7 @@ export async function exportMariaDbMigrationDump(db: DbAdapter): Promise<string>
     'calendar_events',
     'email_accounts',
     'email_import_logs',
+    'email_processed_messages',
     'app_settings',
   ];
 
@@ -1809,6 +1883,7 @@ export async function exportSqliteMigrationDump(db: DbAdapter): Promise<string> 
     'calendar_events',
     'email_accounts',
     'email_import_logs',
+    'email_processed_messages',
     'app_settings',
   ];
 

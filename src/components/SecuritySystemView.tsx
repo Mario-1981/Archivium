@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowLeftRight,
   Check,
+  Clock,
   Copy,
   Cpu,
   Database,
@@ -12,12 +13,15 @@ import {
   RefreshCw,
   Server,
   Sliders,
+  Trash2,
 } from 'lucide-react';
 import { apiRequest, downloadAuthenticatedFile, formatBytes } from '../lib/api';
 import type {
   AiConnectionTestResult,
   DatabaseConversionReport,
   DatabasePublicStatus,
+  EmailLedgerPurgeResult,
+  EmailLedgerStats,
   MariaDbTestResult,
   SsoProviderRecord,
   SystemSettingsPayload,
@@ -159,6 +163,25 @@ export function SecuritySystemView({
   const [switchAfterConvert, setSwitchAfterConvert] = useState(true);
   const [conversionReport, setConversionReport] = useState<DatabaseConversionReport | null>(null);
 
+  // Email ledger retention policy state
+  const RETENTION_PRESET_VALUES = new Set(['0', '90', '180', '365', '730', '1095', '1825', '3650']);
+  const initialRetention = String(
+    systemSettings?.emailLedger?.retentionDays ??
+      systemSettings?.settings?.email_ledger_retention_days ??
+      0
+  );
+  const [ledgerPreset, setLedgerPreset] = useState<string>(
+    RETENTION_PRESET_VALUES.has(initialRetention) ? initialRetention : 'custom'
+  );
+  const [ledgerCustomDays, setLedgerCustomDays] = useState<string>(
+    initialRetention === '0' ? '365' : initialRetention
+  );
+  const [ledgerStats, setLedgerStats] = useState<EmailLedgerStats | null>(
+    systemSettings?.emailLedger ?? null
+  );
+  const [ledgerBusy, setLedgerBusy] = useState<'save' | 'purge' | null>(null);
+  const [lastPurgeResult, setLastPurgeResult] = useState<EmailLedgerPurgeResult | null>(null);
+
   const envLocks = systemSettings?.envLocks || {};
   const dbEnvLocks = systemSettings?.db?.envLocks;
 
@@ -194,6 +217,14 @@ export function SecuritySystemView({
       setConvertDirection(
         systemSettings.db.activeDriver === 'mariadb' ? 'mariadb_to_sqlite' : 'sqlite_to_mariadb'
       );
+    }
+    if (systemSettings?.emailLedger) {
+      setLedgerStats(systemSettings.emailLedger);
+      const daysStr = String(systemSettings.emailLedger.retentionDays);
+      setLedgerPreset(RETENTION_PRESET_VALUES.has(daysStr) ? daysStr : 'custom');
+      if (systemSettings.emailLedger.retentionDays > 0) {
+        setLedgerCustomDays(daysStr);
+      }
     }
   }, [systemSettings]);
 
@@ -561,6 +592,109 @@ export function SecuritySystemView({
       await downloadAuthenticatedFile(url, filename);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Download fehlgeschlagen.');
+    }
+  }
+
+  function formatRetentionLabel(days: number): string {
+    if (days <= 0) return 'Für immer (unbegrenzt)';
+    if (days === 90) return '90 Tage (3 Monate)';
+    if (days === 180) return '180 Tage (6 Monate)';
+    if (days === 365) return '1 Jahr (365 Tage)';
+    if (days === 730) return '2 Jahre (730 Tage)';
+    if (days === 1095) return '3 Jahre (1.095 Tage)';
+    if (days === 1825) return '5 Jahre (1.825 Tage)';
+    if (days === 3650) return '10 Jahre (3.650 Tage)';
+    return `${days.toLocaleString('de-DE')} Tage`;
+  }
+
+  function formatTimestampDe(ts: string | null | undefined): string {
+    if (!ts) return 'Noch keine Einträge';
+    const iso = ts.includes('T') ? ts : ts.replace(' ', 'T') + 'Z';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return ts;
+    return d.toLocaleDateString('de-DE', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    });
+  }
+
+  async function handleSaveEmailLedgerRetention(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setLastPurgeResult(null);
+
+    const parsedDays =
+      ledgerPreset === 'custom' ? Number(ledgerCustomDays.trim()) : Number(ledgerPreset);
+    if (!Number.isInteger(parsedDays) || (parsedDays !== 0 && (parsedDays < 7 || parsedDays > 36500))) {
+      setError('Bitte 0 (für immer) oder eine ganze Zahl zwischen 7 und 36.500 Tagen angeben.');
+      return;
+    }
+
+    setLedgerBusy('save');
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        emailLedger?: EmailLedgerStats;
+        skippedEnvLocked?: string[];
+      }>('/api/v1/system/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ email_ledger_retention_days: parsedDays }),
+      });
+      if (res.emailLedger) {
+        setLedgerStats(res.emailLedger);
+      }
+      if (res.skippedEnvLocked && res.skippedEnvLocked.includes('EMAIL_LEDGER_RETENTION_DAYS')) {
+        setFeedback(
+          'Speicherfrist ist über die Server-Umgebungsvariable EMAIL_LEDGER_RETENTION_DAYS schreibgeschützt.'
+        );
+      } else {
+        setFeedback(
+          `E-Mail-Merkliste Speicherfrist gespeichert: ${formatRetentionLabel(parsedDays)}.`
+        );
+      }
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Speicherfrist konnte nicht gespeichert werden.'
+      );
+    } finally {
+      setLedgerBusy(null);
+    }
+  }
+
+  async function handlePurgeEmailLedger() {
+    setError(null);
+    setFeedback(null);
+    setLedgerBusy('purge');
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        result: EmailLedgerPurgeResult;
+        emailLedger: EmailLedgerStats;
+      }>('/api/v1/system/email-ledger/purge', {
+        method: 'POST',
+      });
+      setLedgerStats(res.emailLedger);
+      setLastPurgeResult(res.result);
+      const totalRemoved = res.result.deletedProcessed + res.result.deletedLogs;
+      if (res.result.retentionDays === 0) {
+        setFeedback('Speicherfrist steht auf „Für immer“ — es wurden keine Einträge entfernt.');
+      } else if (totalRemoved === 0) {
+        setFeedback(
+          `Bereinigung abgeschlossen: Keine Einträge älter als ${formatRetentionLabel(res.result.retentionDays)} gefunden.`
+        );
+      } else {
+        setFeedback(
+          `Bereinigung abgeschlossen: ${res.result.deletedProcessed} gemerkte E-Mail(s) und ${res.result.deletedLogs} Protokolleinträge entfernt.`
+        );
+      }
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Bereinigung fehlgeschlagen.');
+    } finally {
+      setLedgerBusy(null);
     }
   }
 
@@ -1443,6 +1577,173 @@ export function SecuritySystemView({
               </div>
             )}
           </div>
+
+          {/* 1b. E-Mail-Merkliste & Datenbank-Aufbewahrung */}
+          <form
+            onSubmit={handleSaveEmailLedgerRetention}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                  E-Mail-Merkliste &amp; Speicherfrist (Datenbank-Größenkontrolle)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-2xl">
+                  Archivium merkt sich jede bereits geprüfte E-Mail unabhängig vom Postfach-Status,
+                  damit E-Mails nicht erneut eingelesen werden. Hier legen Sie fest, wie lange diese
+                  Merkliste und das Abrufprotokoll gespeichert bleiben, bevor alte Einträge
+                  automatisch bereinigt werden.
+                </p>
+              </div>
+              <div className="text-right shrink-0">
+                <p className="text-[11px] text-slate-500">Aktive Regel</p>
+                <p className="font-mono text-sm font-semibold text-teal-700 dark:text-teal-400">
+                  {formatRetentionLabel(ledgerStats?.retentionDays ?? 0)}
+                </p>
+              </div>
+            </div>
+
+            <dl className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-200 dark:border-slate-800 text-xs">
+              <div>
+                <dt className="text-slate-500">Gemerkte E-Mails (Merkliste)</dt>
+                <dd className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                  {(ledgerStats?.processedCount ?? 0).toLocaleString('de-DE')}
+                </dd>
+                <dd className="text-[11px] text-slate-500 mt-0.5">
+                  Manipulationssicherer Duplikatschutz
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-500">E-Mail-Abrufprotokolle</dt>
+                <dd className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                  {(ledgerStats?.logsCount ?? 0).toLocaleString('de-DE')}
+                </dd>
+                <dd className="text-[11px] text-slate-500 mt-0.5">
+                  Historie einzelner IMAP-Importschritte
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-500">Ältester Merklisten-Eintrag</dt>
+                <dd className="font-mono text-sm font-medium tabular-nums text-slate-900 dark:text-slate-100 mt-1">
+                  {formatTimestampDe(ledgerStats?.oldestProcessedAt)}
+                </dd>
+                <dd className="text-[11px] text-slate-500 mt-0.5">
+                  Automatische Bereinigung alle 6 Stunden
+                </dd>
+              </div>
+            </dl>
+
+            <div className="grid grid-cols-1 sm:grid-cols-6 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800 items-end">
+              <div className={ledgerPreset === 'custom' ? 'sm:col-span-4' : 'sm:col-span-6'}>
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>Aufbewahrungsdauer der E-Mail-Merkliste</span>
+                  {(ledgerStats?.retentionLockedByEnv || envLocks.EMAIL_LEDGER_RETENTION_DAYS) && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" /> ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <select
+                  disabled={
+                    !canManageSettings ||
+                    ledgerBusy !== null ||
+                    Boolean(ledgerStats?.retentionLockedByEnv || envLocks.EMAIL_LEDGER_RETENTION_DAYS)
+                  }
+                  value={ledgerPreset}
+                  onChange={(e) => setLedgerPreset(e.target.value)}
+                  className={`w-full px-3 py-2 text-sm border rounded-lg ${
+                    ledgerStats?.retentionLockedByEnv || envLocks.EMAIL_LEDGER_RETENTION_DAYS
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                >
+                  <option value="0">Für immer speichern (keine automatische Löschung)</option>
+                  <option value="90">90 Tage (3 Monate)</option>
+                  <option value="180">180 Tage (6 Monate)</option>
+                  <option value="365">1 Jahr (365 Tage)</option>
+                  <option value="730">2 Jahre (730 Tage)</option>
+                  <option value="1095">3 Jahre (1.095 Tage)</option>
+                  <option value="1825">5 Jahre (1.825 Tage)</option>
+                  <option value="3650">10 Jahre (3.650 Tage)</option>
+                  <option value="custom">Benutzerdefiniert (Anzahl Tage festlegen)</option>
+                </select>
+              </div>
+
+              {ledgerPreset === 'custom' && (
+                <div className="sm:col-span-2">
+                  <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    Tage (7–36.500)
+                  </label>
+                  <input
+                    type="number"
+                    min={7}
+                    max={36500}
+                    required
+                    disabled={
+                      !canManageSettings ||
+                      ledgerBusy !== null ||
+                      Boolean(
+                        ledgerStats?.retentionLockedByEnv || envLocks.EMAIL_LEDGER_RETENTION_DAYS
+                      )
+                    }
+                    value={ledgerCustomDays}
+                    onChange={(e) => setLedgerCustomDays(e.target.value)}
+                    placeholder="365"
+                    className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+              )}
+            </div>
+
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              Hinweis: Archivierte Dokumente und PDFs bleiben von dieser Bereinigung vollständig
+              unberührt — es werden ausschließlich abgelaufene Einträge aus der internen
+              E-Mail-Merkliste sowie dem Abrufprotokoll entfernt.
+            </p>
+
+            {lastPurgeResult && (
+              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                Letzte Bereinigung: {lastPurgeResult.deletedProcessed} Merklisten-Einträge &amp;{' '}
+                {lastPurgeResult.deletedLogs} Protokolle entfernt · Verbleibend:{' '}
+                {lastPurgeResult.remainingProcessed} / {lastPurgeResult.remainingLogs}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                type="submit"
+                disabled={
+                  !canManageSettings ||
+                  ledgerBusy !== null ||
+                  Boolean(ledgerStats?.retentionLockedByEnv || envLocks.EMAIL_LEDGER_RETENTION_DAYS)
+                }
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              >
+                {ledgerBusy === 'save' ? 'Speichere…' : 'Speicherfrist speichern'}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  !canManageSettings ||
+                  ledgerBusy !== null ||
+                  (ledgerStats?.retentionDays ?? 0) === 0
+                }
+                onClick={() => void handlePurgeEmailLedger()}
+                title={
+                  (ledgerStats?.retentionDays ?? 0) === 0
+                    ? 'Bei „Für immer“ werden keine Einträge gelöscht'
+                    : 'Jetzt alle abgelaufenen Merklisten- & Protokolleinträge entfernen'
+                }
+                className="px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {ledgerBusy === 'purge'
+                  ? 'Bereinige…'
+                  : 'Abgelaufene Einträge jetzt bereinigen'}
+              </button>
+            </div>
+          </form>
 
           {/* 2. MariaDB einfach konfigurieren */}
           <form

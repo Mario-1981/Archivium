@@ -595,7 +595,11 @@ export function MailAccountsView({
             <p>
               Jedes abgerufene Dokument aus Ihren Postfächern wird automatisch{' '}
               <span className="font-mono text-slate-900 dark:text-slate-100">@{currentUser.username}</span>{' '}
-              als Eigentümer zugewiesen, auf Duplikate geprüft und durch die OCR-Pipeline
+              als Eigentümer zugewiesen, über eine interne{' '}
+              <span className="font-medium text-slate-800 dark:text-slate-200">
+                Message-ID- &amp; Fingerabdruck-Merkliste
+              </span>{' '}
+              unabhängig von Gelesen-Status oder Ordner-Verschiebungen nur einmalig verarbeitet und durch die OCR-Pipeline
               {aiEnabled ? ' sowie KI-Kategorisierung & Kalender-Erkennung' : ''} geschleust.
             </p>
           </div>
@@ -726,6 +730,11 @@ export function MailAccountsView({
                         {acc.total_imported_docs}
                       </p>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">Dokumente</p>
+                      {typeof acc.processed_messages_count === 'number' && acc.processed_messages_count > 0 && (
+                        <p className="text-[10px] font-mono text-slate-400 tabular-nums mt-0.5">
+                          {acc.processed_messages_count} Mails gemerkt
+                        </p>
+                      )}
                     </div>
                   </div>
 
