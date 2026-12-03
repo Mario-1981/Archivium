@@ -474,6 +474,15 @@ export interface StorageMigrationReport {
   errors: string[];
 }
 
+export interface AiProviderContextLimits {
+  contextMaxTokens: number;
+  maxOutputTokens: number;
+  embeddingMaxTokens: number;
+  truncateStrategy: 'head_tail' | 'head';
+  maxInputChars: number;
+  maxEmbeddingChars: number;
+}
+
 export interface SystemSettingsPayload {
   restricted?: boolean;
   db?: DatabasePublicStatus;
@@ -483,8 +492,18 @@ export interface SystemSettingsPayload {
   ai: {
     enabled: boolean;
     provider: 'openai-compatible' | 'ollama' | 'unconfigured';
+    fallbackEnabled?: boolean;
+    fallbackProvider?: 'openai-compatible' | 'ollama' | null;
+    llmProvider?: 'openai-compatible' | 'ollama' | 'unconfigured';
+    llmFallbackProvider?: 'openai-compatible' | 'ollama' | null;
     llmModel: string;
+    llmFallbackModel?: string;
+    embeddingProvider?: 'openai-compatible' | 'ollama' | 'unconfigured';
+    embeddingFallbackProvider?: 'openai-compatible' | 'ollama' | null;
     embeddingModel: string;
+    embeddingFallbackModel?: string;
+    preferLlmProvider?: 'auto' | 'openai-compatible' | 'ollama';
+    preferEmbeddingProvider?: 'auto' | 'openai-compatible' | 'ollama';
     openaiBaseUrlConfigured: boolean;
     openaiApiKeyConfigured?: boolean;
     ollamaBaseUrlConfigured?: boolean;
@@ -497,6 +516,8 @@ export interface SystemSettingsPayload {
     maxOutputTokens?: number;
     embeddingMaxTokens?: number;
     truncateStrategy?: 'head_tail' | 'head';
+    openaiLimits?: AiProviderContextLimits;
+    ollamaLimits?: AiProviderContextLimits;
   };
   settings?: {
     ai_enabled: boolean;
@@ -505,13 +526,22 @@ export interface SystemSettingsPayload {
     ai_auto_calendar: boolean;
     ai_auto_embed: boolean;
     ai_prefer_provider: 'auto' | 'openai-compatible' | 'ollama';
+    ai_prefer_llm_provider?: 'auto' | 'openai-compatible' | 'ollama';
+    ai_prefer_embedding_provider?: 'auto' | 'openai-compatible' | 'ollama';
+    ai_fallback_on_error?: boolean;
     ocr_language: string;
     openai_api_base_url?: string;
     openai_llm_model: string;
     openai_embedding_model: string;
+    openai_context_max_tokens?: number;
+    openai_max_output_tokens?: number;
+    openai_embedding_max_tokens?: number;
     ollama_api_base_url?: string;
     ollama_llm_model?: string;
     ollama_embedding_model?: string;
+    ollama_context_max_tokens?: number;
+    ollama_max_output_tokens?: number;
+    ollama_embedding_max_tokens?: number;
     ai_context_max_tokens?: number;
     ai_max_output_tokens?: number;
     ai_embedding_max_tokens?: number;

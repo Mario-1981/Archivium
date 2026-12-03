@@ -49,9 +49,18 @@ export type AppSettingEnvKey =
   | 'OPENAI_API_BASE_URL'
   | 'OPENAI_LLM_MODEL'
   | 'OPENAI_EMBEDDING_MODEL'
+  | 'OPENAI_CONTEXT_MAX_TOKENS'
+  | 'OPENAI_MAX_OUTPUT_TOKENS'
+  | 'OPENAI_EMBEDDING_MAX_TOKENS'
   | 'OLLAMA_API_BASE_URL'
   | 'OLLAMA_LLM_MODEL'
   | 'OLLAMA_EMBEDDING_MODEL'
+  | 'OLLAMA_CONTEXT_MAX_TOKENS'
+  | 'OLLAMA_MAX_OUTPUT_TOKENS'
+  | 'OLLAMA_EMBEDDING_MAX_TOKENS'
+  | 'AI_PREFER_LLM_PROVIDER'
+  | 'AI_PREFER_EMBEDDING_PROVIDER'
+  | 'AI_FALLBACK_ON_ERROR'
   | 'AI_CONTEXT_MAX_TOKENS'
   | 'AI_MAX_OUTPUT_TOKENS'
   | 'AI_EMBEDDING_MAX_TOKENS'
@@ -59,14 +68,34 @@ export type AppSettingEnvKey =
   | 'OCR_LANGUAGE'
   | 'EMAIL_LEDGER_RETENTION_DAYS';
 
-const APP_SETTING_KEY_MAP: Record<AppSettingEnvKey, { dbKey: string; defaultValue: string }> = {
+const APP_SETTING_KEY_MAP: Record<
+  AppSettingEnvKey,
+  { dbKey: string; defaultValue: string; allowEmptyOverride?: boolean }
+> = {
   APP_URL: { dbKey: 'app_url', defaultValue: '' },
   OPENAI_API_BASE_URL: { dbKey: 'openai_api_base_url', defaultValue: '' },
-  OPENAI_LLM_MODEL: { dbKey: 'openai_llm_model', defaultValue: 'gpt-4o-mini' },
-  OPENAI_EMBEDDING_MODEL: { dbKey: 'openai_embedding_model', defaultValue: 'text-embedding-3-small' },
+  OPENAI_LLM_MODEL: { dbKey: 'openai_llm_model', defaultValue: 'gpt-4o-mini', allowEmptyOverride: true },
+  OPENAI_EMBEDDING_MODEL: {
+    dbKey: 'openai_embedding_model',
+    defaultValue: 'text-embedding-3-small',
+    allowEmptyOverride: true,
+  },
+  OPENAI_CONTEXT_MAX_TOKENS: { dbKey: 'openai_context_max_tokens', defaultValue: '32768' },
+  OPENAI_MAX_OUTPUT_TOKENS: { dbKey: 'openai_max_output_tokens', defaultValue: '4096' },
+  OPENAI_EMBEDDING_MAX_TOKENS: { dbKey: 'openai_embedding_max_tokens', defaultValue: '8192' },
   OLLAMA_API_BASE_URL: { dbKey: 'ollama_api_base_url', defaultValue: '' },
-  OLLAMA_LLM_MODEL: { dbKey: 'ollama_llm_model', defaultValue: 'llama3.2' },
-  OLLAMA_EMBEDDING_MODEL: { dbKey: 'ollama_embedding_model', defaultValue: 'nomic-embed-text' },
+  OLLAMA_LLM_MODEL: { dbKey: 'ollama_llm_model', defaultValue: 'llama3.2', allowEmptyOverride: true },
+  OLLAMA_EMBEDDING_MODEL: {
+    dbKey: 'ollama_embedding_model',
+    defaultValue: 'nomic-embed-text',
+    allowEmptyOverride: true,
+  },
+  OLLAMA_CONTEXT_MAX_TOKENS: { dbKey: 'ollama_context_max_tokens', defaultValue: '8192' },
+  OLLAMA_MAX_OUTPUT_TOKENS: { dbKey: 'ollama_max_output_tokens', defaultValue: '2048' },
+  OLLAMA_EMBEDDING_MAX_TOKENS: { dbKey: 'ollama_embedding_max_tokens', defaultValue: '2048' },
+  AI_PREFER_LLM_PROVIDER: { dbKey: 'ai_prefer_llm_provider', defaultValue: 'auto' },
+  AI_PREFER_EMBEDDING_PROVIDER: { dbKey: 'ai_prefer_embedding_provider', defaultValue: 'auto' },
+  AI_FALLBACK_ON_ERROR: { dbKey: 'ai_fallback_on_error', defaultValue: 'false' },
   AI_CONTEXT_MAX_TOKENS: { dbKey: 'ai_context_max_tokens', defaultValue: '8192' },
   AI_MAX_OUTPUT_TOKENS: { dbKey: 'ai_max_output_tokens', defaultValue: '2048' },
   AI_EMBEDDING_MAX_TOKENS: { dbKey: 'ai_embedding_max_tokens', defaultValue: '2048' },
@@ -99,11 +128,19 @@ export function resolveEffectiveAppSetting(
       lockedByEnv: true,
     };
   }
+  const hasExplicitDbEntry = Object.prototype.hasOwnProperty.call(settings, meta.dbKey);
   const dbVal = (settings[meta.dbKey] || '').trim();
   if (dbVal.length > 0) {
     return {
       value: dbVal,
       source: 'system',
+      lockedByEnv: false,
+    };
+  }
+  if (meta.allowEmptyOverride && hasExplicitDbEntry) {
+    return {
+      value: '',
+      source: 'unset',
       lockedByEnv: false,
     };
   }
@@ -124,9 +161,18 @@ export function getAllEnvLocks(): Record<string, boolean> {
     OPENAI_API_BASE_URL: isEnvVarSet('OPENAI_API_BASE_URL'),
     OPENAI_LLM_MODEL: isEnvVarSet('OPENAI_LLM_MODEL'),
     OPENAI_EMBEDDING_MODEL: isEnvVarSet('OPENAI_EMBEDDING_MODEL'),
+    OPENAI_CONTEXT_MAX_TOKENS: isEnvVarSet('OPENAI_CONTEXT_MAX_TOKENS'),
+    OPENAI_MAX_OUTPUT_TOKENS: isEnvVarSet('OPENAI_MAX_OUTPUT_TOKENS'),
+    OPENAI_EMBEDDING_MAX_TOKENS: isEnvVarSet('OPENAI_EMBEDDING_MAX_TOKENS'),
     OLLAMA_API_BASE_URL: isEnvVarSet('OLLAMA_API_BASE_URL'),
     OLLAMA_LLM_MODEL: isEnvVarSet('OLLAMA_LLM_MODEL'),
     OLLAMA_EMBEDDING_MODEL: isEnvVarSet('OLLAMA_EMBEDDING_MODEL'),
+    OLLAMA_CONTEXT_MAX_TOKENS: isEnvVarSet('OLLAMA_CONTEXT_MAX_TOKENS'),
+    OLLAMA_MAX_OUTPUT_TOKENS: isEnvVarSet('OLLAMA_MAX_OUTPUT_TOKENS'),
+    OLLAMA_EMBEDDING_MAX_TOKENS: isEnvVarSet('OLLAMA_EMBEDDING_MAX_TOKENS'),
+    AI_PREFER_LLM_PROVIDER: isEnvVarSet('AI_PREFER_LLM_PROVIDER'),
+    AI_PREFER_EMBEDDING_PROVIDER: isEnvVarSet('AI_PREFER_EMBEDDING_PROVIDER'),
+    AI_FALLBACK_ON_ERROR: isEnvVarSet('AI_FALLBACK_ON_ERROR'),
     AI_CONTEXT_MAX_TOKENS: isEnvVarSet('AI_CONTEXT_MAX_TOKENS'),
     AI_MAX_OUTPUT_TOKENS: isEnvVarSet('AI_MAX_OUTPUT_TOKENS'),
     AI_EMBEDDING_MAX_TOKENS: isEnvVarSet('AI_EMBEDDING_MAX_TOKENS'),
@@ -168,12 +214,18 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
   const openaiBase = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings);
   const openaiLlm = resolveEffectiveAppSetting('OPENAI_LLM_MODEL', settings);
   const openaiEmbed = resolveEffectiveAppSetting('OPENAI_EMBEDDING_MODEL', settings);
+  const openaiContextMax = resolveEffectiveAppSetting('OPENAI_CONTEXT_MAX_TOKENS', settings);
+  const openaiMaxOutput = resolveEffectiveAppSetting('OPENAI_MAX_OUTPUT_TOKENS', settings);
+  const openaiEmbedMax = resolveEffectiveAppSetting('OPENAI_EMBEDDING_MAX_TOKENS', settings);
   const ollamaBase = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings);
   const ollamaLlm = resolveEffectiveAppSetting('OLLAMA_LLM_MODEL', settings);
   const ollamaEmbed = resolveEffectiveAppSetting('OLLAMA_EMBEDDING_MODEL', settings);
-  const aiContextMax = resolveEffectiveAppSetting('AI_CONTEXT_MAX_TOKENS', settings);
-  const aiMaxOutput = resolveEffectiveAppSetting('AI_MAX_OUTPUT_TOKENS', settings);
-  const aiEmbedMax = resolveEffectiveAppSetting('AI_EMBEDDING_MAX_TOKENS', settings);
+  const ollamaContextMax = resolveEffectiveAppSetting('OLLAMA_CONTEXT_MAX_TOKENS', settings);
+  const ollamaMaxOutput = resolveEffectiveAppSetting('OLLAMA_MAX_OUTPUT_TOKENS', settings);
+  const ollamaEmbedMax = resolveEffectiveAppSetting('OLLAMA_EMBEDDING_MAX_TOKENS', settings);
+  const aiPreferLlm = resolveEffectiveAppSetting('AI_PREFER_LLM_PROVIDER', settings);
+  const aiPreferEmbedding = resolveEffectiveAppSetting('AI_PREFER_EMBEDDING_PROVIDER', settings);
+  const aiFallbackOnError = resolveEffectiveAppSetting('AI_FALLBACK_ON_ERROR', settings);
   const aiTruncateStrategy = resolveEffectiveAppSetting('AI_TRUNCATE_STRATEGY', settings);
   const ocrLang = resolveEffectiveAppSetting('OCR_LANGUAGE', settings);
   const emailLedgerRetention = resolveEffectiveAppSetting('EMAIL_LEDGER_RETENTION_DAYS', settings);
@@ -448,52 +500,141 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
       placeholder: 'nomic-embed-text',
     },
     {
-      key: 'AI_CONTEXT_MAX_TOKENS',
-      label: 'LLM-Kontextlänge (max. Token)',
-      description:
-        'Maximales Kontextfenster für LLM-Anfragen (512–262.144 Token; setzt bei Ollama auch num_ctx und begrenzt das Dokument-Eingabebudget).',
+      key: 'OPENAI_CONTEXT_MAX_TOKENS',
+      label: 'OpenAI-kompatible LLM-Kontextlänge (max. Token)',
+      description: 'Maximales Kontextfenster für OpenAI-kompatible LLM-Anfragen (512–262.144 Token).',
       category: 'ai_ocr',
       inputType: 'number',
-      value: aiContextMax.value,
-      isSet: Boolean(aiContextMax.value),
-      source: aiContextMax.source,
-      lockedByEnv: aiContextMax.lockedByEnv,
-      readOnly: aiContextMax.lockedByEnv,
-      readOnlyReason: aiContextMax.lockedByEnv ? envLockReason : null,
+      value: openaiContextMax.value,
+      isSet: Boolean(openaiContextMax.value),
+      source: openaiContextMax.source,
+      lockedByEnv: openaiContextMax.lockedByEnv,
+      readOnly: openaiContextMax.lockedByEnv,
+      readOnlyReason: openaiContextMax.lockedByEnv ? envLockReason : null,
+      defaultValue: '32768',
+      placeholder: '32768',
+    },
+    {
+      key: 'OPENAI_MAX_OUTPUT_TOKENS',
+      label: 'OpenAI-kompatible max. Antwortlänge (max_tokens)',
+      description: 'Maximale Antwortlänge pro OpenAI-kompatiblem LLM-Aufruf (128–32.768 Token).',
+      category: 'ai_ocr',
+      inputType: 'number',
+      value: openaiMaxOutput.value,
+      isSet: Boolean(openaiMaxOutput.value),
+      source: openaiMaxOutput.source,
+      lockedByEnv: openaiMaxOutput.lockedByEnv,
+      readOnly: openaiMaxOutput.lockedByEnv,
+      readOnlyReason: openaiMaxOutput.lockedByEnv ? envLockReason : null,
+      defaultValue: '4096',
+      placeholder: '4096',
+    },
+    {
+      key: 'OPENAI_EMBEDDING_MAX_TOKENS',
+      label: 'OpenAI-kompatible Embedding-Kontextlänge (max. Token)',
+      description: 'Maximale Eingabelänge für OpenAI-kompatible Vektor-Embeddings (128–32.768 Token).',
+      category: 'ai_ocr',
+      inputType: 'number',
+      value: openaiEmbedMax.value,
+      isSet: Boolean(openaiEmbedMax.value),
+      source: openaiEmbedMax.source,
+      lockedByEnv: openaiEmbedMax.lockedByEnv,
+      readOnly: openaiEmbedMax.lockedByEnv,
+      readOnlyReason: openaiEmbedMax.lockedByEnv ? envLockReason : null,
       defaultValue: '8192',
       placeholder: '8192',
     },
     {
-      key: 'AI_MAX_OUTPUT_TOKENS',
-      label: 'LLM max. Antwortlänge (Output-Token)',
-      description:
-        'Maximale Antwortlänge pro LLM-Aufruf (128–32.768 Token; max_tokens bzw. Ollama num_predict).',
+      key: 'OLLAMA_CONTEXT_MAX_TOKENS',
+      label: 'Ollama LLM-Kontextlänge (num_ctx, max. Token)',
+      description: 'Maximales Kontextfenster für Ollama-Anfragen (512–262.144 Token; setzt direkt num_ctx).',
       category: 'ai_ocr',
       inputType: 'number',
-      value: aiMaxOutput.value,
-      isSet: Boolean(aiMaxOutput.value),
-      source: aiMaxOutput.source,
-      lockedByEnv: aiMaxOutput.lockedByEnv,
-      readOnly: aiMaxOutput.lockedByEnv,
-      readOnlyReason: aiMaxOutput.lockedByEnv ? envLockReason : null,
+      value: ollamaContextMax.value,
+      isSet: Boolean(ollamaContextMax.value),
+      source: ollamaContextMax.source,
+      lockedByEnv: ollamaContextMax.lockedByEnv,
+      readOnly: ollamaContextMax.lockedByEnv,
+      readOnlyReason: ollamaContextMax.lockedByEnv ? envLockReason : null,
+      defaultValue: '8192',
+      placeholder: '8192',
+    },
+    {
+      key: 'OLLAMA_MAX_OUTPUT_TOKENS',
+      label: 'Ollama max. Antwortlänge (num_predict)',
+      description: 'Maximale Antwortlänge pro Ollama-Aufruf (128–32.768 Token; setzt num_predict).',
+      category: 'ai_ocr',
+      inputType: 'number',
+      value: ollamaMaxOutput.value,
+      isSet: Boolean(ollamaMaxOutput.value),
+      source: ollamaMaxOutput.source,
+      lockedByEnv: ollamaMaxOutput.lockedByEnv,
+      readOnly: ollamaMaxOutput.lockedByEnv,
+      readOnlyReason: ollamaMaxOutput.lockedByEnv ? envLockReason : null,
       defaultValue: '2048',
       placeholder: '2048',
     },
     {
-      key: 'AI_EMBEDDING_MAX_TOKENS',
-      label: 'Embedding-Kontextlänge (max. Token)',
-      description:
-        'Maximale Eingabelänge für Vektor-Embeddings (128–32.768 Token; z. B. 512–2048 für lokale Embedding-Modelle).',
+      key: 'OLLAMA_EMBEDDING_MAX_TOKENS',
+      label: 'Ollama Embedding-Kontextlänge (max. Token)',
+      description: 'Maximale Eingabelänge für lokale Ollama-Embedding-Modelle (128–32.768 Token).',
       category: 'ai_ocr',
       inputType: 'number',
-      value: aiEmbedMax.value,
-      isSet: Boolean(aiEmbedMax.value),
-      source: aiEmbedMax.source,
-      lockedByEnv: aiEmbedMax.lockedByEnv,
-      readOnly: aiEmbedMax.lockedByEnv,
-      readOnlyReason: aiEmbedMax.lockedByEnv ? envLockReason : null,
+      value: ollamaEmbedMax.value,
+      isSet: Boolean(ollamaEmbedMax.value),
+      source: ollamaEmbedMax.source,
+      lockedByEnv: ollamaEmbedMax.lockedByEnv,
+      readOnly: ollamaEmbedMax.lockedByEnv,
+      readOnlyReason: ollamaEmbedMax.lockedByEnv ? envLockReason : null,
       defaultValue: '2048',
       placeholder: '2048',
+    },
+    {
+      key: 'AI_PREFER_LLM_PROVIDER',
+      label: 'LLM-Priorität (Text, OCR, Kategorisierung, Vision)',
+      description:
+        'Bevorzugter Anbieter für LLM-Aufgaben: auto, ollama oder openai-compatible. Fehlt ein LLM-Modell bei einem Anbieter, wird automatisch der andere genutzt.',
+      category: 'ai_ocr',
+      inputType: 'select',
+      options: ['auto', 'ollama', 'openai-compatible'],
+      value: aiPreferLlm.value,
+      isSet: true,
+      source: aiPreferLlm.source,
+      lockedByEnv: aiPreferLlm.lockedByEnv,
+      readOnly: aiPreferLlm.lockedByEnv,
+      readOnlyReason: aiPreferLlm.lockedByEnv ? envLockReason : null,
+      defaultValue: 'auto',
+    },
+    {
+      key: 'AI_PREFER_EMBEDDING_PROVIDER',
+      label: 'Embedding-Priorität (Semantische Vektorsuche)',
+      description:
+        'Bevorzugter Anbieter für Vektor-Embeddings: auto, ollama oder openai-compatible. Fehlt ein Embedding-Modell bei einem Anbieter, wird automatisch der andere genutzt.',
+      category: 'ai_ocr',
+      inputType: 'select',
+      options: ['auto', 'ollama', 'openai-compatible'],
+      value: aiPreferEmbedding.value,
+      isSet: true,
+      source: aiPreferEmbedding.source,
+      lockedByEnv: aiPreferEmbedding.lockedByEnv,
+      readOnly: aiPreferEmbedding.lockedByEnv,
+      readOnlyReason: aiPreferEmbedding.lockedByEnv ? envLockReason : null,
+      defaultValue: 'auto',
+    },
+    {
+      key: 'AI_FALLBACK_ON_ERROR',
+      label: 'Automatischer KI-Ausfall-Fallback',
+      description:
+        'Wechselt automatisch auf den zweiten Anbieter mit passendem Modell, wenn der priorisierte Server nicht erreichbar ist oder einen Fehler meldet.',
+      category: 'ai_ocr',
+      inputType: 'boolean',
+      value: aiFallbackOnError.value === 'true' ? 'true' : 'false',
+      isSet: true,
+      source: aiFallbackOnError.source,
+      lockedByEnv: aiFallbackOnError.lockedByEnv,
+      readOnly: aiFallbackOnError.lockedByEnv,
+      readOnlyReason: aiFallbackOnError.lockedByEnv ? envLockReason : null,
+      defaultValue: 'false',
     },
     {
       key: 'AI_TRUNCATE_STRATEGY',
@@ -763,30 +904,60 @@ export async function updateSystemVariables(
       continue;
     }
 
-    if (envKey === 'AI_CONTEXT_MAX_TOKENS') {
-      const n = strVal ? Number(strVal) : 8192;
+    if (
+      envKey === 'AI_CONTEXT_MAX_TOKENS' ||
+      envKey === 'OPENAI_CONTEXT_MAX_TOKENS' ||
+      envKey === 'OLLAMA_CONTEXT_MAX_TOKENS'
+    ) {
+      const def = envKey === 'OPENAI_CONTEXT_MAX_TOKENS' ? 32768 : 8192;
+      const n = strVal ? Number(strVal) : def;
       if (!Number.isInteger(n) || n < 512 || n > 262144) {
-        throw new Error('AI_CONTEXT_MAX_TOKENS muss eine ganze Zahl zwischen 512 und 262144 sein.');
+        throw new Error(`${envKey} muss eine ganze Zahl zwischen 512 und 262144 sein.`);
       }
-      await upsertAppSetting(db, 'ai_context_max_tokens', String(n));
+      await upsertAppSetting(db, APP_SETTING_KEY_MAP[envKey].dbKey, String(n));
       continue;
     }
 
-    if (envKey === 'AI_MAX_OUTPUT_TOKENS') {
-      const n = strVal ? Number(strVal) : 2048;
+    if (
+      envKey === 'AI_MAX_OUTPUT_TOKENS' ||
+      envKey === 'OPENAI_MAX_OUTPUT_TOKENS' ||
+      envKey === 'OLLAMA_MAX_OUTPUT_TOKENS'
+    ) {
+      const def = envKey === 'OPENAI_MAX_OUTPUT_TOKENS' ? 4096 : 2048;
+      const n = strVal ? Number(strVal) : def;
       if (!Number.isInteger(n) || n < 128 || n > 32768) {
-        throw new Error('AI_MAX_OUTPUT_TOKENS muss eine ganze Zahl zwischen 128 und 32768 sein.');
+        throw new Error(`${envKey} muss eine ganze Zahl zwischen 128 und 32768 sein.`);
       }
-      await upsertAppSetting(db, 'ai_max_output_tokens', String(n));
+      await upsertAppSetting(db, APP_SETTING_KEY_MAP[envKey].dbKey, String(n));
       continue;
     }
 
-    if (envKey === 'AI_EMBEDDING_MAX_TOKENS') {
-      const n = strVal ? Number(strVal) : 2048;
+    if (
+      envKey === 'AI_EMBEDDING_MAX_TOKENS' ||
+      envKey === 'OPENAI_EMBEDDING_MAX_TOKENS' ||
+      envKey === 'OLLAMA_EMBEDDING_MAX_TOKENS'
+    ) {
+      const def = envKey === 'OPENAI_EMBEDDING_MAX_TOKENS' ? 8192 : 2048;
+      const n = strVal ? Number(strVal) : def;
       if (!Number.isInteger(n) || n < 128 || n > 32768) {
-        throw new Error('AI_EMBEDDING_MAX_TOKENS muss eine ganze Zahl zwischen 128 und 32768 sein.');
+        throw new Error(`${envKey} muss eine ganze Zahl zwischen 128 und 32768 sein.`);
       }
-      await upsertAppSetting(db, 'ai_embedding_max_tokens', String(n));
+      await upsertAppSetting(db, APP_SETTING_KEY_MAP[envKey].dbKey, String(n));
+      continue;
+    }
+
+    if (envKey === 'AI_PREFER_LLM_PROVIDER' || envKey === 'AI_PREFER_EMBEDDING_PROVIDER') {
+      const pref = strVal || 'auto';
+      if (pref !== 'auto' && pref !== 'ollama' && pref !== 'openai-compatible') {
+        throw new Error(`${envKey} erlaubt nur „auto“, „ollama“ oder „openai-compatible“.`);
+      }
+      await upsertAppSetting(db, APP_SETTING_KEY_MAP[envKey].dbKey, pref);
+      continue;
+    }
+
+    if (envKey === 'AI_FALLBACK_ON_ERROR') {
+      const enabled = strVal === 'true' || strVal === '1';
+      await upsertAppSetting(db, 'ai_fallback_on_error', enabled ? 'true' : 'false');
       continue;
     }
 

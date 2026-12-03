@@ -102,8 +102,22 @@ export function SecuritySystemView({
     systemSettings?.settings?.ai_auto_calendar ?? true
   );
   const [autoEmbed, setAutoEmbed] = useState(systemSettings?.settings?.ai_auto_embed ?? true);
-  const [preferProvider, setPreferProvider] = useState<'auto' | 'openai-compatible' | 'ollama'>(
-    systemSettings?.settings?.ai_prefer_provider ?? 'auto'
+  const [preferLlmProvider, setPreferLlmProvider] = useState<
+    'auto' | 'openai-compatible' | 'ollama'
+  >(
+    systemSettings?.settings?.ai_prefer_llm_provider ??
+      systemSettings?.settings?.ai_prefer_provider ??
+      'auto'
+  );
+  const [preferEmbeddingProvider, setPreferEmbeddingProvider] = useState<
+    'auto' | 'openai-compatible' | 'ollama'
+  >(
+    systemSettings?.settings?.ai_prefer_embedding_provider ??
+      systemSettings?.settings?.ai_prefer_provider ??
+      'auto'
+  );
+  const [aiFallbackOnError, setAiFallbackOnError] = useState<boolean>(
+    systemSettings?.settings?.ai_fallback_on_error ?? false
   );
   const [openaiApiBaseUrl, setOpenaiApiBaseUrl] = useState(
     systemSettings?.settings?.openai_api_base_url ?? ''
@@ -114,6 +128,15 @@ export function SecuritySystemView({
   const [openaiEmbeddingModel, setOpenaiEmbeddingModel] = useState(
     systemSettings?.settings?.openai_embedding_model ?? 'text-embedding-3-small'
   );
+  const [openaiContextMaxTokens, setOpenaiContextMaxTokens] = useState(
+    String(systemSettings?.settings?.openai_context_max_tokens ?? 32768)
+  );
+  const [openaiMaxOutputTokens, setOpenaiMaxOutputTokens] = useState(
+    String(systemSettings?.settings?.openai_max_output_tokens ?? 4096)
+  );
+  const [openaiEmbeddingMaxTokens, setOpenaiEmbeddingMaxTokens] = useState(
+    String(systemSettings?.settings?.openai_embedding_max_tokens ?? 8192)
+  );
   const [ollamaApiBaseUrl, setOllamaApiBaseUrl] = useState(
     systemSettings?.settings?.ollama_api_base_url ?? ''
   );
@@ -123,17 +146,17 @@ export function SecuritySystemView({
   const [ollamaEmbeddingModel, setOllamaEmbeddingModel] = useState(
     systemSettings?.settings?.ollama_embedding_model ?? 'nomic-embed-text'
   );
+  const [ollamaContextMaxTokens, setOllamaContextMaxTokens] = useState(
+    String(systemSettings?.settings?.ollama_context_max_tokens ?? 8192)
+  );
+  const [ollamaMaxOutputTokens, setOllamaMaxOutputTokens] = useState(
+    String(systemSettings?.settings?.ollama_max_output_tokens ?? 2048)
+  );
+  const [ollamaEmbeddingMaxTokens, setOllamaEmbeddingMaxTokens] = useState(
+    String(systemSettings?.settings?.ollama_embedding_max_tokens ?? 2048)
+  );
   const [ocrLanguage, setOcrLanguage] = useState(
     systemSettings?.settings?.ocr_language ?? 'deu+eng'
-  );
-  const [aiContextMaxTokens, setAiContextMaxTokens] = useState(
-    String(systemSettings?.settings?.ai_context_max_tokens ?? 8192)
-  );
-  const [aiMaxOutputTokens, setAiMaxOutputTokens] = useState(
-    String(systemSettings?.settings?.ai_max_output_tokens ?? 2048)
-  );
-  const [aiEmbeddingMaxTokens, setAiEmbeddingMaxTokens] = useState(
-    String(systemSettings?.settings?.ai_embedding_max_tokens ?? 2048)
   );
   const [aiTruncateStrategy, setAiTruncateStrategy] = useState<'head_tail' | 'head'>(
     systemSettings?.settings?.ai_truncate_strategy ?? 'head_tail'
@@ -237,19 +260,42 @@ export function SecuritySystemView({
       setAutoCategorize(systemSettings.settings.ai_auto_categorize);
       setAutoCalendar(systemSettings.settings.ai_auto_calendar);
       setAutoEmbed(systemSettings.settings.ai_auto_embed);
-      setPreferProvider(systemSettings.settings.ai_prefer_provider);
-      setOpenaiApiBaseUrl(systemSettings.settings.openai_api_base_url || '');
-      setOpenaiLlmModel(systemSettings.settings.openai_llm_model);
-      setOpenaiEmbeddingModel(systemSettings.settings.openai_embedding_model);
-      setOllamaApiBaseUrl(systemSettings.settings.ollama_api_base_url || '');
-      setOllamaLlmModel(systemSettings.settings.ollama_llm_model || 'llama3.2');
-      setOllamaEmbeddingModel(
-        systemSettings.settings.ollama_embedding_model || 'nomic-embed-text'
+      setPreferLlmProvider(
+        systemSettings.settings.ai_prefer_llm_provider ??
+          systemSettings.settings.ai_prefer_provider ??
+          'auto'
+      );
+      setPreferEmbeddingProvider(
+        systemSettings.settings.ai_prefer_embedding_provider ??
+          systemSettings.settings.ai_prefer_provider ??
+          'auto'
+      );
+      setAiFallbackOnError(Boolean(systemSettings.settings.ai_fallback_on_error));
+      setOpenaiApiBaseUrl(systemSettings.settings.openai_api_base_url ?? '');
+      setOpenaiLlmModel(systemSettings.settings.openai_llm_model ?? '');
+      setOpenaiEmbeddingModel(systemSettings.settings.openai_embedding_model ?? '');
+      setOpenaiContextMaxTokens(
+        String(systemSettings.settings.openai_context_max_tokens ?? 32768)
+      );
+      setOpenaiMaxOutputTokens(
+        String(systemSettings.settings.openai_max_output_tokens ?? 4096)
+      );
+      setOpenaiEmbeddingMaxTokens(
+        String(systemSettings.settings.openai_embedding_max_tokens ?? 8192)
+      );
+      setOllamaApiBaseUrl(systemSettings.settings.ollama_api_base_url ?? '');
+      setOllamaLlmModel(systemSettings.settings.ollama_llm_model ?? '');
+      setOllamaEmbeddingModel(systemSettings.settings.ollama_embedding_model ?? '');
+      setOllamaContextMaxTokens(
+        String(systemSettings.settings.ollama_context_max_tokens ?? 8192)
+      );
+      setOllamaMaxOutputTokens(
+        String(systemSettings.settings.ollama_max_output_tokens ?? 2048)
+      );
+      setOllamaEmbeddingMaxTokens(
+        String(systemSettings.settings.ollama_embedding_max_tokens ?? 2048)
       );
       setOcrLanguage(systemSettings.settings.ocr_language || 'deu+eng');
-      setAiContextMaxTokens(String(systemSettings.settings.ai_context_max_tokens ?? 8192));
-      setAiMaxOutputTokens(String(systemSettings.settings.ai_max_output_tokens ?? 2048));
-      setAiEmbeddingMaxTokens(String(systemSettings.settings.ai_embedding_max_tokens ?? 2048));
       setAiTruncateStrategy(systemSettings.settings.ai_truncate_strategy ?? 'head_tail');
     }
     if (systemSettings?.db) {
@@ -377,23 +423,33 @@ export function SecuritySystemView({
         ai_auto_categorize: autoCategorize,
         ai_auto_calendar: autoCalendar,
         ai_auto_embed: autoEmbed,
-        ai_prefer_provider: preferProvider,
+        ai_prefer_provider: preferLlmProvider,
       };
+      if (!envLocks.AI_PREFER_LLM_PROVIDER) payload.ai_prefer_llm_provider = preferLlmProvider;
+      if (!envLocks.AI_PREFER_EMBEDDING_PROVIDER)
+        payload.ai_prefer_embedding_provider = preferEmbeddingProvider;
+      if (!envLocks.AI_FALLBACK_ON_ERROR) payload.ai_fallback_on_error = aiFallbackOnError;
       if (!envLocks.OPENAI_API_BASE_URL) payload.openai_api_base_url = openaiApiBaseUrl.trim();
       if (!envLocks.OPENAI_LLM_MODEL) payload.openai_llm_model = openaiLlmModel.trim();
       if (!envLocks.OPENAI_EMBEDDING_MODEL)
         payload.openai_embedding_model = openaiEmbeddingModel.trim();
+      if (!envLocks.OPENAI_CONTEXT_MAX_TOKENS)
+        payload.openai_context_max_tokens = Number(openaiContextMaxTokens);
+      if (!envLocks.OPENAI_MAX_OUTPUT_TOKENS)
+        payload.openai_max_output_tokens = Number(openaiMaxOutputTokens);
+      if (!envLocks.OPENAI_EMBEDDING_MAX_TOKENS)
+        payload.openai_embedding_max_tokens = Number(openaiEmbeddingMaxTokens);
       if (!envLocks.OLLAMA_API_BASE_URL) payload.ollama_api_base_url = ollamaApiBaseUrl.trim();
       if (!envLocks.OLLAMA_LLM_MODEL) payload.ollama_llm_model = ollamaLlmModel.trim();
       if (!envLocks.OLLAMA_EMBEDDING_MODEL)
         payload.ollama_embedding_model = ollamaEmbeddingModel.trim();
+      if (!envLocks.OLLAMA_CONTEXT_MAX_TOKENS)
+        payload.ollama_context_max_tokens = Number(ollamaContextMaxTokens);
+      if (!envLocks.OLLAMA_MAX_OUTPUT_TOKENS)
+        payload.ollama_max_output_tokens = Number(ollamaMaxOutputTokens);
+      if (!envLocks.OLLAMA_EMBEDDING_MAX_TOKENS)
+        payload.ollama_embedding_max_tokens = Number(ollamaEmbeddingMaxTokens);
       if (!envLocks.OCR_LANGUAGE) payload.ocr_language = ocrLanguage.trim();
-      if (!envLocks.AI_CONTEXT_MAX_TOKENS)
-        payload.ai_context_max_tokens = Number(aiContextMaxTokens);
-      if (!envLocks.AI_MAX_OUTPUT_TOKENS)
-        payload.ai_max_output_tokens = Number(aiMaxOutputTokens);
-      if (!envLocks.AI_EMBEDDING_MAX_TOKENS)
-        payload.ai_embedding_max_tokens = Number(aiEmbeddingMaxTokens);
       if (!envLocks.AI_TRUNCATE_STRATEGY)
         payload.ai_truncate_strategy = aiTruncateStrategy;
 
@@ -1144,571 +1200,873 @@ export function SecuritySystemView({
         </div>
       )}
 
-      {section === 'ai' && canEditAi && (
-        <form onSubmit={saveAiSettings} className="space-y-6">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
-            <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                  <Cpu className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-                  KI-Anbindung (OpenAI-kompatible API &amp; Ollama API)
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  KI-Funktionen sind ausschließlich aktiv, wenn eine OpenAI-kompatible API oder eine
-                  Ollama API eingerichtet ist. Ohne konfigurierte API läuft nur die lokale OCR.
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
-                  Status:{' '}
-                  <span
-                    className={`font-mono font-medium ${
-                      systemSettings?.ai.enabled
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
-                    {systemSettings?.ai.enabled
-                      ? systemSettings.ai.provider === 'ollama'
-                        ? 'Aktiv (Ollama API)'
-                        : 'Aktiv (OpenAI-kompatibel)'
-                      : 'Inaktiv (keine KI-API eingerichtet)'}
-                  </span>
-                  {systemSettings?.ai.llmModel && (
-                    <>
-                      {' '}
-                      · LLM:{' '}
-                      <span className="font-mono text-slate-900 dark:text-slate-100">
-                        {systemSettings.ai.llmModel}
-                      </span>
-                    </>
-                  )}
-                  {systemSettings?.ai.embeddingModel && (
-                    <>
-                      {' '}
-                      · Embedding:{' '}
-                      <span className="font-mono text-slate-900 dark:text-slate-100">
-                        {systemSettings.ai.embeddingModel}
-                      </span>
-                    </>
-                  )}
-                </p>
-              </div>
-            </div>
+      {section === 'ai' && canEditAi && (() => {
+        const calcInputChars = (ctxRaw: string, outRaw: string, defCtx: number, defOut: number) => {
+          const ctx = Number(ctxRaw) || defCtx;
+          const out = Number(outRaw) || defOut;
+          const reservedOut = Math.min(out, Math.floor(ctx * 0.45));
+          const overhead = Math.min(350, Math.floor(ctx * 0.25));
+          return Math.max(600, Math.floor(Math.max(200, ctx - reservedOut - overhead) * 3.2));
+        };
+        const calcEmbedChars = (embRaw: string, defEmb: number) =>
+          Math.max(300, Math.floor((Number(embRaw) || defEmb) * 3.0));
 
-            <div className="space-y-3 text-sm">
-              {(
-                [
-                  [aiEnabled, setAiEnabled, 'KI-Pipeline aktivieren (sobald eine API eingerichtet ist)'],
-                  [autoVerifyOcr, setAutoVerifyOcr, 'Automatische KI-Überprüfung von OCR-Ergebnissen'],
-                  [autoCategorize, setAutoCategorize, 'Automatisierte Kategorisierung (Typ, Absender, Schlagwörter)'],
-                  [autoEmbed, setAutoEmbed, 'Automatische Vektor-Embeddings für KI-Suche berechnen'],
-                  [autoCalendar, setAutoCalendar, 'Termine & Fristen automatisch in den Kalender vorschlagen'],
-                ] as const
-              ).map(([checked, setter, label]) => (
-                <label key={label} className="flex items-center gap-3 cursor-pointer">
+        const ollamaConnected = Boolean(ollamaApiBaseUrl.trim());
+        const openaiConnected = Boolean(
+          openaiApiBaseUrl.trim() && systemSettings?.ai.openaiApiKeyConfigured
+        );
+
+        const resolvePreviewRoute = (
+          prefer: 'auto' | 'openai-compatible' | 'ollama',
+          hasOpenAi: boolean,
+          hasOllama: boolean
+        ): {
+          primary: 'ollama' | 'openai-compatible' | null;
+          fallback: 'ollama' | 'openai-compatible' | null;
+        } => {
+          const order: Array<'ollama' | 'openai-compatible'> = [];
+          if (prefer === 'ollama') {
+            if (hasOllama) {
+              order.push('ollama');
+              if (aiFallbackOnError && hasOpenAi) order.push('openai-compatible');
+            } else if (hasOpenAi) {
+              order.push('openai-compatible');
+            }
+          } else if (prefer === 'openai-compatible') {
+            if (hasOpenAi) {
+              order.push('openai-compatible');
+              if (aiFallbackOnError && hasOllama) order.push('ollama');
+            } else if (hasOllama) {
+              order.push('ollama');
+            }
+          } else {
+            if (hasOpenAi) order.push('openai-compatible');
+            if (hasOllama && (order.length === 0 || aiFallbackOnError)) order.push('ollama');
+          }
+          return {
+            primary: order[0] ?? null,
+            fallback: order[1] ?? null,
+          };
+        };
+
+        const plannedLlm = resolvePreviewRoute(
+          preferLlmProvider,
+          Boolean(openaiConnected && openaiLlmModel.trim()),
+          Boolean(ollamaConnected && ollamaLlmModel.trim())
+        );
+        const plannedEmbed = resolvePreviewRoute(
+          preferEmbeddingProvider,
+          Boolean(openaiConnected && openaiEmbeddingModel.trim()),
+          Boolean(ollamaConnected && ollamaEmbeddingModel.trim())
+        );
+
+        const formatLlmNode = (p: 'ollama' | 'openai-compatible') =>
+          p === 'ollama'
+            ? `Ollama · ${ollamaLlmModel.trim()} (${(Number(ollamaContextMaxTokens) || 8192).toLocaleString('de-DE')} Token)`
+            : `OpenAI-kompatibel · ${openaiLlmModel.trim()} (${(Number(openaiContextMaxTokens) || 32768).toLocaleString('de-DE')} Token)`;
+        const formatEmbedNode = (p: 'ollama' | 'openai-compatible') =>
+          p === 'ollama'
+            ? `Ollama · ${ollamaEmbeddingModel.trim()} (${(Number(ollamaEmbeddingMaxTokens) || 2048).toLocaleString('de-DE')} Token)`
+            : `OpenAI-kompatibel · ${openaiEmbeddingModel.trim()} (${(Number(openaiEmbeddingMaxTokens) || 8192).toLocaleString('de-DE')} Token)`;
+
+        const providerLabelShort = (p?: 'ollama' | 'openai-compatible' | 'unconfigured' | null) =>
+          p === 'ollama' ? 'Ollama' : p === 'openai-compatible' ? 'OpenAI-kompatibel' : 'Nicht aktiv';
+
+        const activeLlmProv = systemSettings?.ai.llmProvider ?? systemSettings?.ai.provider;
+        const activeEmbedProv = systemSettings?.ai.embeddingProvider ?? systemSettings?.ai.provider;
+
+        return (
+          <form onSubmit={saveAiSettings} className="space-y-6">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+              <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <Cpu className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                    KI-Anbindung, Modell-Priorität &amp; Ausfall-Fallback
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    Steuern Sie getrennt auf Modellebene, welcher Anbieter bevorzugt für{' '}
+                    <strong className="font-medium text-slate-700 dark:text-slate-300">LLM</strong>{' '}
+                    und welcher für{' '}
+                    <strong className="font-medium text-slate-700 dark:text-slate-300">Embeddings</strong>{' '}
+                    genutzt wird. Lassen Sie bei einem Anbieter ein Modellfeld leer, übernimmt
+                    automatisch der andere konfigurierte Anbieter diese Aufgabe.
+                  </p>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-2.5 flex flex-wrap gap-x-5 gap-y-1">
+                    <span>
+                      LLM:{' '}
+                      <span
+                        className={`font-mono font-medium ${
+                          systemSettings?.ai.enabled && activeLlmProv !== 'unconfigured'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {systemSettings?.ai.enabled && activeLlmProv && activeLlmProv !== 'unconfigured'
+                          ? `${providerLabelShort(activeLlmProv)}${systemSettings.ai.llmModel ? ` (${systemSettings.ai.llmModel})` : ''}`
+                          : 'Nicht aktiv'}
+                      </span>
+                      {systemSettings?.ai.enabled && systemSettings.ai.llmFallbackProvider && (
+                        <span className="font-mono text-teal-700 dark:text-teal-400">
+                          {' '}
+                          → {providerLabelShort(systemSettings.ai.llmFallbackProvider)}
+                        </span>
+                      )}
+                    </span>
+                    <span>
+                      Embedding:{' '}
+                      <span
+                        className={`font-mono font-medium ${
+                          systemSettings?.ai.enabled && activeEmbedProv !== 'unconfigured'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {systemSettings?.ai.enabled &&
+                        activeEmbedProv &&
+                        activeEmbedProv !== 'unconfigured'
+                          ? `${providerLabelShort(activeEmbedProv)}${systemSettings.ai.embeddingModel ? ` (${systemSettings.ai.embeddingModel})` : ''}`
+                          : 'Nicht aktiv'}
+                      </span>
+                      {systemSettings?.ai.enabled && systemSettings.ai.embeddingFallbackProvider && (
+                        <span className="font-mono text-teal-700 dark:text-teal-400">
+                          {' '}
+                          → {providerLabelShort(systemSettings.ai.embeddingFallbackProvider)}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-3 text-sm">
+                {(
+                  [
+                    [aiEnabled, setAiEnabled, 'KI-Pipeline aktivieren (sobald eine API eingerichtet ist)'],
+                    [autoVerifyOcr, setAutoVerifyOcr, 'Automatische KI-Überprüfung von OCR-Ergebnissen'],
+                    [autoCategorize, setAutoCategorize, 'Automatisierte Kategorisierung (Typ, Absender, Schlagwörter)'],
+                    [autoEmbed, setAutoEmbed, 'Automatische Vektor-Embeddings für KI-Suche berechnen'],
+                    [autoCalendar, setAutoCalendar, 'Termine & Fristen automatisch in den Kalender vorschlagen'],
+                  ] as const
+                ).map(([checked, setter, label]) => (
+                  <label key={label} className="flex items-center gap-3 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!canEditAi}
+                      checked={checked}
+                      onChange={(e) => setter(e.target.checked)}
+                      className="rounded border-slate-300 text-teal-700"
+                    />
+                    <span className="text-slate-700 dark:text-slate-300">{label}</span>
+                  </label>
+                ))}
+              </div>
+
+              {/* Priorität auf Modellebene & Ausfall-Fallback */}
+              <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="flex items-center justify-between gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      <span>LLM-Priorität (OCR, Kategorisierung, Kalender, Suche, Vision)</span>
+                      {envLocks.AI_PREFER_LLM_PROVIDER && (
+                        <span className="inline-flex items-center gap-0.5 text-[11px] text-amber-700 dark:text-amber-400">
+                          <Lock className="w-3 h-3" /> ENV
+                        </span>
+                      )}
+                    </label>
+                    <select
+                      disabled={!canEditAi || Boolean(envLocks.AI_PREFER_LLM_PROVIDER)}
+                      value={preferLlmProvider}
+                      onChange={(e) =>
+                        setPreferLlmProvider(
+                          e.target.value as 'auto' | 'openai-compatible' | 'ollama'
+                        )
+                      }
+                      className={`w-full px-3 py-2 text-sm border rounded-lg ${
+                        envLocks.AI_PREFER_LLM_PROVIDER
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700'
+                      }`}
+                    >
+                      <option value="auto">Automatisch (OpenAI-kompatibel vor Ollama)</option>
+                      <option value="openai-compatible">OpenAI-kompatibel bevorzugen (Prio 1)</option>
+                      <option value="ollama">Ollama bevorzugen (Prio 1)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="flex items-center justify-between gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      <span>Embedding-Priorität (Semantische Vektorsuche)</span>
+                      {envLocks.AI_PREFER_EMBEDDING_PROVIDER && (
+                        <span className="inline-flex items-center gap-0.5 text-[11px] text-amber-700 dark:text-amber-400">
+                          <Lock className="w-3 h-3" /> ENV
+                        </span>
+                      )}
+                    </label>
+                    <select
+                      disabled={!canEditAi || Boolean(envLocks.AI_PREFER_EMBEDDING_PROVIDER)}
+                      value={preferEmbeddingProvider}
+                      onChange={(e) =>
+                        setPreferEmbeddingProvider(
+                          e.target.value as 'auto' | 'openai-compatible' | 'ollama'
+                        )
+                      }
+                      className={`w-full px-3 py-2 text-sm border rounded-lg ${
+                        envLocks.AI_PREFER_EMBEDDING_PROVIDER
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700'
+                      }`}
+                    >
+                      <option value="auto">Automatisch (OpenAI-kompatibel vor Ollama)</option>
+                      <option value="ollama">Ollama bevorzugen (Prio 1)</option>
+                      <option value="openai-compatible">OpenAI-kompatibel bevorzugen (Prio 1)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
                   <input
                     type="checkbox"
-                    disabled={!canEditAi}
-                    checked={checked}
-                    onChange={(e) => setter(e.target.checked)}
-                    className="rounded border-slate-300 text-teal-700"
+                    disabled={!canEditAi || Boolean(envLocks.AI_FALLBACK_ON_ERROR)}
+                    checked={aiFallbackOnError}
+                    onChange={(e) => setAiFallbackOnError(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-teal-700"
                   />
-                  <span className="text-slate-700 dark:text-slate-300">{label}</span>
+                  <span className="leading-relaxed">
+                    <strong className="font-medium text-slate-900 dark:text-slate-100">
+                      Automatischer Ausfall-Fallback bei Fehler oder Nichterreichbarkeit
+                    </strong>
+                    {envLocks.AI_FALLBACK_ON_ERROR && (
+                      <span className="ml-1.5 inline-flex items-center gap-0.5 text-[11px] text-amber-700 dark:text-amber-400">
+                        <Lock className="w-3 h-3" /> ENV
+                      </span>
+                    )}
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      Wechselt je Modelltyp (LLM bzw. Embedding) automatisch auf den zweiten
+                      Anbieter, falls der priorisierte Server nicht erreichbar ist oder einen Fehler
+                      meldet — sofern dort ein passendes Modell eingetragen ist (mit dessen eigener
+                      Kontextlänge).
+                    </span>
+                  </span>
                 </label>
-              ))}
-            </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4 border-t border-slate-200 dark:border-slate-800">
-              <div>
-                <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  Aktiver KI-API-Provider
-                </label>
-                <select
-                  disabled={!canEditAi}
-                  value={preferProvider}
-                  onChange={(e) =>
-                    setPreferProvider(e.target.value as 'auto' | 'openai-compatible' | 'ollama')
-                  }
-                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                >
-                  <option value="auto">Automatisch (OpenAI-komp. wenn gesetzt, sonst Ollama)</option>
-                  <option value="openai-compatible">Nur OpenAI-kompatible API</option>
-                  <option value="ollama">Nur Ollama API</option>
-                </select>
-              </div>
-              <div>
-                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  <span>OCR-Sprachpakete (Tesseract)</span>
-                  {envLocks.OCR_LANGUAGE && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                      <Lock className="w-3 h-3" />
-                      ENV · Schreibgeschützt
+                <div className="pt-3 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 space-y-1.5">
+                  <p className="font-medium text-slate-800 dark:text-slate-200">
+                    Effektive Ausführungsreihenfolge (Vorschau):
+                  </p>
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <span className="w-20 shrink-0 font-medium text-slate-700 dark:text-slate-300">
+                      LLM:
                     </span>
-                  )}
-                </label>
-                <input
-                  type="text"
-                  disabled={!canEditAi || Boolean(envLocks.OCR_LANGUAGE)}
-                  readOnly={Boolean(envLocks.OCR_LANGUAGE)}
-                  value={ocrLanguage}
-                  onChange={(e) => setOcrLanguage(e.target.value)}
-                  placeholder="deu+eng"
-                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
-                    envLocks.OCR_LANGUAGE
-                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
-                  }`}
-                />
+                    {plannedLlm.primary ? (
+                      <span className="font-mono text-slate-900 dark:text-slate-100">
+                        1. {formatLlmNode(plannedLlm.primary)}
+                        {plannedLlm.fallback
+                          ? ` → Fallback: 2. ${formatLlmNode(plannedLlm.fallback)}`
+                          : ' (ohne Fallback)'}
+                      </span>
+                    ) : (
+                      <span className="text-amber-700 dark:text-amber-400">
+                        Kein LLM-Modell mit aktivem Endpunkt konfiguriert
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <span className="w-20 shrink-0 font-medium text-slate-700 dark:text-slate-300">
+                      Embedding:
+                    </span>
+                    {plannedEmbed.primary ? (
+                      <span className="font-mono text-slate-900 dark:text-slate-100">
+                        1. {formatEmbedNode(plannedEmbed.primary)}
+                        {plannedEmbed.fallback
+                          ? ` → Fallback: 2. ${formatEmbedNode(plannedEmbed.fallback)}`
+                          : ' (ohne Fallback)'}
+                      </span>
+                    ) : (
+                      <span className="text-amber-700 dark:text-amber-400">
+                        Kein Embedding-Modell mit aktivem Endpunkt konfiguriert
+                      </span>
+                    )}
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
 
-          {/* Native Ollama API Konfiguration */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Ollama API (nativ: <code className="font-mono text-xs">/api/chat</code> &amp;{' '}
-                  <code className="font-mono text-xs">/api/embed</code>)
-                </h4>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Verbinden Sie einen Ollama-Server ohne API-Schlüssel (oder optional mit{' '}
-                  <code className="font-mono">OLLAMA_API_KEY</code> über Server-ENV bei Reverse-Proxy).
-                </p>
-              </div>
-              {canEditAi && (
-                <button
-                  type="button"
-                  disabled={aiTesting !== null}
-                  onClick={() => void handleTestAiConnection('ollama')}
-                  className="px-3 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
-                >
-                  {aiTesting === 'ollama' ? 'Teste Ollama…' : 'Ollama testen & Modelle laden'}
-                </button>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="sm:col-span-2">
-                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  <span>Ollama Endpunkt-URL (OLLAMA_API_BASE_URL)</span>
-                  {envLocks.OLLAMA_API_BASE_URL && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                      <Lock className="w-3 h-3" />
-                      ENV · Schreibgeschützt
-                    </span>
-                  )}
-                </label>
-                <input
-                  type="url"
-                  disabled={!canEditAi || Boolean(envLocks.OLLAMA_API_BASE_URL)}
-                  readOnly={Boolean(envLocks.OLLAMA_API_BASE_URL)}
-                  value={ollamaApiBaseUrl}
-                  onChange={(e) => setOllamaApiBaseUrl(e.target.value)}
-                  placeholder="https://ollama.meine-domain.de"
-                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
-                    envLocks.OLLAMA_API_BASE_URL
-                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
-                  }`}
-                />
-              </div>
-              <div>
-                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  <span>Ollama LLM-Modell (OLLAMA_LLM_MODEL)</span>
-                  {envLocks.OLLAMA_LLM_MODEL && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                      <Lock className="w-3 h-3" />
-                      ENV · Schreibgeschützt
-                    </span>
-                  )}
-                </label>
-                <input
-                  type="text"
-                  disabled={!canEditAi || Boolean(envLocks.OLLAMA_LLM_MODEL)}
-                  readOnly={Boolean(envLocks.OLLAMA_LLM_MODEL)}
-                  value={ollamaLlmModel}
-                  onChange={(e) => setOllamaLlmModel(e.target.value)}
-                  placeholder="llama3.2"
-                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
-                    envLocks.OLLAMA_LLM_MODEL
-                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
-                  }`}
-                />
-              </div>
-              <div>
-                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  <span>Ollama Embedding-Modell (OLLAMA_EMBEDDING_MODEL)</span>
-                  {envLocks.OLLAMA_EMBEDDING_MODEL && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                      <Lock className="w-3 h-3" />
-                      ENV · Schreibgeschützt
-                    </span>
-                  )}
-                </label>
-                <input
-                  type="text"
-                  disabled={!canEditAi || Boolean(envLocks.OLLAMA_EMBEDDING_MODEL)}
-                  readOnly={Boolean(envLocks.OLLAMA_EMBEDDING_MODEL)}
-                  value={ollamaEmbeddingModel}
-                  onChange={(e) => setOllamaEmbeddingModel(e.target.value)}
-                  placeholder="nomic-embed-text"
-                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
-                    envLocks.OLLAMA_EMBEDDING_MODEL
-                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
-                  }`}
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <div>
+                  <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    <span>Kürzungsstrategie bei langen Dokumenten</span>
+                    {envLocks.AI_TRUNCATE_STRATEGY && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                        <Lock className="w-3 h-3" />
+                        ENV · Schreibgeschützt
+                      </span>
+                    )}
+                  </label>
+                  <select
+                    disabled={!canEditAi || Boolean(envLocks.AI_TRUNCATE_STRATEGY)}
+                    value={aiTruncateStrategy}
+                    onChange={(e) => setAiTruncateStrategy(e.target.value as 'head_tail' | 'head')}
+                    className={`w-full px-3 py-2 text-sm border rounded-lg ${
+                      envLocks.AI_TRUNCATE_STRATEGY
+                        ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                        : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                    }`}
+                  >
+                    <option value="head_tail">Anfang + Ende behalten (70 % / 30 % · empfohlen)</option>
+                    <option value="head">Nur Anfang behalten (klassisch am Ende kürzen)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    <span>OCR-Sprachpakete (Tesseract)</span>
+                    {envLocks.OCR_LANGUAGE && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                        <Lock className="w-3 h-3" />
+                        ENV · Schreibgeschützt
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!canEditAi || Boolean(envLocks.OCR_LANGUAGE)}
+                    readOnly={Boolean(envLocks.OCR_LANGUAGE)}
+                    value={ocrLanguage}
+                    onChange={(e) => setOcrLanguage(e.target.value)}
+                    placeholder="deu+eng"
+                    className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                      envLocks.OCR_LANGUAGE
+                        ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                        : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                    }`}
+                  />
+                </div>
               </div>
             </div>
 
-            {aiTestResult?.provider === 'ollama' && (
-              <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs space-y-2">
-                <p className="font-medium text-emerald-700 dark:text-emerald-400">
-                  Ollama erreichbar ({aiTestResult.latencyMs} ms) · {aiTestResult.models.length}{' '}
-                  installierte Modelle
-                </p>
-                {aiTestResult.models.length > 0 && (
-                  <div className="flex flex-wrap gap-2">
-                    {aiTestResult.models.slice(0, 12).map((modelName) => (
+            {/* Native Ollama API Konfiguration + eigene Kontextlänge */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Ollama API (nativ: <code className="font-mono text-xs">/api/chat</code> &amp;{' '}
+                    <code className="font-mono text-xs">/api/embed</code>)
+                  </h4>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Verbinden Sie einen Ollama-Server ohne API-Schlüssel (oder optional mit{' '}
+                    <code className="font-mono">OLLAMA_API_KEY</code> über Server-ENV bei Reverse-Proxy).
+                  </p>
+                </div>
+                {canEditAi && (
+                  <button
+                    type="button"
+                    disabled={aiTesting !== null}
+                    onClick={() => void handleTestAiConnection('ollama')}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
+                  >
+                    {aiTesting === 'ollama' ? 'Teste Ollama…' : 'Ollama testen & Modelle laden'}
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    <span>Ollama Endpunkt-URL (OLLAMA_API_BASE_URL)</span>
+                    {envLocks.OLLAMA_API_BASE_URL && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                        <Lock className="w-3 h-3" />
+                        ENV · Schreibgeschützt
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="url"
+                    disabled={!canEditAi || Boolean(envLocks.OLLAMA_API_BASE_URL)}
+                    readOnly={Boolean(envLocks.OLLAMA_API_BASE_URL)}
+                    value={ollamaApiBaseUrl}
+                    onChange={(e) => setOllamaApiBaseUrl(e.target.value)}
+                    placeholder="https://ollama.meine-domain.de"
+                    className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                      envLocks.OLLAMA_API_BASE_URL
+                        ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                        : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                    }`}
+                  />
+                </div>
+                <div>
+                  <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    <span>Ollama LLM-Modell (OLLAMA_LLM_MODEL)</span>
+                    {envLocks.OLLAMA_LLM_MODEL && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                        <Lock className="w-3 h-3" />
+                        ENV · Schreibgeschützt
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!canEditAi || Boolean(envLocks.OLLAMA_LLM_MODEL)}
+                    readOnly={Boolean(envLocks.OLLAMA_LLM_MODEL)}
+                    value={ollamaLlmModel}
+                    onChange={(e) => setOllamaLlmModel(e.target.value)}
+                    placeholder="z. B. llama3.2 (leer = nicht für LLM nutzen)"
+                    className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                      envLocks.OLLAMA_LLM_MODEL
+                        ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                        : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                    }`}
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Leer lassen, falls Ollama nur für Embeddings genutzt werden soll.
+                  </p>
+                </div>
+                <div>
+                  <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    <span>Ollama Embedding-Modell (OLLAMA_EMBEDDING_MODEL)</span>
+                    {envLocks.OLLAMA_EMBEDDING_MODEL && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                        <Lock className="w-3 h-3" />
+                        ENV · Schreibgeschützt
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!canEditAi || Boolean(envLocks.OLLAMA_EMBEDDING_MODEL)}
+                    readOnly={Boolean(envLocks.OLLAMA_EMBEDDING_MODEL)}
+                    value={ollamaEmbeddingModel}
+                    onChange={(e) => setOllamaEmbeddingModel(e.target.value)}
+                    placeholder="z. B. nomic-embed-text (leer = nicht für Embeddings)"
+                    className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                      envLocks.OLLAMA_EMBEDDING_MODEL
+                        ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                        : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                    }`}
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Leer lassen, falls Ollama nur für LLM genutzt werden soll.
+                  </p>
+                </div>
+              </div>
+
+              {/* Ollama Kontextlänge & Token-Limits */}
+              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      Kontextlänge &amp; Token-Limits für Ollama
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Steuert <code className="font-mono">num_ctx</code>,{' '}
+                      <code className="font-mono">num_predict</code> und die Eingabekürzung gezielt
+                      für Ihren Ollama-Server.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        ['4K', 4096, 1024, 1024],
+                        ['8K', 8192, 2048, 2048],
+                        ['16K', 16384, 2048, 2048],
+                        ['32K', 32768, 4096, 4096],
+                      ] as const
+                    ).map(([label, ctx, out, emb]) => (
                       <button
-                        key={modelName}
+                        key={label}
                         type="button"
-                        disabled={Boolean(envLocks.OLLAMA_LLM_MODEL)}
                         onClick={() => {
-                          if (/embed/i.test(modelName)) {
-                            if (!envLocks.OLLAMA_EMBEDDING_MODEL) setOllamaEmbeddingModel(modelName);
-                          } else {
-                            if (!envLocks.OLLAMA_LLM_MODEL) setOllamaLlmModel(modelName);
-                          }
+                          if (!envLocks.OLLAMA_CONTEXT_MAX_TOKENS) setOllamaContextMaxTokens(String(ctx));
+                          if (!envLocks.OLLAMA_MAX_OUTPUT_TOKENS) setOllamaMaxOutputTokens(String(out));
+                          if (!envLocks.OLLAMA_EMBEDDING_MAX_TOKENS)
+                            setOllamaEmbeddingMaxTokens(String(emb));
                         }}
-                        className="px-2 py-1 font-mono text-[11px] text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-900 rounded cursor-pointer"
+                        className="px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md cursor-pointer"
                       >
-                        {modelName}
+                        {label}
                       </button>
                     ))}
                   </div>
-                )}
-              </div>
-            )}
-          </div>
+                </div>
 
-          {/* OpenAI-kompatible API Konfiguration */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  OpenAI-kompatible API (<code className="font-mono text-xs">/v1/chat/completions</code>{' '}
-                  &amp; <code className="font-mono text-xs">/v1/embeddings</code>)
-                </h4>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Für OpenAI, LiteLLM, vLLM oder kompatible Gateways.{' '}
-                  <code className="font-mono">OPENAI_API_KEY</code>:{' '}
-                  <span
-                    className={
-                      systemSettings?.ai.openaiApiKeyConfigured
-                        ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                        : 'text-amber-700 dark:text-amber-400'
-                    }
-                  >
-                    {systemSettings?.ai.openaiApiKeyConfigured
-                      ? 'über Server-ENV gesetzt'
-                      : 'nicht in Server-ENV gesetzt'}
-                  </span>
-                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>LLM-Kontextlänge (num_ctx)</span>
+                      {envLocks.OLLAMA_CONTEXT_MAX_TOKENS && (
+                        <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                      )}
+                    </label>
+                    <input
+                      type="number"
+                      min={512}
+                      max={262144}
+                      step={256}
+                      disabled={!canEditAi || Boolean(envLocks.OLLAMA_CONTEXT_MAX_TOKENS)}
+                      readOnly={Boolean(envLocks.OLLAMA_CONTEXT_MAX_TOKENS)}
+                      value={ollamaContextMaxTokens}
+                      onChange={(e) => setOllamaContextMaxTokens(e.target.value)}
+                      className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg ${
+                        envLocks.OLLAMA_CONTEXT_MAX_TOKENS
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      ≈ {calcInputChars(ollamaContextMaxTokens, ollamaMaxOutputTokens, 8192, 2048).toLocaleString('de-DE')}{' '}
+                      Zeichen Eingabe-Budget
+                    </p>
+                  </div>
+                  <div>
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>Max. Antwortlänge (num_predict)</span>
+                      {envLocks.OLLAMA_MAX_OUTPUT_TOKENS && (
+                        <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                      )}
+                    </label>
+                    <input
+                      type="number"
+                      min={128}
+                      max={32768}
+                      step={128}
+                      disabled={!canEditAi || Boolean(envLocks.OLLAMA_MAX_OUTPUT_TOKENS)}
+                      readOnly={Boolean(envLocks.OLLAMA_MAX_OUTPUT_TOKENS)}
+                      value={ollamaMaxOutputTokens}
+                      onChange={(e) => setOllamaMaxOutputTokens(e.target.value)}
+                      className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg ${
+                        envLocks.OLLAMA_MAX_OUTPUT_TOKENS
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">128–32.768 Output-Token</p>
+                  </div>
+                  <div>
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>Embedding-Kontextlänge</span>
+                      {envLocks.OLLAMA_EMBEDDING_MAX_TOKENS && (
+                        <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                      )}
+                    </label>
+                    <input
+                      type="number"
+                      min={128}
+                      max={32768}
+                      step={128}
+                      disabled={!canEditAi || Boolean(envLocks.OLLAMA_EMBEDDING_MAX_TOKENS)}
+                      readOnly={Boolean(envLocks.OLLAMA_EMBEDDING_MAX_TOKENS)}
+                      value={ollamaEmbeddingMaxTokens}
+                      onChange={(e) => setOllamaEmbeddingMaxTokens(e.target.value)}
+                      className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg ${
+                        envLocks.OLLAMA_EMBEDDING_MAX_TOKENS
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      ≈ {calcEmbedChars(ollamaEmbeddingMaxTokens, 2048).toLocaleString('de-DE')}{' '}
+                      Zeichen (Embedding)
+                    </p>
+                  </div>
+                </div>
               </div>
-              {canEditAi && (
-                <button
-                  type="button"
-                  disabled={aiTesting !== null}
-                  onClick={() => void handleTestAiConnection('openai-compatible')}
-                  className="px-3 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
-                >
-                  {aiTesting === 'openai-compatible' ? 'Teste API…' : 'OpenAI-API testen'}
-                </button>
-              )}
-            </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="sm:col-span-2">
-                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  <span>OpenAI-kompatible Endpunkt-URL (OPENAI_API_BASE_URL)</span>
-                  {envLocks.OPENAI_API_BASE_URL && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                      <Lock className="w-3 h-3" />
-                      ENV · Schreibgeschützt
-                    </span>
+              {aiTestResult?.provider === 'ollama' && (
+                <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs space-y-2">
+                  <p className="font-medium text-emerald-700 dark:text-emerald-400">
+                    Ollama erreichbar ({aiTestResult.latencyMs} ms) · {aiTestResult.models.length}{' '}
+                    installierte Modelle
+                  </p>
+                  {aiTestResult.models.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {aiTestResult.models.slice(0, 12).map((modelName) => (
+                        <button
+                          key={modelName}
+                          type="button"
+                          disabled={Boolean(envLocks.OLLAMA_LLM_MODEL)}
+                          onClick={() => {
+                            if (/embed/i.test(modelName)) {
+                              if (!envLocks.OLLAMA_EMBEDDING_MODEL) setOllamaEmbeddingModel(modelName);
+                            } else {
+                              if (!envLocks.OLLAMA_LLM_MODEL) setOllamaLlmModel(modelName);
+                            }
+                          }}
+                          className="px-2 py-1 font-mono text-[11px] text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-900 rounded cursor-pointer"
+                        >
+                          {modelName}
+                        </button>
+                      ))}
+                    </div>
                   )}
-                </label>
-                <input
-                  type="url"
-                  disabled={!canEditAi || Boolean(envLocks.OPENAI_API_BASE_URL)}
-                  readOnly={Boolean(envLocks.OPENAI_API_BASE_URL)}
-                  value={openaiApiBaseUrl}
-                  onChange={(e) => setOpenaiApiBaseUrl(e.target.value)}
-                  placeholder="https://api.openai.com/v1"
-                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
-                    envLocks.OPENAI_API_BASE_URL
-                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
-                  }`}
-                />
-              </div>
-              <div>
-                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  <span>OpenAI-kompatibles LLM-Modell</span>
-                  {envLocks.OPENAI_LLM_MODEL && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                      <Lock className="w-3 h-3" />
-                      ENV · Schreibgeschützt
-                    </span>
-                  )}
-                </label>
-                <input
-                  type="text"
-                  disabled={!canEditAi || Boolean(envLocks.OPENAI_LLM_MODEL)}
-                  readOnly={Boolean(envLocks.OPENAI_LLM_MODEL)}
-                  value={openaiLlmModel}
-                  onChange={(e) => setOpenaiLlmModel(e.target.value)}
-                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
-                    envLocks.OPENAI_LLM_MODEL
-                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
-                  }`}
-                />
-              </div>
-              <div>
-                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  <span>OpenAI-kompatibles Embedding-Modell</span>
-                  {envLocks.OPENAI_EMBEDDING_MODEL && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                      <Lock className="w-3 h-3" />
-                      ENV · Schreibgeschützt
-                    </span>
-                  )}
-                </label>
-                <input
-                  type="text"
-                  disabled={!canEditAi || Boolean(envLocks.OPENAI_EMBEDDING_MODEL)}
-                  readOnly={Boolean(envLocks.OPENAI_EMBEDDING_MODEL)}
-                  value={openaiEmbeddingModel}
-                  onChange={(e) => setOpenaiEmbeddingModel(e.target.value)}
-                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
-                    envLocks.OPENAI_EMBEDDING_MODEL
-                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
-                  }`}
-                />
-              </div>
-            </div>
-
-            {aiTestResult?.provider === 'openai-compatible' && (
-              <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-emerald-700 dark:text-emerald-400 font-medium">
-                OpenAI-kompatible API erreichbar ({aiTestResult.latencyMs} ms) ·{' '}
-                {aiTestResult.models.length} Modelle verfügbar
-              </div>
-            )}
-
-            <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2 pt-1">
-              <KeyRound className="w-3.5 h-3.5 shrink-0" />
-              API-Schlüssel (<code className="font-mono">OPENAI_API_KEY</code>, optional{' '}
-              <code className="font-mono">OLLAMA_API_KEY</code>) bleiben ausschließlich serverseitig
-              in den Umgebungsvariablen. Über ENV gesetzte Felder haben stets Priorität und sind
-              schreibgeschützt.
-            </p>
-          </div>
-
-          {/* 4. Kontextlänge & Anfragebegrenzung (Token-Limits) */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Kontextlänge &amp; Anfragebegrenzung (Token-Limits)
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Begrenzt die Dokumentlänge für LLM- &amp; Embedding-Anfragen, damit lokale Modelle
-                  (z. B. Ollama <code className="font-mono">num_ctx</code>) und Cloud-APIs nicht
-                  überlaufen.
-                </p>
-              </div>
-              {canEditAi && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {(
-                    [
-                      ['Kompakt 4K', 4096, 1024, 1024],
-                      ['Standard 8K', 8192, 2048, 2048],
-                      ['Groß 32K', 32768, 4096, 4096],
-                      ['128K', 131072, 4096, 8192],
-                    ] as const
-                  ).map(([label, ctx, out, emb]) => (
-                    <button
-                      key={label}
-                      type="button"
-                      onClick={() => {
-                        if (!envLocks.AI_CONTEXT_MAX_TOKENS) setAiContextMaxTokens(String(ctx));
-                        if (!envLocks.AI_MAX_OUTPUT_TOKENS) setAiMaxOutputTokens(String(out));
-                        if (!envLocks.AI_EMBEDDING_MAX_TOKENS) setAiEmbeddingMaxTokens(String(emb));
-                      }}
-                      className="px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md cursor-pointer"
-                    >
-                      {label}
-                    </button>
-                  ))}
                 </div>
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  <span>LLM-Kontextlänge (max. Token)</span>
-                  {envLocks.AI_CONTEXT_MAX_TOKENS && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                      <Lock className="w-3 h-3" />
-                      ENV · Schreibgeschützt
+            {/* OpenAI-kompatible API Konfiguration + eigene Kontextlänge */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    OpenAI-kompatible API (<code className="font-mono text-xs">/v1/chat/completions</code>{' '}
+                    &amp; <code className="font-mono text-xs">/v1/embeddings</code>)
+                  </h4>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Für OpenAI, LiteLLM, vLLM oder kompatible Gateways.{' '}
+                    <code className="font-mono">OPENAI_API_KEY</code>:{' '}
+                    <span
+                      className={
+                        systemSettings?.ai.openaiApiKeyConfigured
+                          ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                          : 'text-amber-700 dark:text-amber-400'
+                      }
+                    >
+                      {systemSettings?.ai.openaiApiKeyConfigured
+                        ? 'über Server-ENV gesetzt'
+                        : 'nicht in Server-ENV gesetzt'}
                     </span>
-                  )}
-                </label>
-                <input
-                  type="number"
-                  min={512}
-                  max={262144}
-                  step={256}
-                  disabled={!canEditAi || Boolean(envLocks.AI_CONTEXT_MAX_TOKENS)}
-                  readOnly={Boolean(envLocks.AI_CONTEXT_MAX_TOKENS)}
-                  value={aiContextMaxTokens}
-                  onChange={(e) => setAiContextMaxTokens(e.target.value)}
-                  className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg ${
-                    envLocks.AI_CONTEXT_MAX_TOKENS
-                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
-                  }`}
-                />
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  ≈{' '}
-                  {Math.max(
-                    600,
-                    Math.floor(
-                      Math.max(
-                        200,
-                        (Number(aiContextMaxTokens) || 8192) -
-                          Math.min(
-                            Number(aiMaxOutputTokens) || 2048,
-                            Math.floor((Number(aiContextMaxTokens) || 8192) * 0.45)
-                          ) -
-                          Math.min(350, Math.floor((Number(aiContextMaxTokens) || 8192) * 0.25))
-                      ) * 3.2
-                    )
-                  ).toLocaleString('de-DE')}{' '}
-                  Zeichen Eingabe-Budget pro Dokument (512–262.144 Token)
-                </p>
+                  </p>
+                </div>
+                {canEditAi && (
+                  <button
+                    type="button"
+                    disabled={aiTesting !== null}
+                    onClick={() => void handleTestAiConnection('openai-compatible')}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
+                  >
+                    {aiTesting === 'openai-compatible' ? 'Teste API…' : 'OpenAI-API testen'}
+                  </button>
+                )}
               </div>
 
-              <div>
-                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  <span>Max. Antwortlänge (Output-Token)</span>
-                  {envLocks.AI_MAX_OUTPUT_TOKENS && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                      <Lock className="w-3 h-3" />
-                      ENV · Schreibgeschützt
-                    </span>
-                  )}
-                </label>
-                <input
-                  type="number"
-                  min={128}
-                  max={32768}
-                  step={128}
-                  disabled={!canEditAi || Boolean(envLocks.AI_MAX_OUTPUT_TOKENS)}
-                  readOnly={Boolean(envLocks.AI_MAX_OUTPUT_TOKENS)}
-                  value={aiMaxOutputTokens}
-                  onChange={(e) => setAiMaxOutputTokens(e.target.value)}
-                  className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg ${
-                    envLocks.AI_MAX_OUTPUT_TOKENS
-                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
-                  }`}
-                />
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  Begrenzt <code className="font-mono">max_tokens</code> (OpenAI) bzw.{' '}
-                  <code className="font-mono">num_predict</code> (Ollama)
-                </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    <span>OpenAI-kompatible Endpunkt-URL (OPENAI_API_BASE_URL)</span>
+                    {envLocks.OPENAI_API_BASE_URL && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                        <Lock className="w-3 h-3" />
+                        ENV · Schreibgeschützt
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="url"
+                    disabled={!canEditAi || Boolean(envLocks.OPENAI_API_BASE_URL)}
+                    readOnly={Boolean(envLocks.OPENAI_API_BASE_URL)}
+                    value={openaiApiBaseUrl}
+                    onChange={(e) => setOpenaiApiBaseUrl(e.target.value)}
+                    placeholder="https://api.openai.com/v1"
+                    className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                      envLocks.OPENAI_API_BASE_URL
+                        ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                        : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                    }`}
+                  />
+                </div>
+                <div>
+                  <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    <span>OpenAI-kompatibles LLM-Modell</span>
+                    {envLocks.OPENAI_LLM_MODEL && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                        <Lock className="w-3 h-3" />
+                        ENV · Schreibgeschützt
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!canEditAi || Boolean(envLocks.OPENAI_LLM_MODEL)}
+                    readOnly={Boolean(envLocks.OPENAI_LLM_MODEL)}
+                    value={openaiLlmModel}
+                    onChange={(e) => setOpenaiLlmModel(e.target.value)}
+                    placeholder="z. B. gpt-4o-mini (leer = nicht für LLM nutzen)"
+                    className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                      envLocks.OPENAI_LLM_MODEL
+                        ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                        : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                    }`}
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Leer lassen, falls OpenAI-kompatibel nur für Embeddings genutzt werden soll.
+                  </p>
+                </div>
+                <div>
+                  <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    <span>OpenAI-kompatibles Embedding-Modell</span>
+                    {envLocks.OPENAI_EMBEDDING_MODEL && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                        <Lock className="w-3 h-3" />
+                        ENV · Schreibgeschützt
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!canEditAi || Boolean(envLocks.OPENAI_EMBEDDING_MODEL)}
+                    readOnly={Boolean(envLocks.OPENAI_EMBEDDING_MODEL)}
+                    value={openaiEmbeddingModel}
+                    onChange={(e) => setOpenaiEmbeddingModel(e.target.value)}
+                    placeholder="z. B. text-embedding-3-small (leer = nicht für Embeddings)"
+                    className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                      envLocks.OPENAI_EMBEDDING_MODEL
+                        ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                        : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                    }`}
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Leer lassen, falls OpenAI-kompatibel nur für LLM genutzt werden soll.
+                  </p>
+                </div>
               </div>
 
-              <div>
-                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  <span>Embedding-Kontextlänge (max. Token)</span>
-                  {envLocks.AI_EMBEDDING_MAX_TOKENS && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                      <Lock className="w-3 h-3" />
-                      ENV · Schreibgeschützt
-                    </span>
-                  )}
-                </label>
-                <input
-                  type="number"
-                  min={128}
-                  max={32768}
-                  step={128}
-                  disabled={!canEditAi || Boolean(envLocks.AI_EMBEDDING_MAX_TOKENS)}
-                  readOnly={Boolean(envLocks.AI_EMBEDDING_MAX_TOKENS)}
-                  value={aiEmbeddingMaxTokens}
-                  onChange={(e) => setAiEmbeddingMaxTokens(e.target.value)}
-                  className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg ${
-                    envLocks.AI_EMBEDDING_MAX_TOKENS
-                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
-                  }`}
-                />
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  ≈ {Math.max(300, Math.floor((Number(aiEmbeddingMaxTokens) || 2048) * 3.0)).toLocaleString('de-DE')}{' '}
-                  Zeichen für Vektor-Indizierung (z. B. 512–2048 für lokale Modelle)
-                </p>
+              {/* OpenAI-kompatible Kontextlänge & Token-Limits */}
+              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      Kontextlänge &amp; Token-Limits für OpenAI-kompatible API
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Unabhängiges Kontext- &amp; Antwortbudget (<code className="font-mono">max_tokens</code>)
+                      für Cloud-APIs, LiteLLM oder vLLM.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        ['8K', 8192, 2048, 2048],
+                        ['32K', 32768, 4096, 8192],
+                        ['64K', 65536, 4096, 8192],
+                        ['128K', 131072, 8192, 8192],
+                      ] as const
+                    ).map(([label, ctx, out, emb]) => (
+                      <button
+                        key={label}
+                        type="button"
+                        onClick={() => {
+                          if (!envLocks.OPENAI_CONTEXT_MAX_TOKENS) setOpenaiContextMaxTokens(String(ctx));
+                          if (!envLocks.OPENAI_MAX_OUTPUT_TOKENS) setOpenaiMaxOutputTokens(String(out));
+                          if (!envLocks.OPENAI_EMBEDDING_MAX_TOKENS)
+                            setOpenaiEmbeddingMaxTokens(String(emb));
+                        }}
+                        className="px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>LLM-Kontextlänge (max. Token)</span>
+                      {envLocks.OPENAI_CONTEXT_MAX_TOKENS && (
+                        <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                      )}
+                    </label>
+                    <input
+                      type="number"
+                      min={512}
+                      max={262144}
+                      step={256}
+                      disabled={!canEditAi || Boolean(envLocks.OPENAI_CONTEXT_MAX_TOKENS)}
+                      readOnly={Boolean(envLocks.OPENAI_CONTEXT_MAX_TOKENS)}
+                      value={openaiContextMaxTokens}
+                      onChange={(e) => setOpenaiContextMaxTokens(e.target.value)}
+                      className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg ${
+                        envLocks.OPENAI_CONTEXT_MAX_TOKENS
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      ≈ {calcInputChars(openaiContextMaxTokens, openaiMaxOutputTokens, 32768, 4096).toLocaleString('de-DE')}{' '}
+                      Zeichen Eingabe-Budget
+                    </p>
+                  </div>
+                  <div>
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>Max. Antwortlänge (max_tokens)</span>
+                      {envLocks.OPENAI_MAX_OUTPUT_TOKENS && (
+                        <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                      )}
+                    </label>
+                    <input
+                      type="number"
+                      min={128}
+                      max={32768}
+                      step={128}
+                      disabled={!canEditAi || Boolean(envLocks.OPENAI_MAX_OUTPUT_TOKENS)}
+                      readOnly={Boolean(envLocks.OPENAI_MAX_OUTPUT_TOKENS)}
+                      value={openaiMaxOutputTokens}
+                      onChange={(e) => setOpenaiMaxOutputTokens(e.target.value)}
+                      className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg ${
+                        envLocks.OPENAI_MAX_OUTPUT_TOKENS
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">128–32.768 Output-Token</p>
+                  </div>
+                  <div>
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>Embedding-Kontextlänge</span>
+                      {envLocks.OPENAI_EMBEDDING_MAX_TOKENS && (
+                        <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                      )}
+                    </label>
+                    <input
+                      type="number"
+                      min={128}
+                      max={32768}
+                      step={128}
+                      disabled={!canEditAi || Boolean(envLocks.OPENAI_EMBEDDING_MAX_TOKENS)}
+                      readOnly={Boolean(envLocks.OPENAI_EMBEDDING_MAX_TOKENS)}
+                      value={openaiEmbeddingMaxTokens}
+                      onChange={(e) => setOpenaiEmbeddingMaxTokens(e.target.value)}
+                      className={`w-full px-3 py-2 text-sm font-mono tabular-nums border rounded-lg ${
+                        envLocks.OPENAI_EMBEDDING_MAX_TOKENS
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      ≈ {calcEmbedChars(openaiEmbeddingMaxTokens, 8192).toLocaleString('de-DE')}{' '}
+                      Zeichen (Embedding)
+                    </p>
+                  </div>
+                </div>
               </div>
 
-              <div>
-                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
-                  <span>Kürzungsstrategie bei langen Dokumenten</span>
-                  {envLocks.AI_TRUNCATE_STRATEGY && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                      <Lock className="w-3 h-3" />
-                      ENV · Schreibgeschützt
-                    </span>
-                  )}
-                </label>
-                <select
-                  disabled={!canEditAi || Boolean(envLocks.AI_TRUNCATE_STRATEGY)}
-                  value={aiTruncateStrategy}
-                  onChange={(e) => setAiTruncateStrategy(e.target.value as 'head_tail' | 'head')}
-                  className={`w-full px-3 py-2 text-sm border rounded-lg ${
-                    envLocks.AI_TRUNCATE_STRATEGY
-                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
-                  }`}
-                >
-                  <option value="head_tail">Anfang + Ende behalten (70 % / 30 % · empfohlen)</option>
-                  <option value="head">Nur Anfang behalten (klassisch am Ende kürzen)</option>
-                </select>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  Bei „Anfang + Ende“ bleiben Kopfdaten sowie Endsummen &amp; Kündigungsfristen auf
-                  den letzten Seiten erhalten.
-                </p>
-              </div>
+              {aiTestResult?.provider === 'openai-compatible' && (
+                <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-emerald-700 dark:text-emerald-400 font-medium">
+                  OpenAI-kompatible API erreichbar ({aiTestResult.latencyMs} ms) ·{' '}
+                  {aiTestResult.models.length} Modelle verfügbar
+                </div>
+              )}
+
+              <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2 pt-1">
+                <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                API-Schlüssel (<code className="font-mono">OPENAI_API_KEY</code>, optional{' '}
+                <code className="font-mono">OLLAMA_API_KEY</code>) bleiben ausschließlich serverseitig
+                in den Umgebungsvariablen. Über ENV gesetzte Felder haben stets Priorität und sind
+                schreibgeschützt.
+              </p>
+
+              {canEditAi && (
+                <div className="flex justify-end pt-3 border-t border-slate-100 dark:border-slate-800">
+                  <button
+                    type="submit"
+                    className="px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+                  >
+                    KI-Einstellungen speichern
+                  </button>
+                </div>
+              )}
             </div>
-
-            {canEditAi && (
-              <div className="flex justify-end pt-2 border-t border-slate-100 dark:border-slate-800">
-                <button
-                  type="submit"
-                  className="px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
-                >
-                  KI-Einstellungen speichern
-                </button>
-              </div>
-            )}
-          </div>
-        </form>
-      )}
+          </form>
+        );
+      })()}
 
       {section === 'database' && canManageSettings && (
         <div className="space-y-6">

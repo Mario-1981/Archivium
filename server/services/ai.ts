@@ -2,7 +2,10 @@ import type { DbAdapter } from '../db/adapter.ts';
 import { assertSafeExternalUrl } from './security.ts';
 import { resolveEffectiveAppSetting } from './systemVars.ts';
 
-export type AiProviderKind = 'openai-compatible' | 'ollama' | 'unconfigured';
+export type ActiveAiProvider = 'openai-compatible' | 'ollama';
+export type AiProviderKind = ActiveAiProvider | 'unconfigured';
+export type AiProviderPreference = 'auto' | ActiveAiProvider;
+export type AiCapability = 'llm' | 'embedding';
 export type AiTruncateStrategy = 'head_tail' | 'head';
 
 export interface AiContextLimits {
@@ -17,8 +20,18 @@ export interface AiContextLimits {
 export interface AiRuntimeStatus {
   enabled: boolean;
   provider: AiProviderKind;
+  fallbackEnabled: boolean;
+  fallbackProvider: ActiveAiProvider | null;
+  llmProvider: AiProviderKind;
+  llmFallbackProvider: ActiveAiProvider | null;
   llmModel: string;
+  llmFallbackModel: string;
+  embeddingProvider: AiProviderKind;
+  embeddingFallbackProvider: ActiveAiProvider | null;
   embeddingModel: string;
+  embeddingFallbackModel: string;
+  preferLlmProvider: AiProviderPreference;
+  preferEmbeddingProvider: AiProviderPreference;
   openaiBaseUrlConfigured: boolean;
   openaiApiKeyConfigured: boolean;
   ollamaBaseUrlConfigured: boolean;
@@ -31,6 +44,8 @@ export interface AiRuntimeStatus {
   maxOutputTokens: number;
   embeddingMaxTokens: number;
   truncateStrategy: AiTruncateStrategy;
+  openaiLimits: AiContextLimits;
+  ollamaLimits: AiContextLimits;
 }
 
 export interface AiConnectionTestResult {
@@ -81,24 +96,70 @@ function parseBoundedInt(raw: string, fallback: number, min: number, max: number
   return Math.max(min, Math.min(max, parsed));
 }
 
-export function resolveAiContextLimits(settings: Record<string, string>): AiContextLimits {
+function resolveProviderLimitRaw(
+  settings: Record<string, string>,
+  providerKey:
+    | 'OPENAI_CONTEXT_MAX_TOKENS'
+    | 'OPENAI_MAX_OUTPUT_TOKENS'
+    | 'OPENAI_EMBEDDING_MAX_TOKENS'
+    | 'OLLAMA_CONTEXT_MAX_TOKENS'
+    | 'OLLAMA_MAX_OUTPUT_TOKENS'
+    | 'OLLAMA_EMBEDDING_MAX_TOKENS',
+  legacyKey: 'AI_CONTEXT_MAX_TOKENS' | 'AI_MAX_OUTPUT_TOKENS' | 'AI_EMBEDDING_MAX_TOKENS',
+  fallbackDefault: number
+): string {
+  const specific = resolveEffectiveAppSetting(providerKey, settings);
+  if (specific.source === 'env' || specific.source === 'system') {
+    return specific.value;
+  }
+  const legacy = resolveEffectiveAppSetting(legacyKey, settings);
+  if (legacy.source === 'env' || legacy.source === 'system') {
+    return legacy.value;
+  }
+  return String(fallbackDefault);
+}
+
+export function resolveAiContextLimitsForProvider(
+  settings: Record<string, string>,
+  provider: ActiveAiProvider
+): AiContextLimits {
+  const isOpenAi = provider === 'openai-compatible';
+  const contextDefault = isOpenAi ? 32768 : 8192;
+  const outputDefault = isOpenAi ? 4096 : 2048;
+  const embedDefault = isOpenAi ? 8192 : 2048;
+
   const contextMaxTokens = parseBoundedInt(
-    resolveEffectiveAppSetting('AI_CONTEXT_MAX_TOKENS', settings).value,
-    8192,
+    resolveProviderLimitRaw(
+      settings,
+      isOpenAi ? 'OPENAI_CONTEXT_MAX_TOKENS' : 'OLLAMA_CONTEXT_MAX_TOKENS',
+      'AI_CONTEXT_MAX_TOKENS',
+      contextDefault
+    ),
+    contextDefault,
     512,
     262144
   );
   const rawMaxOutput = parseBoundedInt(
-    resolveEffectiveAppSetting('AI_MAX_OUTPUT_TOKENS', settings).value,
-    2048,
+    resolveProviderLimitRaw(
+      settings,
+      isOpenAi ? 'OPENAI_MAX_OUTPUT_TOKENS' : 'OLLAMA_MAX_OUTPUT_TOKENS',
+      'AI_MAX_OUTPUT_TOKENS',
+      outputDefault
+    ),
+    outputDefault,
     128,
     32768
   );
   // Ensure output budget never crowds out the input prompt window
   const maxOutputTokens = Math.min(rawMaxOutput, Math.max(128, Math.floor(contextMaxTokens * 0.5)));
   const embeddingMaxTokens = parseBoundedInt(
-    resolveEffectiveAppSetting('AI_EMBEDDING_MAX_TOKENS', settings).value,
-    2048,
+    resolveProviderLimitRaw(
+      settings,
+      isOpenAi ? 'OPENAI_EMBEDDING_MAX_TOKENS' : 'OLLAMA_EMBEDDING_MAX_TOKENS',
+      'AI_EMBEDDING_MAX_TOKENS',
+      embedDefault
+    ),
+    embedDefault,
     128,
     32768
   );
@@ -120,6 +181,16 @@ export function resolveAiContextLimits(settings: Record<string, string>): AiCont
     maxInputChars,
     maxEmbeddingChars,
   };
+}
+
+export function resolveAiContextLimits(
+  settings: Record<string, string>,
+  provider: AiProviderKind = 'ollama'
+): AiContextLimits {
+  return resolveAiContextLimitsForProvider(
+    settings,
+    provider === 'openai-compatible' ? 'openai-compatible' : 'ollama'
+  );
 }
 
 export function truncateDocumentText(
@@ -188,56 +259,153 @@ function buildOllamaHeaders(): Record<string, string> {
   return headers;
 }
 
+export function resolveCapabilityPreference(
+  settings: Record<string, string>,
+  capability: AiCapability
+): AiProviderPreference {
+  const envKey = capability === 'llm' ? 'AI_PREFER_LLM_PROVIDER' : 'AI_PREFER_EMBEDDING_PROVIDER';
+  const specific = resolveEffectiveAppSetting(envKey, settings);
+  if (specific.source === 'env' || specific.source === 'system') {
+    if (specific.value === 'ollama' || specific.value === 'openai-compatible') {
+      return specific.value;
+    }
+    return 'auto';
+  }
+  const legacy = (settings.ai_prefer_provider || '').trim();
+  if (legacy === 'ollama' || legacy === 'openai-compatible') {
+    return legacy;
+  }
+  return 'auto';
+}
+
+export function resolveProviderExecutionOrderForCapability(
+  settings: Record<string, string>,
+  capability: AiCapability
+): {
+  capability: AiCapability;
+  prefer: AiProviderPreference;
+  primary: AiProviderKind;
+  fallbackEnabled: boolean;
+  fallbackProvider: ActiveAiProvider | null;
+  order: ActiveAiProvider[];
+  hasOpenAi: boolean;
+  hasOllama: boolean;
+} {
+  const openAiBaseUrl = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value;
+  const ollamaBaseUrl = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings).value;
+  const openAiApiKeyConfigured = Boolean((process.env.OPENAI_API_KEY || '').trim());
+
+  const openAiModel =
+    capability === 'llm'
+      ? resolveEffectiveAppSetting('OPENAI_LLM_MODEL', settings).value.trim()
+      : resolveEffectiveAppSetting('OPENAI_EMBEDDING_MODEL', settings).value.trim();
+  const ollamaModel =
+    capability === 'llm'
+      ? resolveEffectiveAppSetting('OLLAMA_LLM_MODEL', settings).value.trim()
+      : resolveEffectiveAppSetting('OLLAMA_EMBEDDING_MODEL', settings).value.trim();
+
+  const hasOpenAi = Boolean(openAiBaseUrl && openAiApiKeyConfigured && openAiModel);
+  const hasOllama = Boolean(ollamaBaseUrl && ollamaModel);
+
+  const prefer = resolveCapabilityPreference(settings, capability);
+  const fallbackRaw = resolveEffectiveAppSetting('AI_FALLBACK_ON_ERROR', settings).value;
+  const fallbackEnabled = fallbackRaw === 'true' || fallbackRaw === '1';
+
+  const order: ActiveAiProvider[] = [];
+
+  if (prefer === 'ollama') {
+    if (hasOllama) {
+      order.push('ollama');
+      if (fallbackEnabled && hasOpenAi) order.push('openai-compatible');
+    } else if (hasOpenAi) {
+      // Ollama has no model configured for this capability -> route directly to OpenAI
+      order.push('openai-compatible');
+    }
+  } else if (prefer === 'openai-compatible') {
+    if (hasOpenAi) {
+      order.push('openai-compatible');
+      if (fallbackEnabled && hasOllama) order.push('ollama');
+    } else if (hasOllama) {
+      // OpenAI has no model configured for this capability -> route directly to Ollama
+      order.push('ollama');
+    }
+  } else {
+    // auto: OpenAI-compatible prioritized before Ollama when both offer this capability
+    if (hasOpenAi) order.push('openai-compatible');
+    if (hasOllama && (order.length === 0 || fallbackEnabled)) {
+      order.push('ollama');
+    }
+  }
+
+  const primary: AiProviderKind = order[0] ?? 'unconfigured';
+  const fallbackProvider: ActiveAiProvider | null = order.length > 1 ? order[1] : null;
+
+  return {
+    capability,
+    prefer,
+    primary,
+    fallbackEnabled,
+    fallbackProvider,
+    order,
+    hasOpenAi,
+    hasOllama,
+  };
+}
+
+export function resolveProviderExecutionOrder(settings: Record<string, string>) {
+  return resolveProviderExecutionOrderForCapability(settings, 'llm');
+}
+
 export async function getAiRuntimeStatus(db: DbAdapter): Promise<AiRuntimeStatus> {
   const settings = await getSettingMap(db);
   const aiEnabledSetting = settings.ai_enabled !== 'false';
 
   const openAiBaseUrl = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value;
-  const openAiLlmModel = resolveEffectiveAppSetting('OPENAI_LLM_MODEL', settings).value;
-  const openAiEmbeddingModel = resolveEffectiveAppSetting('OPENAI_EMBEDDING_MODEL', settings).value;
+  const openAiLlmModel = resolveEffectiveAppSetting('OPENAI_LLM_MODEL', settings).value.trim();
+  const openAiEmbeddingModel = resolveEffectiveAppSetting('OPENAI_EMBEDDING_MODEL', settings).value.trim();
 
   const ollamaBaseUrl = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings).value;
-  const ollamaLlmModel = resolveEffectiveAppSetting('OLLAMA_LLM_MODEL', settings).value;
-  const ollamaEmbeddingModel = resolveEffectiveAppSetting('OLLAMA_EMBEDDING_MODEL', settings).value;
+  const ollamaLlmModel = resolveEffectiveAppSetting('OLLAMA_LLM_MODEL', settings).value.trim();
+  const ollamaEmbeddingModel = resolveEffectiveAppSetting('OLLAMA_EMBEDDING_MODEL', settings).value.trim();
 
   const openAiApiKeyConfigured = Boolean((process.env.OPENAI_API_KEY || '').trim());
   const ollamaApiKeyConfigured = Boolean((process.env.OLLAMA_API_KEY || '').trim());
 
-  const hasOpenAi = Boolean(openAiBaseUrl && openAiApiKeyConfigured);
-  const hasOllama = Boolean(ollamaBaseUrl);
+  const llmRouting = resolveProviderExecutionOrderForCapability(settings, 'llm');
+  const embeddingRouting = resolveProviderExecutionOrderForCapability(settings, 'embedding');
 
-  const prefer = settings.ai_prefer_provider || 'auto';
-  let provider: AiProviderKind = 'unconfigured';
+  const provider: AiProviderKind =
+    llmRouting.primary !== 'unconfigured' ? llmRouting.primary : embeddingRouting.primary;
 
-  if (prefer === 'ollama') {
-    provider = hasOllama ? 'ollama' : 'unconfigured';
-  } else if (prefer === 'openai-compatible') {
-    provider = hasOpenAi ? 'openai-compatible' : 'unconfigured';
-  } else {
-    if (hasOpenAi) {
-      provider = 'openai-compatible';
-    } else if (hasOllama) {
-      provider = 'ollama';
-    }
-  }
+  const openaiLimits = resolveAiContextLimitsForProvider(settings, 'openai-compatible');
+  const ollamaLimits = resolveAiContextLimitsForProvider(settings, 'ollama');
+  const activeLlmLimits = llmRouting.primary === 'openai-compatible' ? openaiLimits : ollamaLimits;
+  const activeEmbedLimits =
+    embeddingRouting.primary === 'openai-compatible' ? openaiLimits : ollamaLimits;
 
-  const limits = resolveAiContextLimits(settings);
+  const modelFor = (p: AiProviderKind | null, cap: AiCapability): string => {
+    if (p === 'openai-compatible') return cap === 'llm' ? openAiLlmModel : openAiEmbeddingModel;
+    if (p === 'ollama') return cap === 'llm' ? ollamaLlmModel : ollamaEmbeddingModel;
+    return '';
+  };
 
   return {
-    enabled: aiEnabledSetting && provider !== 'unconfigured',
+    enabled:
+      aiEnabledSetting &&
+      (llmRouting.primary !== 'unconfigured' || embeddingRouting.primary !== 'unconfigured'),
     provider,
-    llmModel:
-      provider === 'openai-compatible'
-        ? openAiLlmModel
-        : provider === 'ollama'
-          ? ollamaLlmModel
-          : '',
-    embeddingModel:
-      provider === 'openai-compatible'
-        ? openAiEmbeddingModel
-        : provider === 'ollama'
-          ? ollamaEmbeddingModel
-          : '',
+    fallbackEnabled: llmRouting.fallbackEnabled,
+    fallbackProvider: llmRouting.fallbackProvider ?? embeddingRouting.fallbackProvider,
+    llmProvider: llmRouting.primary,
+    llmFallbackProvider: llmRouting.fallbackProvider,
+    llmModel: modelFor(llmRouting.primary, 'llm'),
+    llmFallbackModel: modelFor(llmRouting.fallbackProvider, 'llm'),
+    embeddingProvider: embeddingRouting.primary,
+    embeddingFallbackProvider: embeddingRouting.fallbackProvider,
+    embeddingModel: modelFor(embeddingRouting.primary, 'embedding'),
+    embeddingFallbackModel: modelFor(embeddingRouting.fallbackProvider, 'embedding'),
+    preferLlmProvider: llmRouting.prefer,
+    preferEmbeddingProvider: embeddingRouting.prefer,
     openaiBaseUrlConfigured: Boolean(openAiBaseUrl),
     openaiApiKeyConfigured: openAiApiKeyConfigured,
     ollamaBaseUrlConfigured: Boolean(ollamaBaseUrl),
@@ -246,10 +414,12 @@ export async function getAiRuntimeStatus(db: DbAdapter): Promise<AiRuntimeStatus
     autoCategorize: settings.ai_auto_categorize !== 'false',
     autoCalendarExtract: settings.ai_auto_calendar !== 'false',
     autoEmbed: settings.ai_auto_embed !== 'false',
-    contextMaxTokens: limits.contextMaxTokens,
-    maxOutputTokens: limits.maxOutputTokens,
-    embeddingMaxTokens: limits.embeddingMaxTokens,
-    truncateStrategy: limits.truncateStrategy,
+    contextMaxTokens: activeLlmLimits.contextMaxTokens,
+    maxOutputTokens: activeLlmLimits.maxOutputTokens,
+    embeddingMaxTokens: activeEmbedLimits.embeddingMaxTokens,
+    truncateStrategy: activeLlmLimits.truncateStrategy,
+    openaiLimits,
+    ollamaLimits,
   };
 }
 
@@ -332,12 +502,12 @@ export async function testAiApiConnection(
 }
 
 async function callOpenAiCompatibleJson<T>(
-  db: DbAdapter,
+  settings: Record<string, string>,
+  limits: AiContextLimits,
   systemPrompt: string,
   userPrompt: string,
   model: string
 ): Promise<T> {
-  const settings = await getSettingMap(db);
   const baseUrlRaw = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value;
   const apiKey = (process.env.OPENAI_API_KEY || '').trim();
   if (!baseUrlRaw || !apiKey) {
@@ -345,14 +515,13 @@ async function callOpenAiCompatibleJson<T>(
   }
   const finalUrl = buildOpenAiEndpoint(baseUrlRaw, 'chat/completions');
 
-  const limits = resolveAiContextLimits(settings);
-
   const res = await fetch(finalUrl, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`,
     },
+    signal: AbortSignal.timeout(60000),
     body: JSON.stringify({
       model,
       max_tokens: limits.maxOutputTokens,
@@ -377,22 +546,22 @@ async function callOpenAiCompatibleJson<T>(
 }
 
 async function callOllamaJson<T>(
-  db: DbAdapter,
+  settings: Record<string, string>,
+  limits: AiContextLimits,
   systemPrompt: string,
   userPrompt: string,
   model: string
 ): Promise<T> {
-  const settings = await getSettingMap(db);
   const baseUrlRaw = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings).value;
   if (!baseUrlRaw) {
     throw new Error('Ollama API ist nicht konfiguriert (OLLAMA_API_BASE_URL).');
   }
   const finalUrl = buildOllamaEndpoint(baseUrlRaw, 'api/chat');
-  const limits = resolveAiContextLimits(settings);
 
   const res = await fetch(finalUrl, {
     method: 'POST',
     headers: buildOllamaHeaders(),
+    signal: AbortSignal.timeout(60000),
     body: JSON.stringify({
       model,
       stream: false,
@@ -420,21 +589,95 @@ async function callOllamaJson<T>(
   return parseJsonResponse<T>(content);
 }
 
-async function callActiveLlmJson<T>(
+function getProviderModels(
+  settings: Record<string, string>,
+  provider: ActiveAiProvider
+): { llmModel: string; embeddingModel: string } {
+  if (provider === 'ollama') {
+    return {
+      llmModel: resolveEffectiveAppSetting('OLLAMA_LLM_MODEL', settings).value,
+      embeddingModel: resolveEffectiveAppSetting('OLLAMA_EMBEDDING_MODEL', settings).value,
+    };
+  }
+  return {
+    llmModel: resolveEffectiveAppSetting('OPENAI_LLM_MODEL', settings).value,
+    embeddingModel: resolveEffectiveAppSetting('OPENAI_EMBEDDING_MODEL', settings).value,
+  };
+}
+
+async function runWithProviderFailover<T>(
   db: DbAdapter,
-  systemPrompt: string,
-  userPrompt: string
+  capability: AiCapability,
+  executor: (ctx: {
+    provider: ActiveAiProvider;
+    settings: Record<string, string>;
+    limits: AiContextLimits;
+    llmModel: string;
+    embeddingModel: string;
+  }) => Promise<T>
 ): Promise<T> {
-  const status = await getAiRuntimeStatus(db);
-  if (!status.enabled || status.provider === 'unconfigured') {
+  const settings = await getSettingMap(db);
+  const aiEnabledSetting = settings.ai_enabled !== 'false';
+  const routing = resolveProviderExecutionOrderForCapability(settings, capability);
+
+  if (!aiEnabledSetting) {
     throw new Error(
-      'KI ist deaktiviert oder nicht eingerichtet. Bitte konfigurieren Sie zuerst eine OpenAI-kompatible API oder Ollama API unter Sicherheit & System.'
+      'KI-Pipeline ist deaktiviert. Bitte aktivieren Sie die KI unter Sicherheit & System.'
     );
   }
-  if (status.provider === 'ollama') {
-    return callOllamaJson<T>(db, systemPrompt, userPrompt, status.llmModel);
+  if (routing.order.length === 0) {
+    throw new Error(
+      capability === 'embedding'
+        ? 'Kein Embedding-Modell konfiguriert. Bitte hinterlegen Sie ein Embedding-Modell bei Ollama oder OpenAI-kompatibel unter Sicherheit & System.'
+        : 'Kein LLM-Modell konfiguriert. Bitte hinterlegen Sie ein LLM-Modell bei Ollama oder OpenAI-kompatibel unter Sicherheit & System.'
+    );
   }
-  return callOpenAiCompatibleJson<T>(db, systemPrompt, userPrompt, status.llmModel);
+
+  const capLabel = capability === 'embedding' ? 'Embedding' : 'LLM';
+  const errors: Array<{ provider: ActiveAiProvider; message: string }> = [];
+
+  for (let idx = 0; idx < routing.order.length; idx++) {
+    const provider = routing.order[idx];
+    const limits = resolveAiContextLimitsForProvider(settings, provider);
+    const { llmModel, embeddingModel } = getProviderModels(settings, provider);
+
+    try {
+      return await executor({ provider, settings, limits, llmModel, embeddingModel });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push({ provider, message: msg });
+      const nextProvider = routing.order[idx + 1];
+      if (nextProvider) {
+        const fromLabel = provider === 'ollama' ? 'Ollama' : 'OpenAI-kompatibel';
+        const toLabel = nextProvider === 'ollama' ? 'Ollama' : 'OpenAI-kompatibel';
+        console.warn(
+          `[AI Failover · ${capLabel}] ${fromLabel} fehlgeschlagen (${msg}) — wechsle automatisch auf Fallback ${toLabel}.`
+        );
+      }
+    }
+  }
+
+  if (errors.length === 1) {
+    throw new Error(errors[0].message);
+  }
+  const summary = errors
+    .map((e) => `${e.provider === 'ollama' ? 'Ollama' : 'OpenAI-kompatibel'}: ${e.message}`)
+    .join(' | Fallback fehlgeschlagen — ');
+  throw new Error(summary);
+}
+
+async function callActiveLlmJsonWithLimits<T>(
+  db: DbAdapter,
+  systemPrompt: string,
+  buildUserPrompt: (limits: AiContextLimits) => string
+): Promise<T> {
+  return runWithProviderFailover(db, 'llm', async ({ provider, settings, limits, llmModel }) => {
+    const userPrompt = buildUserPrompt(limits);
+    if (provider === 'ollama') {
+      return callOllamaJson<T>(settings, limits, systemPrompt, userPrompt, llmModel);
+    }
+    return callOpenAiCompatibleJson<T>(settings, limits, systemPrompt, userPrompt, llmModel);
+  });
 }
 
 export async function verifyOcrWithAi(
@@ -442,21 +685,19 @@ export async function verifyOcrWithAi(
   rawOcrText: string,
   title: string
 ): Promise<OcrVerificationResult> {
-  const settings = await getSettingMap(db);
-  const limits = resolveAiContextLimits(settings);
-  const trimmed = truncateDocumentText(rawOcrText, limits.maxInputChars, limits.truncateStrategy);
-  const prompt = `Prüfe und korrigiere das folgende OCR-Ergebnis eines deutschsprachigen Dokuments (Titel: "${title}").
+  const parsed = await callActiveLlmJsonWithLimits<Partial<OcrVerificationResult>>(
+    db,
+    'Du bist ein präziser OCR-Prüfungsassistent für eine Dokumentenverwaltung. Antworte ausschließlich als JSON mit Feldern: verifiedText (string), correctionsSummary (string auf Deutsch), confidenceScore (0-100 integer), issuesFound (string[]).',
+    (limits) => {
+      const trimmed = truncateDocumentText(rawOcrText, limits.maxInputChars, limits.truncateStrategy);
+      return `Prüfe und korrigiere das folgende OCR-Ergebnis eines deutschsprachigen Dokuments (Titel: "${title}").
 Korrigiere typische OCR-Fehler (z.B. verwechselte Zeichen wie 0/O, 1/l, defekte Umlaute, falsche Zeilenumbrüche, getrennte Wörter), ohne inhaltliche Fakten, Zahlen oder Datumsangaben zu erfinden.
 
 OCR-Rohtext:
 """
 ${trimmed}
 """`;
-
-  const parsed = await callActiveLlmJson<Partial<OcrVerificationResult>>(
-    db,
-    'Du bist ein präziser OCR-Prüfungsassistent für eine Dokumentenverwaltung. Antworte ausschließlich als JSON mit Feldern: verifiedText (string), correctionsSummary (string auf Deutsch), confidenceScore (0-100 integer), issuesFound (string[]).',
-    prompt
+    }
   );
 
   return {
@@ -475,10 +716,12 @@ export async function categorizeDocumentWithAi(
   existingTypes: string[],
   existingTags: string[]
 ): Promise<CategorizationResult> {
-  const settings = await getSettingMap(db);
-  const limits = resolveAiContextLimits(settings);
-  const trimmed = truncateDocumentText(text, limits.maxInputChars, limits.truncateStrategy);
-  const prompt = `Analysiere dieses Dokument (Dateiname: "${filename}") und kategorisiere es für ein Paperless-Archiv.
+  const parsed = await callActiveLlmJsonWithLimits<Partial<CategorizationResult>>(
+    db,
+    'Du bist ein Dokumenten-Klassifikationssystem. Antworte ausschließlich als JSON: { "suggestedTitle": string, "correspondent": string, "documentType": string, "tags": string[], "documentDate": "YYYY-MM-DD" | null, "summary": string }.',
+    (limits) => {
+      const trimmed = truncateDocumentText(text, limits.maxInputChars, limits.truncateStrategy);
+      return `Analysiere dieses Dokument (Dateiname: "${filename}") und kategorisiere es für ein Paperless-Archiv.
 Bevorzuge nach Möglichkeit bestehende Einträge, lege aber bei Bedarf präzise neue deutsche Bezeichnungen an.
 
 Bestehende Korrespondenten: ${existingCorrespondents.join(', ') || 'Keine'}
@@ -489,11 +732,7 @@ Dokumentinhalt:
 """
 ${trimmed}
 """`;
-
-  const parsed = await callActiveLlmJson<Partial<CategorizationResult>>(
-    db,
-    'Du bist ein Dokumenten-Klassifikationssystem. Antworte ausschließlich als JSON: { "suggestedTitle": string, "correspondent": string, "documentType": string, "tags": string[], "documentDate": "YYYY-MM-DD" | null, "summary": string }.',
-    prompt
+    }
   );
 
   const dateValid =
@@ -515,15 +754,18 @@ export async function extractCalendarEventsWithAi(
   documentTitle: string,
   existingCategories: string[] = []
 ): Promise<ExtractedCalendarEvent[]> {
-  const settings = await getSettingMap(db);
-  const limits = resolveAiContextLimits(settings);
-  const trimmed = truncateDocumentText(text, limits.maxInputChars, limits.truncateStrategy);
   const today = new Date().toISOString().slice(0, 10);
   const categoryList =
     existingCategories.length > 0
       ? existingCategories
       : ['Zahlungsfrist', 'Termin', 'Kündigungsfrist', 'Behördenfrist', 'Wiedervorlage'];
-  const prompt = `Extrahiere alle konkreten Termine, Zahlungsfristen, Kündigungsfristen, Wiedervorlagen oder Deadlines aus diesem Dokument ("${documentTitle}").
+
+  const res = await callActiveLlmJsonWithLimits<{ events?: ExtractedCalendarEvent[] }>(
+    db,
+    'Antworte ausschließlich als JSON: { "events": [{ "title": string, "eventDate": "YYYY-MM-DD", "eventTime": "HH:MM" | null, "category": string, "description": string, "reminderDays": number }] }.',
+    (limits) => {
+      const trimmed = truncateDocumentText(text, limits.maxInputChars, limits.truncateStrategy);
+      return `Extrahiere alle konkreten Termine, Zahlungsfristen, Kündigungsfristen, Wiedervorlagen oder Deadlines aus diesem Dokument ("${documentTitle}").
 Heutiges Datum zur Orientierung: ${today}.
 Bevorzugte Kalender-Kategorien: ${categoryList.join(', ')}.
 Extrahiere NUR Termine, die eindeutig im Text genannt sind (mit Datum YYYY-MM-DD). Wenn kein Termin vorkommt, gib ein leeres Array zurück.
@@ -532,11 +774,7 @@ Dokumentinhalt:
 """
 ${trimmed}
 """`;
-
-  const res = await callActiveLlmJson<{ events?: ExtractedCalendarEvent[] }>(
-    db,
-    'Antworte ausschließlich als JSON: { "events": [{ "title": string, "eventDate": "YYYY-MM-DD", "eventTime": "HH:MM" | null, "category": string, "description": string, "reminderDays": number }] }.',
-    prompt
+    }
   );
 
   return (Array.isArray(res.events) ? res.events : []).filter(
@@ -545,84 +783,82 @@ ${trimmed}
 }
 
 export async function generateEmbeddingWithAi(db: DbAdapter, text: string): Promise<number[]> {
-  const status = await getAiRuntimeStatus(db);
-  if (!status.enabled || status.provider === 'unconfigured') {
-    throw new Error(
-      'KI ist deaktiviert oder nicht eingerichtet. Bitte konfigurieren Sie zuerst eine OpenAI-kompatible API oder Ollama API.'
-    );
-  }
+  if (!text || !text.trim()) return [];
 
-  const settings = await getSettingMap(db);
-  const limits = resolveAiContextLimits(settings);
-  const input = truncateDocumentText(text, limits.maxEmbeddingChars, limits.truncateStrategy).trim();
-  if (!input) return [];
+  return runWithProviderFailover(db, 'embedding', async ({ provider, settings, limits, embeddingModel }) => {
+    const input = truncateDocumentText(text, limits.maxEmbeddingChars, limits.truncateStrategy).trim();
+    if (!input) return [];
 
-  if (status.provider === 'ollama') {
-    const baseUrlRaw = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings).value;
-    if (!baseUrlRaw) {
-      throw new Error('Ollama API ist nicht konfiguriert (OLLAMA_API_BASE_URL).');
-    }
+    if (provider === 'ollama') {
+      const baseUrlRaw = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings).value;
+      if (!baseUrlRaw) {
+        throw new Error('Ollama API ist nicht konfiguriert (OLLAMA_API_BASE_URL).');
+      }
 
-    // Modern Ollama (>=0.3) uses POST /api/embed; fallback to legacy POST /api/embeddings on 404
-    const embedUrl = buildOllamaEndpoint(baseUrlRaw, 'api/embed');
-    const res = await fetch(embedUrl, {
-      method: 'POST',
-      headers: buildOllamaHeaders(),
-      body: JSON.stringify({
-        model: status.embeddingModel,
-        input,
-        truncate: true,
-      }),
-    });
-
-    if (res.ok) {
-      const data = (await res.json()) as { embeddings?: number[][]; embedding?: number[] };
-      return data.embeddings?.[0] || data.embedding || [];
-    }
-
-    if (res.status === 404) {
-      const legacyUrl = buildOllamaEndpoint(baseUrlRaw, 'api/embeddings');
-      const legacyRes = await fetch(legacyUrl, {
+      // Modern Ollama (>=0.3) uses POST /api/embed; fallback to legacy POST /api/embeddings on 404
+      const embedUrl = buildOllamaEndpoint(baseUrlRaw, 'api/embed');
+      const res = await fetch(embedUrl, {
         method: 'POST',
         headers: buildOllamaHeaders(),
+        signal: AbortSignal.timeout(45000),
         body: JSON.stringify({
-          model: status.embeddingModel,
-          prompt: input,
+          model: embeddingModel,
+          input,
+          truncate: true,
         }),
       });
-      if (!legacyRes.ok) {
-        const body = await legacyRes.text().catch(() => '');
-        throw new Error(`Ollama Embedding API Fehler (${legacyRes.status}): ${body.slice(0, 180)}`);
+
+      if (res.ok) {
+        const data = (await res.json()) as { embeddings?: number[][]; embedding?: number[] };
+        return data.embeddings?.[0] || data.embedding || [];
       }
-      const legacyData = (await legacyRes.json()) as { embedding?: number[] };
-      return legacyData.embedding || [];
+
+      if (res.status === 404) {
+        const legacyUrl = buildOllamaEndpoint(baseUrlRaw, 'api/embeddings');
+        const legacyRes = await fetch(legacyUrl, {
+          method: 'POST',
+          headers: buildOllamaHeaders(),
+          signal: AbortSignal.timeout(45000),
+          body: JSON.stringify({
+            model: embeddingModel,
+            prompt: input,
+          }),
+        });
+        if (!legacyRes.ok) {
+          const body = await legacyRes.text().catch(() => '');
+          throw new Error(`Ollama Embedding API Fehler (${legacyRes.status}): ${body.slice(0, 180)}`);
+        }
+        const legacyData = (await legacyRes.json()) as { embedding?: number[] };
+        return legacyData.embedding || [];
+      }
+
+      const body = await res.text().catch(() => '');
+      throw new Error(`Ollama Embedding API Fehler (${res.status}): ${body.slice(0, 180)}`);
     }
 
-    const body = await res.text().catch(() => '');
-    throw new Error(`Ollama Embedding API Fehler (${res.status}): ${body.slice(0, 180)}`);
-  }
+    const baseUrlRaw = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value;
+    const apiKey = (process.env.OPENAI_API_KEY || '').trim();
+    const finalUrl = buildOpenAiEndpoint(baseUrlRaw, 'embeddings');
 
-  const baseUrlRaw = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value;
-  const apiKey = (process.env.OPENAI_API_KEY || '').trim();
-  const finalUrl = buildOpenAiEndpoint(baseUrlRaw, 'embeddings');
-
-  const res = await fetch(finalUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: status.embeddingModel,
-      input,
-    }),
+    const res = await fetch(finalUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      signal: AbortSignal.timeout(45000),
+      body: JSON.stringify({
+        model: embeddingModel,
+        input,
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`Embedding API Fehler (${res.status}): ${body.slice(0, 180)}`);
+    }
+    const data = (await res.json()) as { data?: Array<{ embedding?: number[] }> };
+    return data.data?.[0]?.embedding || [];
   });
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`Embedding API Fehler (${res.status}): ${body.slice(0, 180)}`);
-  }
-  const data = (await res.json()) as { data?: Array<{ embedding?: number[] }> };
-  return data.data?.[0]?.embedding || [];
 }
 
 export function cosineSimilarity(a: number[], b: number[]): number {
@@ -651,31 +887,30 @@ export async function answerSemanticQueryWithAi(
     excerpt: string;
   }>
 ): Promise<string> {
-  const settings = await getSettingMap(db);
-  const limits = resolveAiContextLimits(settings);
-  const perDocBudget = Math.max(
-    300,
-    Math.floor((limits.maxInputChars - Math.min(800, query.length + 250)) / Math.max(1, documents.length))
-  );
+  const res = await callActiveLlmJsonWithLimits<{ answer?: string }>(
+    db,
+    'Du bist die semantische Such-Engine eines Dokumentenarchivs. Antworte ausschließlich als JSON: { "answer": string }. Nenne immer die genaue Archivnummer der Quelle.',
+    (limits) => {
+      const perDocBudget = Math.max(
+        300,
+        Math.floor(
+          (limits.maxInputChars - Math.min(800, query.length + 250)) / Math.max(1, documents.length)
+        )
+      );
+      const contextBlock = documents
+        .map(
+          (d) =>
+            `[${d.asn} — ${d.title} | Absender: ${d.correspondent || 'Unbekannt'} | Datum: ${d.documentDate || 'Unbekannt'}]\n${truncateDocumentText(d.excerpt, perDocBudget, limits.truncateStrategy)}`
+        )
+        .join('\n\n---\n\n');
 
-  const contextBlock = documents
-    .map(
-      (d) =>
-        `[${d.asn} — ${d.title} | Absender: ${d.correspondent || 'Unbekannt'} | Datum: ${d.documentDate || 'Unbekannt'}]\n${truncateDocumentText(d.excerpt, perDocBudget, limits.truncateStrategy)}`
-    )
-    .join('\n\n---\n\n');
-
-  const prompt = `Beantworte die folgende Suchanfrage ausschließlich anhand der bereitgestellten Archiv-Dokumente. Zitiere relevante Dokumente anhand ihrer Archivnummer (z.B. ASN-0001). Antworte kompakt und sachlich auf Deutsch.
+      return `Beantworte die folgende Suchanfrage ausschließlich anhand der bereitgestellten Archiv-Dokumente. Zitiere relevante Dokumente anhand ihrer Archivnummer (z.B. ASN-0001). Antworte kompakt und sachlich auf Deutsch.
 
 Anfrage: ${query}
 
 Relevante Dokumente:
 ${contextBlock}`;
-
-  const res = await callActiveLlmJson<{ answer?: string }>(
-    db,
-    'Du bist die semantische Such-Engine eines Dokumentenarchivs. Antworte ausschließlich als JSON: { "answer": string }. Nenne immer die genaue Archivnummer der Quelle.',
-    prompt
+    }
   );
   return (res.answer || '').trim();
 }
@@ -779,13 +1014,6 @@ export async function detectDocumentScanWithAi(
   imageBase64: string,
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp'
 ): Promise<DocumentScanDetectionResult> {
-  const status = await getAiRuntimeStatus(db);
-  if (!status.enabled || status.provider === 'unconfigured') {
-    throw new Error('KI-API ist nicht konfiguriert oder deaktiviert.');
-  }
-
-  const settings = await getSettingMap(db);
-  const limits = resolveAiContextLimits(settings);
   const cleanBase64 = imageBase64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').trim();
   const dataUrl = `data:${mimeType};base64,${cleanBase64}`;
 
@@ -814,140 +1042,142 @@ Regeln:
 - suggestedTitle: kurzer deutscher Dokumenttitel (z.B. "Stromrechnung Stadtwerke"), falls direkt lesbar, sonst null.
 - notes: 1 kurzer Satz auf Deutsch.`;
 
-  let rawContent = '';
+  return runWithProviderFailover(db, 'llm', async ({ provider, settings, limits, llmModel }) => {
+    let rawContent = '';
 
-  if (status.provider === 'openai-compatible') {
-    const baseUrlRaw = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value;
-    const apiKey = (process.env.OPENAI_API_KEY || '').trim();
-    if (!baseUrlRaw || !apiKey) {
-      throw new Error('OpenAI-kompatible API ist nicht vollständig konfiguriert.');
-    }
-    const finalUrl = buildOpenAiEndpoint(baseUrlRaw, 'chat/completions');
-    const res = await fetch(finalUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      signal: AbortSignal.timeout(25000),
-      body: JSON.stringify({
-        model: status.llmModel,
-        max_tokens: Math.min(600, limits.maxOutputTokens),
-        temperature: 0.1,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: systemPrompt },
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: userPrompt },
-              {
-                type: 'image_url',
-                image_url: {
-                  url: dataUrl,
-                  detail: 'high',
-                },
-              },
-            ],
-          },
-        ],
-      }),
-    });
-
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      if (res.status === 400 || res.status === 422) {
-        throw new Error(
-          `Das konfigurierte Modell (${status.llmModel}) unterstützt möglicherweise keine Bilderkennung (Vision): ${body.slice(0, 160)}`
-        );
+    if (provider === 'openai-compatible') {
+      const baseUrlRaw = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value;
+      const apiKey = (process.env.OPENAI_API_KEY || '').trim();
+      if (!baseUrlRaw || !apiKey) {
+        throw new Error('OpenAI-kompatible API ist nicht vollständig konfiguriert.');
       }
-      throw new Error(`KI-API Fehler (${res.status}): ${body.slice(0, 180)}`);
-    }
-    const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
-    rawContent = data.choices?.[0]?.message?.content || '';
-  } else {
-    const baseUrlRaw = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings).value;
-    if (!baseUrlRaw) {
-      throw new Error('Ollama API ist nicht konfiguriert.');
-    }
-    const finalUrl = buildOllamaEndpoint(baseUrlRaw, 'api/chat');
-    const res = await fetch(finalUrl, {
-      method: 'POST',
-      headers: buildOllamaHeaders(),
-      signal: AbortSignal.timeout(25000),
-      body: JSON.stringify({
-        model: status.llmModel,
-        stream: false,
-        format: 'json',
-        options: {
-          num_ctx: limits.contextMaxTokens,
-          num_predict: Math.min(600, limits.maxOutputTokens),
-          temperature: 0.1,
+      const finalUrl = buildOpenAiEndpoint(baseUrlRaw, 'chat/completions');
+      const res = await fetch(finalUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
         },
-        messages: [
-          { role: 'system', content: systemPrompt },
-          {
-            role: 'user',
-            content: userPrompt,
-            images: [cleanBase64],
-          },
-        ],
-      }),
-    });
+        signal: AbortSignal.timeout(25000),
+        body: JSON.stringify({
+          model: llmModel,
+          max_tokens: Math.min(600, limits.maxOutputTokens),
+          temperature: 0.1,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: systemPrompt },
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: userPrompt },
+                {
+                  type: 'image_url',
+                  image_url: {
+                    url: dataUrl,
+                    detail: 'high',
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+      });
 
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      if (res.status === 400 || res.status === 422) {
-        throw new Error(
-          `Das konfigurierte Ollama-Modell (${status.llmModel}) unterstützt keine Bilderkennung (Vision).`
-        );
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        if (res.status === 400 || res.status === 422) {
+          throw new Error(
+            `Das konfigurierte Modell (${llmModel}) unterstützt möglicherweise keine Bilderkennung (Vision): ${body.slice(0, 160)}`
+          );
+        }
+        throw new Error(`KI-API Fehler (${res.status}): ${body.slice(0, 180)}`);
       }
-      throw new Error(`Ollama API Fehler (${res.status}): ${body.slice(0, 180)}`);
+      const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+      rawContent = data.choices?.[0]?.message?.content || '';
+    } else {
+      const baseUrlRaw = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings).value;
+      if (!baseUrlRaw) {
+        throw new Error('Ollama API ist nicht konfiguriert.');
+      }
+      const finalUrl = buildOllamaEndpoint(baseUrlRaw, 'api/chat');
+      const res = await fetch(finalUrl, {
+        method: 'POST',
+        headers: buildOllamaHeaders(),
+        signal: AbortSignal.timeout(25000),
+        body: JSON.stringify({
+          model: llmModel,
+          stream: false,
+          format: 'json',
+          options: {
+            num_ctx: limits.contextMaxTokens,
+            num_predict: Math.min(600, limits.maxOutputTokens),
+            temperature: 0.1,
+          },
+          messages: [
+            { role: 'system', content: systemPrompt },
+            {
+              role: 'user',
+              content: userPrompt,
+              images: [cleanBase64],
+            },
+          ],
+        }),
+      });
+
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        if (res.status === 400 || res.status === 422) {
+          throw new Error(
+            `Das konfigurierte Ollama-Modell (${llmModel}) unterstützt keine Bilderkennung (Vision).`
+          );
+        }
+        throw new Error(`Ollama API Fehler (${res.status}): ${body.slice(0, 180)}`);
+      }
+      const data = (await res.json()) as { message?: { content?: string }; response?: string };
+      rawContent = data.message?.content || data.response || '';
     }
-    const data = (await res.json()) as { message?: { content?: string }; response?: string };
-    rawContent = data.message?.content || data.response || '';
-  }
 
-  if (!rawContent.trim()) {
-    throw new Error('Leere Antwort vom Vision-LLM erhalten.');
-  }
+    if (!rawContent.trim()) {
+      throw new Error('Leere Antwort vom Vision-LLM erhalten.');
+    }
 
-  const parsed = parseJsonResponse<{
-    documentDetected?: boolean;
-    corners?: unknown;
-    rotation?: number;
-    suggestedFilter?: string;
-    suggestedTitle?: string | null;
-    notes?: string;
-  }>(rawContent);
+    const parsed = parseJsonResponse<{
+      documentDetected?: boolean;
+      corners?: unknown;
+      rotation?: number;
+      suggestedFilter?: string;
+      suggestedTitle?: string | null;
+      notes?: string;
+    }>(rawContent);
 
-  const normalizedCorners = normalizeCornerQuad(parsed.corners);
-  const rawRot = Number(parsed.rotation);
-  const rotation: 0 | 90 | 180 | 270 =
-    rawRot === 90 || rawRot === 180 || rawRot === 270 ? rawRot : 0;
-  const rawFilter = parsed.suggestedFilter;
-  const suggestedFilter: 'enhanced' | 'color' | 'grayscale' | 'bw' =
-    rawFilter === 'color' || rawFilter === 'grayscale' || rawFilter === 'bw'
-      ? rawFilter
-      : 'enhanced';
-  const suggestedTitle =
-    typeof parsed.suggestedTitle === 'string' && parsed.suggestedTitle.trim().length > 1
-      ? parsed.suggestedTitle.trim().slice(0, 120)
-      : null;
+    const normalizedCorners = normalizeCornerQuad(parsed.corners);
+    const rawRot = Number(parsed.rotation);
+    const rotation: 0 | 90 | 180 | 270 =
+      rawRot === 90 || rawRot === 180 || rawRot === 270 ? rawRot : 0;
+    const rawFilter = parsed.suggestedFilter;
+    const suggestedFilter: 'enhanced' | 'color' | 'grayscale' | 'bw' =
+      rawFilter === 'color' || rawFilter === 'grayscale' || rawFilter === 'bw'
+        ? rawFilter
+        : 'enhanced';
+    const suggestedTitle =
+      typeof parsed.suggestedTitle === 'string' && parsed.suggestedTitle.trim().length > 1
+        ? parsed.suggestedTitle.trim().slice(0, 120)
+        : null;
 
-  return {
-    documentDetected: Boolean(parsed.documentDetected && normalizedCorners),
-    corners: normalizedCorners,
-    rotation,
-    suggestedFilter,
-    suggestedTitle,
-    notes:
-      typeof parsed.notes === 'string' && parsed.notes.trim()
-        ? parsed.notes.trim().slice(0, 240)
-        : normalizedCorners
-          ? 'Dokumentgrenzen wurden per Vision-LLM verfeinert.'
-          : 'Keine eindeutigen Dokumentkanten vom Vision-LLM erkannt.',
-    provider: status.provider,
-    model: status.llmModel,
-  };
+    return {
+      documentDetected: Boolean(parsed.documentDetected && normalizedCorners),
+      corners: normalizedCorners,
+      rotation,
+      suggestedFilter,
+      suggestedTitle,
+      notes:
+        typeof parsed.notes === 'string' && parsed.notes.trim()
+          ? parsed.notes.trim().slice(0, 240)
+          : normalizedCorners
+            ? 'Dokumentgrenzen wurden per Vision-LLM verfeinert.'
+            : 'Keine eindeutigen Dokumentkanten vom Vision-LLM erkannt.',
+      provider,
+      model: llmModel,
+    };
+  });
 }
