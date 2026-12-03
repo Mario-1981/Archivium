@@ -11,6 +11,7 @@ import {
   validateMariaDbConfig,
 } from '../db/adapter.ts';
 import { assertSafeExternalUrl } from './security.ts';
+import { getStorageEnvLocks, getStoragePublicStatus } from './storage.ts';
 
 export type SystemVarCategory = 'app' | 'database' | 'ai_ocr' | 'secrets';
 export type SystemVarInputType =
@@ -81,6 +82,9 @@ const SERVER_SECRET_ONLY_KEYS = new Set([
   'ADMIN_INITIAL_PASSWORD',
   'CALDAV_PASSWORD',
   'IMAP_PASSWORD',
+  'STORAGE_ENCRYPTION_KEY',
+  'STORAGE_S3_SECRET_KEY',
+  'STORAGE_WEBDAV_PASSWORD',
 ]);
 
 export function resolveEffectiveAppSetting(
@@ -112,9 +116,11 @@ export function resolveEffectiveAppSetting(
 
 export function getAllEnvLocks(): Record<string, boolean> {
   const dbLocks = getDbEnvLocks();
+  const storageLocks = getStorageEnvLocks();
   return {
     APP_URL: isEnvVarSet('APP_URL'),
     ...dbLocks,
+    ...storageLocks,
     OPENAI_API_BASE_URL: isEnvVarSet('OPENAI_API_BASE_URL'),
     OPENAI_LLM_MODEL: isEnvVarSet('OPENAI_LLM_MODEL'),
     OPENAI_EMBEDDING_MODEL: isEnvVarSet('OPENAI_EMBEDDING_MODEL'),
@@ -156,6 +162,7 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
   const settings = await getSettingMapRaw(db);
   const dbStatus = getDatabasePublicStatus();
   const dbLocks = dbStatus.envLocks;
+  const storageStatus = getStoragePublicStatus();
 
   const appUrl = resolveEffectiveAppSetting('APP_URL', settings);
   const openaiBase = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings);
@@ -603,6 +610,61 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
       isSet: isEnvVarSet('IMAP_PASSWORD'),
       source: isEnvVarSet('IMAP_PASSWORD') ? 'env' : 'unset',
       lockedByEnv: isEnvVarSet('IMAP_PASSWORD'),
+      readOnly: true,
+      readOnlyReason: secretOnlyReason,
+      defaultValue: '',
+    },
+    {
+      key: 'STORAGE_ENCRYPTION_KEY',
+      label: 'AES-256 Master-Schlüssel (Externer Dateispeicher)',
+      description:
+        '256-Bit-Schlüssel (64 Hex-Zeichen oder Passphrase) für die verpflichtende AES-256-GCM-Verschlüsselung auf S3/MinIO/Hetzner und WebDAV.',
+      category: 'secrets',
+      inputType: 'server_secret_only',
+      value: '',
+      isSet: storageStatus.hasEncryptionKey,
+      source: storageStatus.encryptionKeyFromEnv
+        ? 'env'
+        : storageStatus.hasEncryptionKey
+          ? 'system'
+          : 'unset',
+      lockedByEnv: storageStatus.encryptionKeyFromEnv,
+      readOnly: true,
+      readOnlyReason: secretOnlyReason,
+      defaultValue: '',
+    },
+    {
+      key: 'STORAGE_S3_SECRET_KEY',
+      label: 'S3 / Hetzner / MinIO Secret Access Key',
+      description: 'Geheimer S3-Zugriffsschlüssel für den externen Objektspeicher.',
+      category: 'secrets',
+      inputType: 'server_secret_only',
+      value: '',
+      isSet: storageStatus.s3SecretSet,
+      source: storageStatus.s3SecretFromEnv
+        ? 'env'
+        : storageStatus.s3SecretSet
+          ? 'system'
+          : 'unset',
+      lockedByEnv: storageStatus.s3SecretFromEnv,
+      readOnly: true,
+      readOnlyReason: secretOnlyReason,
+      defaultValue: '',
+    },
+    {
+      key: 'STORAGE_WEBDAV_PASSWORD',
+      label: 'WebDAV-Passwort / App-Passwort',
+      description: 'Geheimes Passwort für den externen WebDAV-Speicher (Nextcloud, Storage Box).',
+      category: 'secrets',
+      inputType: 'server_secret_only',
+      value: '',
+      isSet: storageStatus.webdavPasswordSet,
+      source: storageStatus.webdavPasswordFromEnv
+        ? 'env'
+        : storageStatus.webdavPasswordSet
+          ? 'system'
+          : 'unset',
+      lockedByEnv: storageStatus.webdavPasswordFromEnv,
       readOnly: true,
       readOnlyReason: secretOnlyReason,
       defaultValue: '',

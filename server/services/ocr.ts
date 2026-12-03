@@ -59,7 +59,14 @@ export async function extractDocumentText(
   ocrLanguage = 'deu+eng'
 ): Promise<OcrExtractionOutput> {
   const buffer = await fs.readFile(filePath);
+  return extractDocumentTextFromBuffer(buffer, mimeType, ocrLanguage);
+}
 
+export async function extractDocumentTextFromBuffer(
+  buffer: Buffer,
+  mimeType: string,
+  ocrLanguage = 'deu+eng'
+): Promise<OcrExtractionOutput> {
   if (
     mimeType.startsWith('text/') ||
     mimeType === 'application/json' ||

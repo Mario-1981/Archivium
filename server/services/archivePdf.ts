@@ -1,38 +1,28 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import type { DbAdapter } from '../db/adapter.ts';
+import {
+  ARCHIVES_DIR,
+  UPLOADS_DIR,
+  deleteDocumentFile,
+  readDocumentFile,
+  resolveSafeLocalPath,
+  storeDocumentFile,
+} from './storage.ts';
 
-export const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
-export const ARCHIVES_DIR = path.resolve(process.cwd(), 'data', 'archives');
+export { ARCHIVES_DIR, UPLOADS_DIR };
 
 export function resolveSafeUploadPath(filename: string): string | null {
-  const base = path.basename(filename);
-  if (!base) return null;
-  const resolved = path.resolve(UPLOADS_DIR, base);
-  if (!resolved.startsWith(UPLOADS_DIR + path.sep)) return null;
-  return resolved;
+  return resolveSafeLocalPath('uploads', filename);
 }
 
 export function resolveSafeArchivePath(filename: string): string | null {
-  const base = path.basename(filename);
-  if (!base) return null;
-  const resolved = path.resolve(ARCHIVES_DIR, base);
-  if (!resolved.startsWith(ARCHIVES_DIR + path.sep)) return null;
-  return resolved;
+  return resolveSafeLocalPath('archives', filename);
 }
 
-export function removeArchivePdfFile(filename: string | null | undefined): void {
+export async function removeArchivePdfFile(filename: string | null | undefined): Promise<void> {
   if (!filename) return;
-  const resolved = resolveSafeArchivePath(filename);
-  if (resolved && fs.existsSync(resolved)) {
-    try {
-      fs.unlinkSync(resolved);
-    } catch {
-      // ignore unlink error
-    }
-  }
+  await deleteDocumentFile('archives', filename);
 }
 
 // WinAnsi safe sanitizer for pdf-lib StandardFonts (preserves German umlauts, ß, €, §, –, etc.)
@@ -184,9 +174,9 @@ function splitTextAcrossPages(fullText: string, pageCount: number): string[] {
 
 export interface GeneratedArchivePdfResult {
   archiveFilename: string;
-  archivePath: string;
   archiveSize: number;
   hasOcrLayer: boolean;
+  pdfBuffer: Buffer;
 }
 
 export async function generateSearchableArchivePdf(
@@ -225,17 +215,18 @@ export async function generateSearchableArchivePdf(
   }
 
   const effectiveText = (doc.ocr_verified_text || doc.ocr_raw_text || '').trim();
-  const uploadPath = doc.stored_filename ? resolveSafeUploadPath(doc.stored_filename) : null;
-  const hasBinaryUpload = Boolean(uploadPath && fs.existsSync(uploadPath));
+  const originalBuffer = doc.stored_filename
+    ? await readDocumentFile('uploads', doc.stored_filename)
+    : null;
+  const hasBinaryUpload = Boolean(originalBuffer && originalBuffer.length > 0);
   const mime = (doc.mime_type || '').split(';')[0].trim().toLowerCase();
 
   let pdfDoc: PDFDocument | null = null;
 
   // Case 1: Original is a PDF — load original pages & embed invisible OCR text layer
-  if (hasBinaryUpload && uploadPath && mime === 'application/pdf') {
+  if (hasBinaryUpload && originalBuffer && mime === 'application/pdf') {
     try {
-      const originalBytes = fs.readFileSync(uploadPath);
-      pdfDoc = await PDFDocument.load(originalBytes, { ignoreEncryption: true });
+      pdfDoc = await PDFDocument.load(originalBuffer, { ignoreEncryption: true });
       const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
       const pages = pdfDoc.getPages();
       if (effectiveText && pages.length > 0) {
@@ -254,11 +245,11 @@ export async function generateSearchableArchivePdf(
   if (
     !pdfDoc &&
     hasBinaryUpload &&
-    uploadPath &&
+    originalBuffer &&
     (mime === 'image/png' || mime === 'image/jpeg' || mime === 'image/jpg')
   ) {
     try {
-      const imgBytes = fs.readFileSync(uploadPath);
+      const imgBytes = originalBuffer;
       pdfDoc = await PDFDocument.create();
       const embeddedImg =
         mime === 'image/png' ? await pdfDoc.embedPng(imgBytes) : await pdfDoc.embedJpg(imgBytes);
@@ -379,35 +370,27 @@ export async function generateSearchableArchivePdf(
   pdfDoc.setModificationDate(new Date());
 
   const pdfBytes = await pdfDoc.save();
-
-  if (!fs.existsSync(ARCHIVES_DIR)) {
-    fs.mkdirSync(ARCHIVES_DIR, { recursive: true });
-  }
+  const pdfBuffer = Buffer.from(pdfBytes);
 
   const nextFilename = `archive-${doc.id}-${crypto.randomUUID()}.pdf`;
-  const targetPath = resolveSafeArchivePath(nextFilename);
-  if (!targetPath) {
-    throw new Error('Ungültiger Archiv-Dateipfad.');
-  }
-
-  fs.writeFileSync(targetPath, Buffer.from(pdfBytes));
+  await storeDocumentFile('archives', nextFilename, pdfBuffer);
 
   // Remove superseded archive file after the new one is safely written
   if (doc.archive_filename && doc.archive_filename !== nextFilename) {
-    removeArchivePdfFile(doc.archive_filename);
+    await removeArchivePdfFile(doc.archive_filename);
   }
 
   await db.run(
     `UPDATE documents
      SET archive_filename = ?, archive_size = ?, updated_at = datetime('now')
      WHERE id = ?`,
-    [nextFilename, pdfBytes.length, doc.id]
+    [nextFilename, pdfBuffer.length, doc.id]
   );
 
   return {
     archiveFilename: nextFilename,
-    archivePath: targetPath,
-    archiveSize: pdfBytes.length,
+    archiveSize: pdfBuffer.length,
     hasOcrLayer: effectiveText.length > 0,
+    pdfBuffer,
   };
 }

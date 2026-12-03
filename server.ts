@@ -23,8 +23,24 @@ import { convertDatabase } from './server/db/migration.ts';
 import {
   generateSearchableArchivePdf,
   removeArchivePdfFile,
-  resolveSafeArchivePath,
 } from './server/services/archivePdf.ts';
+import {
+  deleteDocumentFile,
+  deriveMasterKey32,
+  generateStorageEncryptionKeyHex,
+  getStorageEnvLocks,
+  getStoragePublicStatus,
+  loadPersistedStorageConfig,
+  migrateStorageFiles,
+  readDocumentFile,
+  savePersistedStorageConfig,
+  setRuntimeS3SecretKey,
+  setRuntimeStorageEncryptionKey,
+  setRuntimeWebDavPassword,
+  storeDocumentFile,
+  testStorageConnection,
+  type StorageDriver,
+} from './server/services/storage.ts';
 import {
   ALL_PERMISSIONS,
   assertSafeExternalUrl,
@@ -142,14 +158,7 @@ const SAFE_INLINE_PREVIEW_MIMES = new Set([
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
-    filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname || '').toLowerCase();
-      const safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.bin';
-      cb(null, `${crypto.randomUUID()}${safeExt}`);
-    },
-  }),
+  storage: multer.memoryStorage(),
   limits: {
     fileSize: MAX_UPLOAD_BYTES,
   },
@@ -1536,14 +1545,27 @@ async function startServer(): Promise<void> {
 
       if (uploadedFile) {
         originalFilename = path.basename(uploadedFile.originalname || `${asn}.bin`).slice(0, 240);
-        storedFilename = uploadedFile.filename;
+        const ext = path.extname(originalFilename).toLowerCase();
+        const safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.bin';
+        storedFilename = `${crypto.randomUUID()}${safeExt}`;
         mimeType =
           uploadedFile.mimetype && uploadedFile.mimetype !== 'application/octet-stream'
             ? uploadedFile.mimetype
             : inferMimeFromFilename(originalFilename, 'application/octet-stream');
-        fileSize = uploadedFile.size;
-        const buf = fs.readFileSync(uploadedFile.path);
+        const buf = uploadedFile.buffer;
+        fileSize = buf.length;
         checksum = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+        try {
+          await storeDocumentFile('uploads', storedFilename, buf);
+        } catch (err: unknown) {
+          res.status(502).json({
+            error:
+              err instanceof Error
+                ? `Datei konnte nicht im konfigurierten Speicher abgelegt werden: ${err.message}`
+                : 'Datei konnte nicht im konfigurierten Speicher abgelegt werden.',
+          });
+          return;
+        }
       } else if (fileBase64Raw) {
         // Strip optional data URI prefix (e.g. data:application/pdf;base64,...)
         const dataUriMatch = /^data:([^;]+);base64,(.+)$/i.exec(fileBase64Raw);
@@ -1570,12 +1592,17 @@ async function startServer(): Promise<void> {
         const ext = path.extname(requestedName).toLowerCase();
         const safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.bin';
         storedFilename = `${crypto.randomUUID()}${safeExt}`;
-        const targetPath = path.resolve(UPLOADS_DIR, path.basename(storedFilename));
-        if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
-          res.status(400).json({ error: 'Ungültiger Speicherpfad.' });
+        try {
+          await storeDocumentFile('uploads', storedFilename, buf);
+        } catch (err: unknown) {
+          res.status(502).json({
+            error:
+              err instanceof Error
+                ? `Datei konnte nicht im konfigurierten Speicher abgelegt werden: ${err.message}`
+                : 'Datei konnte nicht im konfigurierten Speicher abgelegt werden.',
+          });
           return;
         }
-        fs.writeFileSync(targetPath, buf);
 
         originalFilename = requestedName;
         const requestedMime =
@@ -1908,13 +1935,10 @@ async function startServer(): Promise<void> {
       [id]
     );
     if (row?.stored_filename) {
-      const resolved = path.resolve(UPLOADS_DIR, path.basename(row.stored_filename));
-      if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
-        fs.unlinkSync(resolved);
-      }
+      await deleteDocumentFile('uploads', row.stored_filename);
     }
     if (row?.archive_filename) {
-      removeArchivePdfFile(row.archive_filename);
+      await removeArchivePdfFile(row.archive_filename);
     }
     await db.run('DELETE FROM calendar_events WHERE document_id = ?', [id]);
     await db.run('DELETE FROM documents WHERE id = ?', [id]);
@@ -1974,12 +1998,12 @@ async function startServer(): Promise<void> {
 
     if (variant === 'archive') {
       try {
-        let archivePath = row.archive_filename
-          ? resolveSafeArchivePath(row.archive_filename)
+        let archiveBuf = row.archive_filename
+          ? await readDocumentFile('archives', row.archive_filename)
           : null;
-        if (!archivePath || !fs.existsSync(archivePath)) {
+        if (!archiveBuf) {
           const generated = await generateSearchableArchivePdf(db, id);
-          archivePath = generated.archivePath;
+          archiveBuf = generated.pdfBuffer;
         }
         const parsedName = path.parse(safeBaseOriginal);
         const archiveDownloadName = `${(parsedName.name || `dokument-${id}`).replace(/["\r\n\\]/g, '')}-archiv-ocr.pdf`;
@@ -1991,7 +2015,7 @@ async function startServer(): Promise<void> {
           'Content-Disposition',
           `${forceDownload ? 'attachment' : 'inline'}; filename="${archiveDownloadName}"`
         );
-        res.sendFile(archivePath);
+        res.send(archiveBuf);
         return;
       } catch (err: unknown) {
         res.status(500).json({
@@ -2007,22 +2031,32 @@ async function startServer(): Promise<void> {
     res.setHeader('X-Archivium-Variant', 'original');
 
     if (row.stored_filename) {
-      const resolved = path.resolve(UPLOADS_DIR, path.basename(row.stored_filename));
-      if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
-        const rawMime = (row.mime_type || '').split(';')[0].trim().toLowerCase();
-        const resolvedMime =
-          rawMime && rawMime !== 'application/octet-stream'
-            ? rawMime
-            : inferMimeFromFilename(row.original_filename, 'application/octet-stream');
-        const allowInline = !forceDownload && SAFE_INLINE_PREVIEW_MIMES.has(resolvedMime);
+      try {
+        const originalBuf = await readDocumentFile('uploads', row.stored_filename);
+        if (originalBuf) {
+          const rawMime = (row.mime_type || '').split(';')[0].trim().toLowerCase();
+          const resolvedMime =
+            rawMime && rawMime !== 'application/octet-stream'
+              ? rawMime
+              : inferMimeFromFilename(row.original_filename, 'application/octet-stream');
+          const allowInline = !forceDownload && SAFE_INLINE_PREVIEW_MIMES.has(resolvedMime);
 
-        res.setHeader('X-Archivium-Has-File', '1');
-        res.setHeader('Content-Type', allowInline ? resolvedMime : 'application/octet-stream');
-        res.setHeader(
-          'Content-Disposition',
-          `${allowInline ? 'inline' : 'attachment'}; filename="${safeBaseOriginal}"`
-        );
-        res.sendFile(resolved);
+          res.setHeader('X-Archivium-Has-File', '1');
+          res.setHeader('Content-Type', allowInline ? resolvedMime : 'application/octet-stream');
+          res.setHeader(
+            'Content-Disposition',
+            `${allowInline ? 'inline' : 'attachment'}; filename="${safeBaseOriginal}"`
+          );
+          res.send(originalBuf);
+          return;
+        }
+      } catch (err: unknown) {
+        res.status(502).json({
+          error:
+            err instanceof Error
+              ? `Datei konnte nicht aus dem Speicher geladen/entschlüsselt werden: ${err.message}`
+              : 'Datei konnte nicht aus dem Speicher geladen werden.',
+        });
         return;
       }
     }
@@ -4355,8 +4389,10 @@ async function startServer(): Promise<void> {
     const settings = await getSettingMap(db);
     const envLocks = getAllEnvLocks();
     const emailLedger = canManageSettings ? await getEmailLedgerStats(db) : undefined;
+    const storage = canManageSettings ? getStoragePublicStatus() : undefined;
     res.json({
       db: canManageSettings ? getDatabasePublicStatus() : undefined,
+      storage,
       emailLedger,
       ai,
       envLocks,
@@ -4597,6 +4633,226 @@ async function startServer(): Promise<void> {
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Konvertierung fehlgeschlagen.';
         res.status(400).json({ error: `Datenbank-Konvertierung fehlgeschlagen: ${msg}` });
+      }
+    }
+  );
+
+  // =========================================================================
+  // External Document Storage (Local, S3/MinIO/Hetzner, WebDAV — AES-256-GCM)
+  // =========================================================================
+
+  app.post(
+    '/api/v1/system/storage/generate-key',
+    requireAuth,
+    requirePermission('settings.manage'),
+    (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ keyHex: generateStorageEncryptionKeyHex() });
+    }
+  );
+
+  app.post(
+    '/api/v1/system/storage/test',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (req, res) => {
+      const schema = z.object({
+        driver: z.enum(['local', 's3', 'webdav']),
+        s3: z
+          .object({
+            endpoint: z.string().max(500).optional(),
+            region: z.string().max(64).optional(),
+            bucket: z.string().max(128).optional(),
+            prefix: z.string().max(180).optional(),
+            accessKeyId: z.string().max(256).optional(),
+            forcePathStyle: z.boolean().optional(),
+          })
+          .optional(),
+        s3SecretKey: z.string().max(512).optional(),
+        webdav: z
+          .object({
+            baseUrl: z.string().max(500).optional(),
+            username: z.string().max(256).optional(),
+            prefix: z.string().max(180).optional(),
+          })
+          .optional(),
+        webdavPassword: z.string().max(512).optional(),
+        encryptionKey: z.string().max(512).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Speicher-Testparameter.' });
+        return;
+      }
+      try {
+        const result = await testStorageConnection(parsed.data);
+        res.json(result);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Speicher-Verbindungstest fehlgeschlagen.';
+        res.status(400).json({ error: msg });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/system/storage/configure',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (req, res) => {
+      const schema = z.object({
+        driver: z.enum(['local', 's3', 'webdav']).optional(),
+        s3: z
+          .object({
+            endpoint: z.string().max(500).optional(),
+            region: z.string().max(64).optional(),
+            bucket: z.string().max(128).optional(),
+            prefix: z.string().max(180).optional(),
+            accessKeyId: z.string().max(256).optional(),
+            forcePathStyle: z.boolean().optional(),
+          })
+          .optional(),
+        s3SecretKey: z.string().max(512).optional(),
+        webdav: z
+          .object({
+            baseUrl: z.string().max(500).optional(),
+            username: z.string().max(256).optional(),
+            prefix: z.string().max(180).optional(),
+          })
+          .optional(),
+        webdavPassword: z.string().max(512).optional(),
+        encryptionKey: z.string().max(512).optional(),
+        verifyBeforeActivate: z.boolean().optional().default(false),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Speicher-Konfiguration.' });
+        return;
+      }
+
+      try {
+        const current = loadPersistedStorageConfig();
+        const locks = getStorageEnvLocks();
+        const data = parsed.data;
+
+        const nextDriver: StorageDriver =
+          data.driver && !locks.STORAGE_DRIVER ? data.driver : current.driver;
+
+        const nextCfg = {
+          driver: nextDriver,
+          s3: {
+            endpoint:
+              data.s3?.endpoint !== undefined && !locks.STORAGE_S3_ENDPOINT
+                ? data.s3.endpoint
+                : current.s3.endpoint,
+            region:
+              data.s3?.region !== undefined && !locks.STORAGE_S3_REGION
+                ? data.s3.region
+                : current.s3.region,
+            bucket:
+              data.s3?.bucket !== undefined && !locks.STORAGE_S3_BUCKET
+                ? data.s3.bucket
+                : current.s3.bucket,
+            prefix:
+              data.s3?.prefix !== undefined && !locks.STORAGE_S3_PREFIX
+                ? data.s3.prefix
+                : current.s3.prefix,
+            accessKeyId:
+              data.s3?.accessKeyId !== undefined && !locks.STORAGE_S3_ACCESS_KEY
+                ? data.s3.accessKeyId
+                : current.s3.accessKeyId,
+            forcePathStyle:
+              data.s3?.forcePathStyle !== undefined && !locks.STORAGE_S3_FORCE_PATH_STYLE
+                ? data.s3.forcePathStyle
+                : current.s3.forcePathStyle,
+          },
+          webdav: {
+            baseUrl:
+              data.webdav?.baseUrl !== undefined && !locks.STORAGE_WEBDAV_URL
+                ? data.webdav.baseUrl
+                : current.webdav.baseUrl,
+            username:
+              data.webdav?.username !== undefined && !locks.STORAGE_WEBDAV_USERNAME
+                ? data.webdav.username
+                : current.webdav.username,
+            prefix:
+              data.webdav?.prefix !== undefined && !locks.STORAGE_WEBDAV_PREFIX
+                ? data.webdav.prefix
+                : current.webdav.prefix,
+          },
+        };
+
+        // Validate runtime encryption key early if provided
+        if (data.encryptionKey && data.encryptionKey.trim().length > 0 && !locks.STORAGE_ENCRYPTION_KEY) {
+          deriveMasterKey32(data.encryptionKey.trim());
+        }
+
+        // Enforce AES-256 encryption & valid endpoint before activating external storage
+        if (nextDriver !== 'local') {
+          if (data.verifyBeforeActivate) {
+            await testStorageConnection({
+              driver: nextDriver,
+              s3: nextCfg.s3,
+              s3SecretKey: data.s3SecretKey,
+              webdav: nextCfg.webdav,
+              webdavPassword: data.webdavPassword,
+              encryptionKey: data.encryptionKey,
+            });
+          } else {
+            const candidateKey =
+              data.encryptionKey && !locks.STORAGE_ENCRYPTION_KEY
+                ? data.encryptionKey.trim()
+                : undefined;
+            const currentStatus = getStoragePublicStatus();
+            if (!candidateKey && !currentStatus.hasEncryptionKey) {
+              throw new Error(
+                'Externe Speicher (S3 / WebDAV) erfordern einen AES-256-Verschlüsselungsschlüssel (STORAGE_ENCRYPTION_KEY).'
+              );
+            }
+          }
+        }
+
+        // Apply runtime-only secrets in memory (never written to disk)
+        if (data.encryptionKey && data.encryptionKey.trim().length > 0 && !locks.STORAGE_ENCRYPTION_KEY) {
+          setRuntimeStorageEncryptionKey(data.encryptionKey.trim());
+        }
+        if (data.s3SecretKey && data.s3SecretKey.length > 0 && !locks.STORAGE_S3_SECRET_KEY) {
+          setRuntimeS3SecretKey(data.s3SecretKey);
+        }
+        if (data.webdavPassword && data.webdavPassword.length > 0 && !locks.STORAGE_WEBDAV_PASSWORD) {
+          setRuntimeWebDavPassword(data.webdavPassword);
+        }
+
+        savePersistedStorageConfig(nextCfg);
+        res.json({ ok: true, storage: getStoragePublicStatus() });
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error ? err.message : 'Speicher-Konfiguration konnte nicht gespeichert werden.';
+        res.status(400).json({ error: msg });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/system/storage/migrate',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (req, res) => {
+      const schema = z.object({
+        direction: z.enum(['local_to_remote', 'remote_to_local']),
+        remoteDriver: z.enum(['s3', 'webdav']).optional(),
+        removeSourceAfterVerify: z.boolean().optional().default(false),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Migrationsparameter.' });
+        return;
+      }
+      try {
+        const report = await migrateStorageFiles(db, parsed.data);
+        res.json({ ok: true, report, storage: getStoragePublicStatus() });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Dateimigration fehlgeschlagen.';
+        res.status(400).json({ error: msg });
       }
     }
   );

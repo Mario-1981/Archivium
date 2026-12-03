@@ -8,10 +8,12 @@ import {
   Database,
   Download,
   Globe,
+  HardDrive,
   KeyRound,
   Lock,
   RefreshCw,
   Server,
+  ShieldCheck,
   Sliders,
   Trash2,
 } from 'lucide-react';
@@ -24,6 +26,10 @@ import type {
   EmailLedgerStats,
   MariaDbTestResult,
   SsoProviderRecord,
+  StorageDriver,
+  StorageMigrationReport,
+  StoragePublicStatus,
+  StorageTestResult,
   SystemSettingsPayload,
   SystemVariableEntry,
   UserGroup,
@@ -37,7 +43,7 @@ interface SecuritySystemViewProps {
   onRefreshAll: () => void;
 }
 
-type SystemSection = 'ai' | 'sso' | 'database' | 'variables';
+type SystemSection = 'ai' | 'sso' | 'database' | 'storage' | 'variables';
 
 export function SecuritySystemView({
   groups,
@@ -53,6 +59,7 @@ export function SecuritySystemView({
       ? [
           { key: 'sso' as const, label: 'SSO (OIDC / SAML)' },
           { key: 'database' as const, label: 'Datenbank (SQLite / MariaDB)' },
+          { key: 'storage' as const, label: 'Dateispeicher (S3 / WebDAV)' },
           { key: 'variables' as const, label: 'Systemvariablen' },
         ]
       : []),
@@ -182,8 +189,46 @@ export function SecuritySystemView({
   const [ledgerBusy, setLedgerBusy] = useState<'save' | 'purge' | null>(null);
   const [lastPurgeResult, setLastPurgeResult] = useState<EmailLedgerPurgeResult | null>(null);
 
+  // External encrypted document storage (Local / S3 Hetzner MinIO / WebDAV) state
+  const [storageDriver, setStorageDriver] = useState<StorageDriver>(
+    systemSettings?.storage?.activeDriver ?? 'local'
+  );
+  const [s3Endpoint, setS3Endpoint] = useState(systemSettings?.storage?.s3.endpoint ?? '');
+  const [s3Region, setS3Region] = useState(systemSettings?.storage?.s3.region ?? 'fsn1');
+  const [s3Bucket, setS3Bucket] = useState(systemSettings?.storage?.s3.bucket ?? '');
+  const [s3Prefix, setS3Prefix] = useState(systemSettings?.storage?.s3.prefix ?? 'archivium');
+  const [s3AccessKeyId, setS3AccessKeyId] = useState(
+    systemSettings?.storage?.s3.accessKeyId ?? ''
+  );
+  const [s3SecretKey, setS3SecretKey] = useState('');
+  const [s3ForcePathStyle, setS3ForcePathStyle] = useState(
+    systemSettings?.storage?.s3.forcePathStyle ?? true
+  );
+  const [webdavUrl, setWebdavUrl] = useState(systemSettings?.storage?.webdav.baseUrl ?? '');
+  const [webdavUsername, setWebdavUsername] = useState(
+    systemSettings?.storage?.webdav.username ?? ''
+  );
+  const [webdavPassword, setWebdavPassword] = useState('');
+  const [webdavPrefix, setWebdavPrefix] = useState(
+    systemSettings?.storage?.webdav.prefix ?? 'archivium'
+  );
+  const [encryptionKeyInput, setEncryptionKeyInput] = useState('');
+  const [generatedKeyBanner, setGeneratedKeyBanner] = useState<string | null>(null);
+  const [storageBusy, setStorageBusy] = useState<'test' | 'save' | 'activate' | 'migrate' | 'keygen' | null>(null);
+  const [storageTestResult, setStorageTestResult] = useState<StorageTestResult | null>(null);
+  const [storageEnvCopied, setStorageEnvCopied] = useState(false);
+  const [migrateDirection, setMigrateDirection] = useState<'local_to_remote' | 'remote_to_local'>(
+    'local_to_remote'
+  );
+  const [migrateRemoteDriver, setMigrateRemoteDriver] = useState<'s3' | 'webdav'>('s3');
+  const [migrateRemoveSource, setMigrateRemoveSource] = useState(false);
+  const [storageMigrationReport, setStorageMigrationReport] =
+    useState<StorageMigrationReport | null>(null);
+
   const envLocks = systemSettings?.envLocks || {};
   const dbEnvLocks = systemSettings?.db?.envLocks;
+  const storageStatus: StoragePublicStatus | undefined = systemSettings?.storage;
+  const storageEnvLocks = storageStatus?.envLocks;
 
   useEffect(() => {
     if (systemSettings?.settings) {
@@ -224,6 +269,23 @@ export function SecuritySystemView({
       setLedgerPreset(RETENTION_PRESET_VALUES.has(daysStr) ? daysStr : 'custom');
       if (systemSettings.emailLedger.retentionDays > 0) {
         setLedgerCustomDays(daysStr);
+      }
+    }
+    if (systemSettings?.storage) {
+      setStorageDriver(systemSettings.storage.activeDriver);
+      setS3Endpoint(systemSettings.storage.s3.endpoint || '');
+      setS3Region(systemSettings.storage.s3.region || 'fsn1');
+      setS3Bucket(systemSettings.storage.s3.bucket || '');
+      setS3Prefix(systemSettings.storage.s3.prefix ?? 'archivium');
+      setS3AccessKeyId(systemSettings.storage.s3.accessKeyId || '');
+      setS3ForcePathStyle(Boolean(systemSettings.storage.s3.forcePathStyle));
+      setWebdavUrl(systemSettings.storage.webdav.baseUrl || '');
+      setWebdavUsername(systemSettings.storage.webdav.username || '');
+      setWebdavPrefix(systemSettings.storage.webdav.prefix ?? 'archivium');
+      if (systemSettings.storage.activeDriver === 'webdav') {
+        setMigrateRemoteDriver('webdav');
+      } else if (systemSettings.storage.activeDriver === 's3') {
+        setMigrateRemoteDriver('s3');
       }
     }
   }, [systemSettings]);
@@ -695,6 +757,189 @@ export function SecuritySystemView({
       setError(err instanceof Error ? err.message : 'Bereinigung fehlgeschlagen.');
     } finally {
       setLedgerBusy(null);
+    }
+  }
+
+  function applyS3Preset(preset: 'fsn1' | 'nbg1' | 'hel1' | 'minio') {
+    setStorageTestResult(null);
+    if (preset === 'fsn1') {
+      setS3Endpoint('https://fsn1.your-objectstorage.com');
+      setS3Region('fsn1');
+      setS3ForcePathStyle(true);
+    } else if (preset === 'nbg1') {
+      setS3Endpoint('https://nbg1.your-objectstorage.com');
+      setS3Region('nbg1');
+      setS3ForcePathStyle(true);
+    } else if (preset === 'hel1') {
+      setS3Endpoint('https://hel1.your-objectstorage.com');
+      setS3Region('hel1');
+      setS3ForcePathStyle(true);
+    } else {
+      setS3Endpoint('https://minio.beispiel.de');
+      setS3Region('us-east-1');
+      setS3ForcePathStyle(true);
+    }
+  }
+
+  async function handleGenerateEncryptionKey() {
+    setError(null);
+    setStorageBusy('keygen');
+    try {
+      const res = await apiRequest<{ keyHex: string }>('/api/v1/system/storage/generate-key', {
+        method: 'POST',
+      });
+      setEncryptionKeyInput(res.keyHex);
+      setGeneratedKeyBanner(res.keyHex);
+      setFeedback(
+        'Neuer 256-Bit-Schlüssel erzeugt — bitte unbedingt sicher in .env / Docker Secrets sichern!'
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Schlüssel konnte nicht erzeugt werden.');
+    } finally {
+      setStorageBusy(null);
+    }
+  }
+
+  function buildStoragePayload(verifyBeforeActivate = false) {
+    return {
+      driver: storageDriver,
+      s3: {
+        endpoint: s3Endpoint.trim(),
+        region: s3Region.trim() || 'fsn1',
+        bucket: s3Bucket.trim(),
+        prefix: s3Prefix.trim(),
+        accessKeyId: s3AccessKeyId.trim(),
+        forcePathStyle: s3ForcePathStyle,
+      },
+      s3SecretKey: s3SecretKey || undefined,
+      webdav: {
+        baseUrl: webdavUrl.trim(),
+        username: webdavUsername.trim(),
+        prefix: webdavPrefix.trim(),
+      },
+      webdavPassword: webdavPassword || undefined,
+      encryptionKey: encryptionKeyInput.trim() || undefined,
+      verifyBeforeActivate,
+    };
+  }
+
+  async function handleTestStorage() {
+    setError(null);
+    setFeedback(null);
+    setStorageTestResult(null);
+    setStorageBusy('test');
+    try {
+      const res = await apiRequest<StorageTestResult>('/api/v1/system/storage/test', {
+        method: 'POST',
+        body: JSON.stringify(buildStoragePayload(false)),
+      });
+      setStorageTestResult(res);
+      setFeedback(res.details);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Speicher-Verbindungstest fehlgeschlagen.');
+    } finally {
+      setStorageBusy(null);
+    }
+  }
+
+  async function handleSaveStorage(e: React.FormEvent, verifyBeforeActivate = false) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setStorageBusy(verifyBeforeActivate ? 'activate' : 'save');
+    try {
+      const res = await apiRequest<{ ok: boolean; storage: StoragePublicStatus }>(
+        '/api/v1/system/storage/configure',
+        {
+          method: 'POST',
+          body: JSON.stringify(buildStoragePayload(verifyBeforeActivate)),
+        }
+      );
+      setS3SecretKey('');
+      setWebdavPassword('');
+      setEncryptionKeyInput('');
+      const driverLabel =
+        res.storage.activeDriver === 's3'
+          ? 'S3 / Hetzner / MinIO (AES-256-GCM)'
+          : res.storage.activeDriver === 'webdav'
+            ? 'WebDAV (AES-256-GCM)'
+            : 'Lokale Festplatte';
+      setFeedback(
+        verifyBeforeActivate
+          ? `Verbindung & AES-256-Verschlüsselung geprüft — aktiver Speicher jetzt: ${driverLabel}.`
+          : `Speicher-Konfiguration gespeichert (aktiv: ${driverLabel}).`
+      );
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Speicher-Konfiguration fehlgeschlagen.');
+    } finally {
+      setStorageBusy(null);
+    }
+  }
+
+  async function handleMigrateStorage(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setStorageMigrationReport(null);
+    setStorageBusy('migrate');
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        report: StorageMigrationReport;
+        storage: StoragePublicStatus;
+      }>('/api/v1/system/storage/migrate', {
+        method: 'POST',
+        body: JSON.stringify({
+          direction: migrateDirection,
+          remoteDriver: migrateRemoteDriver,
+          removeSourceAfterVerify: migrateRemoveSource,
+        }),
+      });
+      setStorageMigrationReport(res.report);
+      setFeedback(
+        `Migration abgeschlossen: ${res.report.migratedFiles} Datei(en) übertragen, ${res.report.skippedExisting} bereits vorhanden, ${res.report.failedFiles} Fehler.`
+      );
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Dateimigration fehlgeschlagen.');
+    } finally {
+      setStorageBusy(null);
+    }
+  }
+
+  function buildStorageEnvSnippet(): string {
+    const keyLine = `STORAGE_ENCRYPTION_KEY=${generatedKeyBanner || '<64-zeichen-aes256-hex-schluessel>'}`;
+    if (storageDriver === 'webdav') {
+      return [
+        `STORAGE_DRIVER=webdav`,
+        keyLine,
+        `STORAGE_WEBDAV_URL=${webdavUrl.trim() || 'https://cloud.beispiel.de/remote.php/dav/files/benutzer'}`,
+        `STORAGE_WEBDAV_USERNAME=${webdavUsername.trim() || 'archivium'}`,
+        `STORAGE_WEBDAV_PASSWORD=<app-passwort>`,
+        `STORAGE_WEBDAV_PREFIX=${webdavPrefix.trim() || 'archivium'}`,
+      ].join('\n');
+    }
+    return [
+      `STORAGE_DRIVER=s3`,
+      keyLine,
+      `STORAGE_S3_ENDPOINT=${s3Endpoint.trim() || 'https://fsn1.your-objectstorage.com'}`,
+      `STORAGE_S3_REGION=${s3Region.trim() || 'fsn1'}`,
+      `STORAGE_S3_BUCKET=${s3Bucket.trim() || 'mein-archivium-bucket'}`,
+      `STORAGE_S3_PREFIX=${s3Prefix.trim() || 'archivium'}`,
+      `STORAGE_S3_ACCESS_KEY=${s3AccessKeyId.trim() || '<access-key>'}`,
+      `STORAGE_S3_SECRET_KEY=<secret-access-key>`,
+      `STORAGE_S3_FORCE_PATH_STYLE=${s3ForcePathStyle ? 'true' : 'false'}`,
+    ].join('\n');
+  }
+
+  async function handleCopyStorageEnvSnippet() {
+    try {
+      await navigator.clipboard.writeText(buildStorageEnvSnippet());
+      setStorageEnvCopied(true);
+      setTimeout(() => setStorageEnvCopied(false), 2000);
+    } catch {
+      setError('Konnte .env-Vorlage nicht in die Zwischenablage kopieren.');
     }
   }
 
@@ -2229,6 +2474,700 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {section === 'storage' && canManageSettings && (
+        <div className="space-y-6">
+          {/* 1. Aktiver Dateispeicher & AES-256 Status */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <HardDrive className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                  Dateispeicher &amp; AES-256-GCM Verschlüsselung
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-2xl">
+                  Wählen Sie, ob hochgeladene Originaldateien und durchsuchbare Archiv-PDFs lokal
+                  gespeichert oder clientseitig mit <strong className="font-medium text-slate-700 dark:text-slate-200">AES-256-GCM</strong>{' '}
+                  verschlüsselt auf <strong className="font-medium text-slate-700 dark:text-slate-200">Hetzner Object Storage, MinIO, S3</strong> oder{' '}
+                  <strong className="font-medium text-slate-700 dark:text-slate-200">WebDAV</strong> (Nextcloud / Storage Box) abgelegt werden.
+                </p>
+              </div>
+              <div className="text-right shrink-0">
+                <p className="text-[11px] text-slate-500">Aktiver Speicher</p>
+                <p className="font-mono text-sm font-semibold text-teal-700 dark:text-teal-400">
+                  {storageStatus?.activeDriver === 's3'
+                    ? 'S3 / Hetzner / MinIO'
+                    : storageStatus?.activeDriver === 'webdav'
+                      ? 'WebDAV'
+                      : 'Lokale Festplatte'}
+                </p>
+              </div>
+            </div>
+
+            <dl className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-200 dark:border-slate-800 text-xs">
+              <div>
+                <dt className="text-slate-500">AES-256-GCM Schlüsselstatus</dt>
+                <dd
+                  className={`font-medium mt-1 flex items-center gap-1.5 ${
+                    storageStatus?.hasEncryptionKey
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  {storageStatus?.encryptionKeyFromEnv
+                    ? 'Aktiv über Server-ENV (STORAGE_ENCRYPTION_KEY)'
+                    : storageStatus?.hasEncryptionKey
+                      ? 'Aktiv im Arbeitsspeicher (Laufzeit)'
+                      : 'Noch nicht gesetzt (Pflicht für S3/WebDAV)'}
+                </dd>
+                <dd className="text-[11px] text-slate-500 font-mono mt-0.5">
+                  {storageStatus?.encryptionKeyFingerprint
+                    ? `Fingerabdruck: ${storageStatus.encryptionKeyFingerprint} · HKDF + 96-Bit-IV`
+                    : 'Jede externe Datei erhält eigenen HKDF-Datenschlüssel'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-500">Lokaler Datenbestand (./data/)</dt>
+                <dd className="font-mono text-slate-900 dark:text-slate-100 mt-1 tabular-nums">
+                  {(storageStatus?.localStats.uploadsCount ?? 0).toLocaleString('de-DE')} Originale ·{' '}
+                  {(storageStatus?.localStats.archivesCount ?? 0).toLocaleString('de-DE')} Archiv-PDFs
+                </dd>
+                <dd className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
+                  Belegt lokal: {formatBytes(storageStatus?.localStats.totalBytes ?? 0)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-500">Verschlüsselung &amp; Metadaten-Schutz</dt>
+                <dd className="font-mono text-slate-900 dark:text-slate-100 mt-1">
+                  AES-256-GCM + Anonyme Namen
+                </dd>
+                <dd className="text-[11px] text-slate-500 mt-0.5">
+                  Ablage als <code className="font-mono">objects/&lt;hmac&gt;.bin</code> — kein
+                  Rückschluss auf Dateityp, Endung oder Namen
+                </dd>
+              </div>
+            </dl>
+          </div>
+
+          {/* 2. Speicherziel & Verschlüsselung konfigurieren */}
+          <form
+            onSubmit={(e) => void handleSaveStorage(e, false)}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5"
+          >
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Speicherziel auswählen &amp; konfigurieren
+                </h3>
+                {storageEnvLocks?.STORAGE_DRIVER && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                    <Lock className="w-3 h-3" /> STORAGE_DRIVER durch ENV vorgegeben
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-3">
+                {(
+                  [
+                    {
+                      id: 'local' as const,
+                      title: 'Lokale Festplatte',
+                      desc: 'Speicherung im lokalen Volume ./data/uploads & ./data/archives.',
+                    },
+                    {
+                      id: 's3' as const,
+                      title: 'S3 / Hetzner / MinIO',
+                      desc: 'AWS SigV4 Objektspeicher mit verpflichtender AES-256-GCM Verschlüsselung.',
+                    },
+                    {
+                      id: 'webdav' as const,
+                      title: 'WebDAV / Nextcloud',
+                      desc: 'Nextcloud, Hetzner Storage Box & WebDAV mit AES-256-GCM Verschlüsselung.',
+                    },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={Boolean(storageEnvLocks?.STORAGE_DRIVER)}
+                    onClick={() => {
+                      setStorageDriver(opt.id);
+                      setStorageTestResult(null);
+                    }}
+                    className={`p-4 rounded-lg border text-left transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                      storageDriver === opt.id
+                        ? 'border-teal-700 dark:border-teal-500 bg-teal-50/60 dark:bg-teal-950/30'
+                        : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                    }`}
+                  >
+                    <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      {opt.title}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                      {opt.desc}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* AES-256 Master-Schlüssel (Pflicht für S3 & WebDAV) */}
+            {storageDriver !== 'local' && (
+              <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                      AES-256-GCM Master-Schlüssel (Pflicht für externe Speicher)
+                    </h4>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      64-stelliger Hex-Schlüssel (256 Bit) oder starke Passphrase (mind. 16 Zeichen).
+                      Wird bei Web-Eingabe nur im Arbeitsspeicher gehalten — für dauerhaften Betrieb
+                      unbedingt als <code className="font-mono">STORAGE_ENCRYPTION_KEY</code> in{' '}
+                      <code className="font-mono">.env</code> / Docker Secrets sichern!
+                    </p>
+                  </div>
+                  {!storageEnvLocks?.STORAGE_ENCRYPTION_KEY && (
+                    <button
+                      type="button"
+                      disabled={storageBusy !== null}
+                      onClick={() => void handleGenerateEncryptionKey()}
+                      className="px-3 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-300 border border-teal-300 dark:border-teal-800 hover:bg-teal-50 dark:hover:bg-teal-950/40 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      {storageBusy === 'keygen' ? 'Erzeuge…' : '256-Bit-Schlüssel erzeugen'}
+                    </button>
+                  )}
+                </div>
+
+                <div>
+                  <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    <span>
+                      STORAGE_ENCRYPTION_KEY{' '}
+                      {!storageEnvLocks?.STORAGE_ENCRYPTION_KEY && storageStatus?.hasEncryptionKey && (
+                        <span className="text-slate-400">(leer lassen zum Beibehalten)</span>
+                      )}
+                    </span>
+                    {storageEnvLocks?.STORAGE_ENCRYPTION_KEY && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
+                        <Lock className="w-3 h-3" /> ENV · Schreibgeschützt
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    disabled={Boolean(storageEnvLocks?.STORAGE_ENCRYPTION_KEY)}
+                    readOnly={Boolean(storageEnvLocks?.STORAGE_ENCRYPTION_KEY)}
+                    value={encryptionKeyInput}
+                    onChange={(e) => setEncryptionKeyInput(e.target.value)}
+                    placeholder={
+                      storageEnvLocks?.STORAGE_ENCRYPTION_KEY
+                        ? 'Durch STORAGE_ENCRYPTION_KEY (ENV) gesetzt'
+                        : storageStatus?.hasEncryptionKey
+                          ? '•••••••• (aktiv — leer lassen zum Beibehalten)'
+                          : '64 Hex-Zeichen oder Passphrase (mind. 16 Zeichen)'
+                    }
+                    className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                      storageEnvLocks?.STORAGE_ENCRYPTION_KEY
+                        ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                        : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700'
+                    }`}
+                  />
+                </div>
+
+                {generatedKeyBanner && (
+                  <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 space-y-1.5">
+                    <p className="text-xs font-semibold text-amber-900 dark:text-amber-200">
+                      Wichtig: Neuen AES-256-Schlüssel jetzt extern sichern!
+                    </p>
+                    <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                      Ohne diesen Schlüssel lassen sich verschlüsselte Dokumente nach einem
+                      Container-Neustart nicht entschlüsseln:
+                    </p>
+                    <code className="block text-xs font-mono break-all bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800 rounded px-2.5 py-1.5 text-slate-900 dark:text-slate-100 select-all">
+                      {generatedKeyBanner}
+                    </code>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* S3 / Hetzner Object Storage / MinIO Felder */}
+            {storageDriver === 's3' && (
+              <div className="space-y-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    S3 / Hetzner Object Storage / MinIO Einstellungen
+                  </p>
+                  {!storageEnvLocks?.STORAGE_S3_ENDPOINT && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="text-slate-500">Schnellvorlage:</span>
+                      <button
+                        type="button"
+                        onClick={() => applyS3Preset('fsn1')}
+                        className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer"
+                      >
+                        Hetzner Falkenstein (fsn1)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyS3Preset('nbg1')}
+                        className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer"
+                      >
+                        Hetzner Nürnberg (nbg1)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyS3Preset('hel1')}
+                        className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer"
+                      >
+                        Hetzner Helsinki (hel1)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyS3Preset('minio')}
+                        className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer"
+                      >
+                        MinIO / Eigenes S3
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-6 gap-4">
+                  <div className="sm:col-span-4">
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>S3-Endpunkt-URL</span>
+                      {storageEnvLocks?.STORAGE_S3_ENDPOINT && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
+                          <Lock className="w-3 h-3" /> ENV
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="url"
+                      required
+                      disabled={Boolean(storageEnvLocks?.STORAGE_S3_ENDPOINT)}
+                      value={s3Endpoint}
+                      onChange={(e) => setS3Endpoint(e.target.value)}
+                      placeholder="https://fsn1.your-objectstorage.com"
+                      className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                        storageEnvLocks?.STORAGE_S3_ENDPOINT
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>Region</span>
+                      {storageEnvLocks?.STORAGE_S3_REGION && (
+                        <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                      )}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      disabled={Boolean(storageEnvLocks?.STORAGE_S3_REGION)}
+                      value={s3Region}
+                      onChange={(e) => setS3Region(e.target.value)}
+                      placeholder="fsn1"
+                      className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                        storageEnvLocks?.STORAGE_S3_REGION
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>Bucket-Name</span>
+                      {storageEnvLocks?.STORAGE_S3_BUCKET && (
+                        <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                      )}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      disabled={Boolean(storageEnvLocks?.STORAGE_S3_BUCKET)}
+                      value={s3Bucket}
+                      onChange={(e) => setS3Bucket(e.target.value)}
+                      placeholder="mein-archivium-bucket"
+                      className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                        storageEnvLocks?.STORAGE_S3_BUCKET
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>Ordner-Präfix im Bucket (optional)</span>
+                      {storageEnvLocks?.STORAGE_S3_PREFIX && (
+                        <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                      )}
+                    </label>
+                    <input
+                      type="text"
+                      disabled={Boolean(storageEnvLocks?.STORAGE_S3_PREFIX)}
+                      value={s3Prefix}
+                      onChange={(e) => setS3Prefix(e.target.value)}
+                      placeholder="archivium"
+                      className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                        storageEnvLocks?.STORAGE_S3_PREFIX
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>Access Key ID</span>
+                      {storageEnvLocks?.STORAGE_S3_ACCESS_KEY && (
+                        <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                      )}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      disabled={Boolean(storageEnvLocks?.STORAGE_S3_ACCESS_KEY)}
+                      value={s3AccessKeyId}
+                      onChange={(e) => setS3AccessKeyId(e.target.value)}
+                      placeholder="Hetzner / MinIO Access Key"
+                      className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                        storageEnvLocks?.STORAGE_S3_ACCESS_KEY
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>
+                        Secret Access Key{' '}
+                        {!storageEnvLocks?.STORAGE_S3_SECRET_KEY && storageStatus?.s3SecretSet && (
+                          <span className="text-slate-400">(leer lassen zum Beibehalten)</span>
+                        )}
+                      </span>
+                      {storageEnvLocks?.STORAGE_S3_SECRET_KEY && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
+                          <Lock className="w-3 h-3" /> ENV
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      disabled={Boolean(storageEnvLocks?.STORAGE_S3_SECRET_KEY)}
+                      value={s3SecretKey}
+                      onChange={(e) => setS3SecretKey(e.target.value)}
+                      placeholder={
+                        storageEnvLocks?.STORAGE_S3_SECRET_KEY
+                          ? 'Durch STORAGE_S3_SECRET_KEY (ENV) gesetzt'
+                          : '••••••••'
+                      }
+                      className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                        storageEnvLocks?.STORAGE_S3_SECRET_KEY
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300 w-fit cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={Boolean(storageEnvLocks?.STORAGE_S3_FORCE_PATH_STYLE)}
+                    checked={s3ForcePathStyle}
+                    onChange={(e) => setS3ForcePathStyle(e.target.checked)}
+                    className="rounded border-slate-300 text-teal-700"
+                  />
+                  <span>
+                    Path-Style URLs erzwingen (<code className="font-mono">endpoint/bucket/key</code>{' '}
+                    — empfohlen für Hetzner Object Storage &amp; MinIO)
+                  </span>
+                </label>
+              </div>
+            )}
+
+            {/* WebDAV Felder */}
+            {storageDriver === 'webdav' && (
+              <div className="space-y-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <div>
+                  <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    WebDAV Einstellungen (Nextcloud, Hetzner Storage Box, Synology)
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    Beispiele: Nextcloud{' '}
+                    <code className="font-mono">https://cloud.beispiel.de/remote.php/dav/files/benutzer</code>{' '}
+                    oder Hetzner Storage Box{' '}
+                    <code className="font-mono">https://u123456.your-storagebox.de</code>
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-6 gap-4">
+                  <div className="sm:col-span-4">
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>WebDAV Basis-URL</span>
+                      {storageEnvLocks?.STORAGE_WEBDAV_URL && (
+                        <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                      )}
+                    </label>
+                    <input
+                      type="url"
+                      required
+                      disabled={Boolean(storageEnvLocks?.STORAGE_WEBDAV_URL)}
+                      value={webdavUrl}
+                      onChange={(e) => setWebdavUrl(e.target.value)}
+                      placeholder="https://cloud.beispiel.de/remote.php/dav/files/benutzer"
+                      className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                        storageEnvLocks?.STORAGE_WEBDAV_URL
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>Unterordner / Präfix</span>
+                      {storageEnvLocks?.STORAGE_WEBDAV_PREFIX && (
+                        <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                      )}
+                    </label>
+                    <input
+                      type="text"
+                      disabled={Boolean(storageEnvLocks?.STORAGE_WEBDAV_PREFIX)}
+                      value={webdavPrefix}
+                      onChange={(e) => setWebdavPrefix(e.target.value)}
+                      placeholder="archivium"
+                      className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                        storageEnvLocks?.STORAGE_WEBDAV_PREFIX
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>Benutzername</span>
+                      {storageEnvLocks?.STORAGE_WEBDAV_USERNAME && (
+                        <Lock className="w-3 h-3 text-amber-700 dark:text-amber-400" />
+                      )}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      disabled={Boolean(storageEnvLocks?.STORAGE_WEBDAV_USERNAME)}
+                      value={webdavUsername}
+                      onChange={(e) => setWebdavUsername(e.target.value)}
+                      placeholder="u123456 oder nextcloud-user"
+                      className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                        storageEnvLocks?.STORAGE_WEBDAV_USERNAME
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                      <span>
+                        Passwort / App-Passwort{' '}
+                        {!storageEnvLocks?.STORAGE_WEBDAV_PASSWORD &&
+                          storageStatus?.webdavPasswordSet && (
+                            <span className="text-slate-400">(leer lassen zum Beibehalten)</span>
+                          )}
+                      </span>
+                      {storageEnvLocks?.STORAGE_WEBDAV_PASSWORD && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
+                          <Lock className="w-3 h-3" /> ENV
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      disabled={Boolean(storageEnvLocks?.STORAGE_WEBDAV_PASSWORD)}
+                      value={webdavPassword}
+                      onChange={(e) => setWebdavPassword(e.target.value)}
+                      placeholder={
+                        storageEnvLocks?.STORAGE_WEBDAV_PASSWORD
+                          ? 'Durch STORAGE_WEBDAV_PASSWORD (ENV) gesetzt'
+                          : '••••••••'
+                      }
+                      className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                        storageEnvLocks?.STORAGE_WEBDAV_PASSWORD
+                          ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                      }`}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {storageTestResult && (
+              <div className="p-3.5 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-xs space-y-0.5">
+                <p className="font-medium text-emerald-800 dark:text-emerald-300">
+                  {storageTestResult.details}
+                </p>
+                <p className="text-emerald-700/80 dark:text-emerald-400/80 font-mono tabular-nums">
+                  Antwortzeit: {storageTestResult.latencyMs} ms · AES-256-GCM Round-Trip:{' '}
+                  {storageTestResult.encryptedRoundTripVerified ? 'Verifiziert' : 'Lokal'}
+                </p>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3 pt-2">
+              <button
+                type="button"
+                disabled={storageBusy !== null}
+                onClick={() => void handleTestStorage()}
+                className="px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              >
+                {storageBusy === 'test' ? 'Prüfe Verbindung & AES-256…' : 'Verbindung & AES-256 testen'}
+              </button>
+              <button
+                type="submit"
+                disabled={storageBusy !== null}
+                className="px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              >
+                {storageBusy === 'save' ? 'Speichere…' : 'Konfiguration speichern'}
+              </button>
+              {storageDriver !== 'local' && (
+                <button
+                  type="button"
+                  disabled={storageBusy !== null}
+                  onClick={(e) => void handleSaveStorage(e, true)}
+                  className="px-3.5 py-2 text-xs font-medium text-teal-800 dark:text-teal-300 border border-teal-300 dark:border-teal-800 hover:bg-teal-50 dark:hover:bg-teal-950/40 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  {storageBusy === 'activate' ? 'Prüfe & aktiviere…' : 'Prüfen & sofort aktivieren'}
+                </button>
+              )}
+            </div>
+
+            {storageDriver !== 'local' && (
+              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Server-Umgebungsvariablen für dauerhaften Docker-/Produktivbetrieb (.env / Secrets)
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyStorageEnvSnippet()}
+                    className="text-xs text-teal-700 dark:text-teal-400 hover:underline flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    {storageEnvCopied ? 'Kopiert' : 'Vorlage kopieren'}
+                  </button>
+                </div>
+                <pre className="text-xs font-mono text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 overflow-x-auto leading-relaxed">
+                  {buildStorageEnvSnippet()}
+                </pre>
+              </div>
+            )}
+          </form>
+
+          {/* 3. Bestehende Dokumente migrieren (Lokal ↔ S3/WebDAV) */}
+          <form
+            onSubmit={handleMigrateStorage}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4"
+          >
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <ArrowLeftRight className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                Bestehende Dokumente migrieren (Lokal ↔ S3 / WebDAV)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Überträgt alle vorhandenen Originaldateien und Archiv-PDFs AES-256-GCM-verschlüsselt
+                in den externen Speicher (oder entschlüsselt zurück auf die lokale Festplatte).
+                Bereits existierende Objekte werden übersprungen.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  Migrationsrichtung
+                </label>
+                <select
+                  value={migrateDirection}
+                  onChange={(e) =>
+                    setMigrateDirection(e.target.value as 'local_to_remote' | 'remote_to_local')
+                  }
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                >
+                  <option value="local_to_remote">
+                    Lokal → Externer Speicher (AES-256-GCM verschlüsseln)
+                  </option>
+                  <option value="remote_to_local">
+                    Externer Speicher → Lokal (AES-256-GCM entschlüsseln)
+                  </option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  Externes Ziel / Quelle
+                </label>
+                <select
+                  value={migrateRemoteDriver}
+                  onChange={(e) => setMigrateRemoteDriver(e.target.value as 's3' | 'webdav')}
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                >
+                  <option value="s3">S3 / Hetzner Object Storage / MinIO</option>
+                  <option value="webdav">WebDAV / Nextcloud / Storage Box</option>
+                </select>
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300 w-fit cursor-pointer">
+              <input
+                type="checkbox"
+                checked={migrateRemoveSource}
+                onChange={(e) => setMigrateRemoveSource(e.target.checked)}
+                className="rounded border-slate-300 text-teal-700"
+              />
+              <span>
+                Quelldateien nach erfolgreicher Übertragung &amp; Prüfung entfernen (spart Speicherplatz)
+              </span>
+            </label>
+
+            <div>
+              <button
+                type="submit"
+                disabled={storageBusy !== null}
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap cursor-pointer"
+              >
+                <ArrowLeftRight className="w-3.5 h-3.5" />
+                {storageBusy === 'migrate' ? 'Migration läuft…' : 'Dateimigration jetzt starten'}
+              </button>
+            </div>
+
+            {storageMigrationReport && (
+              <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs space-y-1.5 font-mono tabular-nums">
+                <p className="text-slate-900 dark:text-slate-100 font-semibold">
+                  Migrationsbericht ({storageMigrationReport.durationMs} ms)
+                </p>
+                <p className="text-slate-600 dark:text-slate-300">
+                  Geprüft: {storageMigrationReport.totalFiles} · Übertragen:{' '}
+                  {storageMigrationReport.migratedFiles} · Übersprungen:{' '}
+                  {storageMigrationReport.skippedExisting} · Quelle entfernt:{' '}
+                  {storageMigrationReport.removedSourceFiles} · Fehler:{' '}
+                  {storageMigrationReport.failedFiles} · Datenvolumen:{' '}
+                  {formatBytes(storageMigrationReport.bytesTransferred)}
+                </p>
+                {storageMigrationReport.errors.length > 0 && (
+                  <ul className="text-red-600 dark:text-red-400 space-y-0.5 pt-1">
+                    {storageMigrationReport.errors.map((errLine, idx) => (
+                      <li key={idx}>{errLine}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </form>
         </div>
       )}
 

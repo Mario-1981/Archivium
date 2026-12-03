@@ -8,6 +8,7 @@ import { simpleParser, type ParsedMail } from 'mailparser';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import type { DbAdapter } from '../db/adapter.ts';
 import { generateSearchableArchivePdf } from './archivePdf.ts';
+import { storeDocumentFile } from './storage.ts';
 import { resolveEffectiveAppSetting } from './systemVars.ts';
 import { enqueueDocumentPipeline } from './worker.ts';
 
@@ -805,17 +806,10 @@ async function ensureCorrespondentFromSender(
   return inserted.lastInsertRowid;
 }
 
-function writeBufferSafelyToUploads(buffer: Buffer, extension: string): string {
-  if (!fs.existsSync(UPLOADS_DIR)) {
-    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-  }
+async function writeBufferSafelyToUploads(buffer: Buffer, extension: string): Promise<string> {
   const safeExt = SUPPORTED_EXTENSIONS.has(extension) ? extension : '.bin';
   const storedFilename = `${crypto.randomUUID()}${safeExt}`;
-  const targetPath = path.resolve(UPLOADS_DIR, path.basename(storedFilename));
-  if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
-    throw new Error('Ungültiger Dateipfad für Anhang-Speicherung.');
-  }
-  fs.writeFileSync(targetPath, buffer);
+  await storeDocumentFile('uploads', storedFilename, buffer);
   return storedFilename;
 }
 
@@ -904,7 +898,7 @@ export async function ingestMailItemAsDocuments(
       }
 
       const asn = await generateNextAsn(db);
-      const storedFilename = writeBufferSafelyToUploads(att.buffer, att.extension);
+      const storedFilename = await writeBufferSafelyToUploads(att.buffer, att.extension);
       const fileBaseTitle = path.parse(att.originalFilename).name;
       const docTitle =
         validAttachments.length === 1 && subject.length > 0
@@ -1060,7 +1054,7 @@ export async function ingestMailItemAsDocuments(
   const asn = await generateNextAsn(db);
   const safeFileBase = subject.replace(/[^\w.\-ÄÖÜäöüß ]+/g, '_').trim().slice(0, 80) || asn;
   const originalFilename = `${safeFileBase}.pdf`;
-  const storedFilename = writeBufferSafelyToUploads(pdfBuffer, '.pdf');
+  const storedFilename = await writeBufferSafelyToUploads(pdfBuffer, '.pdf');
 
   const inserted = await db.run(
     `INSERT INTO documents (

@@ -403,9 +403,81 @@ export interface EmailLedgerPurgeResult {
   remainingLogs: number;
 }
 
+export type StorageDriver = 'local' | 's3' | 'webdav';
+
+export interface StorageEnvLocks {
+  STORAGE_DRIVER: boolean;
+  STORAGE_ENCRYPTION_KEY: boolean;
+  STORAGE_S3_ENDPOINT: boolean;
+  STORAGE_S3_REGION: boolean;
+  STORAGE_S3_BUCKET: boolean;
+  STORAGE_S3_PREFIX: boolean;
+  STORAGE_S3_ACCESS_KEY: boolean;
+  STORAGE_S3_SECRET_KEY: boolean;
+  STORAGE_S3_FORCE_PATH_STYLE: boolean;
+  STORAGE_WEBDAV_URL: boolean;
+  STORAGE_WEBDAV_USERNAME: boolean;
+  STORAGE_WEBDAV_PASSWORD: boolean;
+  STORAGE_WEBDAV_PREFIX: boolean;
+}
+
+export interface StoragePublicStatus {
+  activeDriver: StorageDriver;
+  encryptionAlgorithm: 'AES-256-GCM';
+  encryptionRequiredForExternal: true;
+  hasEncryptionKey: boolean;
+  encryptionKeyFromEnv: boolean;
+  encryptionKeyFingerprint: string | null;
+  s3: {
+    endpoint: string;
+    region: string;
+    bucket: string;
+    prefix: string;
+    accessKeyId: string;
+    forcePathStyle: boolean;
+  };
+  s3SecretSet: boolean;
+  s3SecretFromEnv: boolean;
+  webdav: {
+    baseUrl: string;
+    username: string;
+    prefix: string;
+  };
+  webdavPasswordSet: boolean;
+  webdavPasswordFromEnv: boolean;
+  localStats: {
+    uploadsCount: number;
+    archivesCount: number;
+    totalBytes: number;
+  };
+  envLocks: StorageEnvLocks;
+}
+
+export interface StorageTestResult {
+  ok: true;
+  driver: StorageDriver;
+  latencyMs: number;
+  encryptedRoundTripVerified: boolean;
+  details: string;
+}
+
+export interface StorageMigrationReport {
+  direction: 'local_to_remote' | 'remote_to_local';
+  targetDriver: StorageDriver;
+  totalFiles: number;
+  migratedFiles: number;
+  skippedExisting: number;
+  failedFiles: number;
+  removedSourceFiles: number;
+  bytesTransferred: number;
+  durationMs: number;
+  errors: string[];
+}
+
 export interface SystemSettingsPayload {
   restricted?: boolean;
   db?: DatabasePublicStatus;
+  storage?: StoragePublicStatus;
   emailLedger?: EmailLedgerStats;
   envLocks?: Record<string, boolean>;
   ai: {

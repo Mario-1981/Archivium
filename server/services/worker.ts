@@ -1,7 +1,5 @@
-import path from 'node:path';
-import fs from 'node:fs';
 import type { DbAdapter } from '../db/adapter.ts';
-import { extractDocumentText } from './ocr.ts';
+import { extractDocumentTextFromBuffer } from './ocr.ts';
 import { generateSearchableArchivePdf } from './archivePdf.ts';
 import {
   categorizeDocumentWithAi,
@@ -11,6 +9,7 @@ import {
   getSettingMap,
   verifyOcrWithAi,
 } from './ai.ts';
+import { readDocumentFile } from './storage.ts';
 import { resolveEffectiveAppSetting } from './systemVars.ts';
 
 export type JobType =
@@ -19,8 +18,6 @@ export type JobType =
   | 'ai_categorize'
   | 'ai_embed'
   | 'ai_calendar_extract';
-
-const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
 
 let processing = false;
 let scheduled = false;
@@ -194,14 +191,14 @@ async function executeSingleJob(
       }
       return 'Direkttext bereits vorhanden — Archiv-PDF erzeugt.';
     }
-    const resolved = path.resolve(UPLOADS_DIR, path.basename(doc.stored_filename));
-    if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
+    const fileBuffer = await readDocumentFile('uploads', doc.stored_filename);
+    if (!fileBuffer) {
       throw new Error('Originaldatei für OCR nicht im Speicher gefunden.');
     }
 
     const settings = await getSettingMap(db);
     const ocrLang = resolveEffectiveAppSetting('OCR_LANGUAGE', settings).value;
-    const ocrOut = await extractDocumentText(resolved, doc.mime_type, ocrLang);
+    const ocrOut = await extractDocumentTextFromBuffer(fileBuffer, doc.mime_type, ocrLang);
     await db.run(
       `UPDATE documents
        SET ocr_raw_text = ?, ocr_status = ?, ocr_confidence = ?, updated_at = datetime('now')
