@@ -35,7 +35,6 @@ import {
   readDocumentFile,
   savePersistedStorageConfig,
   setRuntimeS3SecretKey,
-  setRuntimeStorageEncryptionKey,
   setRuntimeWebDavPassword,
   storeDocumentFile,
   testStorageConnection,
@@ -4677,7 +4676,6 @@ async function startServer(): Promise<void> {
           })
           .optional(),
         webdavPassword: z.string().max(512).optional(),
-        encryptionKey: z.string().max(512).optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
@@ -4720,7 +4718,6 @@ async function startServer(): Promise<void> {
           })
           .optional(),
         webdavPassword: z.string().max(512).optional(),
-        encryptionKey: z.string().max(512).optional(),
         verifyBeforeActivate: z.boolean().optional().default(false),
       });
       const parsed = schema.safeParse(req.body);
@@ -4781,13 +4778,10 @@ async function startServer(): Promise<void> {
           },
         };
 
-        // Validate runtime encryption key early if provided
-        if (data.encryptionKey && data.encryptionKey.trim().length > 0 && !locks.STORAGE_ENCRYPTION_KEY) {
-          deriveMasterKey32(data.encryptionKey.trim());
-        }
-
-        // Enforce AES-256 encryption & valid endpoint before activating external storage
+        // Enforce AES-256 encryption key via server ENV & valid endpoint before activating external storage
         if (nextDriver !== 'local') {
+          const envKey = (process.env.STORAGE_ENCRYPTION_KEY || '').trim();
+          deriveMasterKey32(envKey);
           if (data.verifyBeforeActivate) {
             await testStorageConnection({
               driver: nextDriver,
@@ -4795,26 +4789,11 @@ async function startServer(): Promise<void> {
               s3SecretKey: data.s3SecretKey,
               webdav: nextCfg.webdav,
               webdavPassword: data.webdavPassword,
-              encryptionKey: data.encryptionKey,
             });
-          } else {
-            const candidateKey =
-              data.encryptionKey && !locks.STORAGE_ENCRYPTION_KEY
-                ? data.encryptionKey.trim()
-                : undefined;
-            const currentStatus = getStoragePublicStatus();
-            if (!candidateKey && !currentStatus.hasEncryptionKey) {
-              throw new Error(
-                'Externe Speicher (S3 / WebDAV) erfordern einen AES-256-Verschlüsselungsschlüssel (STORAGE_ENCRYPTION_KEY).'
-              );
-            }
           }
         }
 
-        // Apply runtime-only secrets in memory (never written to disk)
-        if (data.encryptionKey && data.encryptionKey.trim().length > 0 && !locks.STORAGE_ENCRYPTION_KEY) {
-          setRuntimeStorageEncryptionKey(data.encryptionKey.trim());
-        }
+        // Apply runtime-only connection secrets in memory (never written to disk)
         if (data.s3SecretKey && data.s3SecretKey.length > 0 && !locks.STORAGE_S3_SECRET_KEY) {
           setRuntimeS3SecretKey(data.s3SecretKey);
         }

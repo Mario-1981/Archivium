@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeftRight,
   Check,
   Clock,
@@ -212,7 +213,6 @@ export function SecuritySystemView({
   const [webdavPrefix, setWebdavPrefix] = useState(
     systemSettings?.storage?.webdav.prefix ?? 'archivium'
   );
-  const [encryptionKeyInput, setEncryptionKeyInput] = useState('');
   const [generatedKeyBanner, setGeneratedKeyBanner] = useState<string | null>(null);
   const [storageBusy, setStorageBusy] = useState<'test' | 'save' | 'activate' | 'migrate' | 'keygen' | null>(null);
   const [storageTestResult, setStorageTestResult] = useState<StorageTestResult | null>(null);
@@ -788,10 +788,9 @@ export function SecuritySystemView({
       const res = await apiRequest<{ keyHex: string }>('/api/v1/system/storage/generate-key', {
         method: 'POST',
       });
-      setEncryptionKeyInput(res.keyHex);
       setGeneratedKeyBanner(res.keyHex);
       setFeedback(
-        'Neuer 256-Bit-Schlüssel erzeugt — bitte unbedingt sicher in .env / Docker Secrets sichern!'
+        'Neuer 256-Bit-Schlüssel erzeugt — bitte als STORAGE_ENCRYPTION_KEY in Ihrer .env / Docker-Konfiguration eintragen und Archivium neu starten.'
       );
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Schlüssel konnte nicht erzeugt werden.');
@@ -818,7 +817,6 @@ export function SecuritySystemView({
         prefix: webdavPrefix.trim(),
       },
       webdavPassword: webdavPassword || undefined,
-      encryptionKey: encryptionKeyInput.trim() || undefined,
       verifyBeforeActivate,
     };
   }
@@ -857,7 +855,6 @@ export function SecuritySystemView({
       );
       setS3SecretKey('');
       setWebdavPassword('');
-      setEncryptionKeyInput('');
       const driverLabel =
         res.storage.activeDriver === 's3'
           ? 'S3 / Hetzner / MinIO (AES-256-GCM)'
@@ -2508,7 +2505,7 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
 
             <dl className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-200 dark:border-slate-800 text-xs">
               <div>
-                <dt className="text-slate-500">AES-256-GCM Schlüsselstatus</dt>
+                <dt className="text-slate-500">AES-256-GCM Schlüsselstatus (ENV)</dt>
                 <dd
                   className={`font-medium mt-1 flex items-center gap-1.5 ${
                     storageStatus?.hasEncryptionKey
@@ -2516,17 +2513,21 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
                       : 'text-amber-700 dark:text-amber-400'
                   }`}
                 >
-                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                  {storageStatus?.encryptionKeyFromEnv
-                    ? 'Aktiv über Server-ENV (STORAGE_ENCRYPTION_KEY)'
-                    : storageStatus?.hasEncryptionKey
-                      ? 'Aktiv im Arbeitsspeicher (Laufzeit)'
-                      : 'Noch nicht gesetzt (Pflicht für S3/WebDAV)'}
+                  {storageStatus?.hasEncryptionKey ? (
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  {storageStatus?.hasEncryptionKey
+                    ? 'Gesetzt über Server-ENV (STORAGE_ENCRYPTION_KEY)'
+                    : storageStatus?.encryptionKeyFromEnv
+                      ? 'STORAGE_ENCRYPTION_KEY in ENV ist ungültig'
+                      : 'Fehlt: STORAGE_ENCRYPTION_KEY nicht gesetzt'}
                 </dd>
                 <dd className="text-[11px] text-slate-500 font-mono mt-0.5">
                   {storageStatus?.encryptionKeyFingerprint
                     ? `Fingerabdruck: ${storageStatus.encryptionKeyFingerprint} · HKDF + 96-Bit-IV`
-                    : 'Jede externe Datei erhält eigenen HKDF-Datenschlüssel'}
+                    : 'Für S3/WebDAV zwingend in .env / Docker eintragen'}
                 </dd>
               </div>
               <div>
@@ -2613,85 +2614,73 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
               </div>
             </div>
 
-            {/* AES-256 Master-Schlüssel (Pflicht für S3 & WebDAV) */}
+            {/* AES-256 Master-Schlüssel Status (ausschließlich über Umgebungsvariable) */}
             {storageDriver !== 'local' && (
-              <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                      <KeyRound className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-                      AES-256-GCM Master-Schlüssel (Pflicht für externe Speicher)
-                    </h4>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                      64-stelliger Hex-Schlüssel (256 Bit) oder starke Passphrase (mind. 16 Zeichen).
-                      Wird bei Web-Eingabe nur im Arbeitsspeicher gehalten — für dauerhaften Betrieb
-                      unbedingt als <code className="font-mono">STORAGE_ENCRYPTION_KEY</code> in{' '}
-                      <code className="font-mono">.env</code> / Docker Secrets sichern!
-                    </p>
+              storageStatus?.hasEncryptionKey ? (
+                <div className="p-4 rounded-lg bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    <div>
+                      <h4 className="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
+                        Umgebungsvariable <code className="font-mono">STORAGE_ENCRYPTION_KEY</code> ist aktiv
+                      </h4>
+                      <p className="text-[11px] text-emerald-800/90 dark:text-emerald-300/90 mt-0.5">
+                        Der AES-256-GCM Master-Schlüssel wird direkt aus der Server-Umgebung geladen
+                        und bleibt nach jedem Neustart automatisch erhalten.
+                      </p>
+                    </div>
                   </div>
-                  {!storageEnvLocks?.STORAGE_ENCRYPTION_KEY && (
+                  <span className="text-[11px] font-mono text-emerald-800 dark:text-emerald-300 shrink-0">
+                    Fingerabdruck: {storageStatus.encryptionKeyFingerprint}
+                  </span>
+                </div>
+              ) : (
+                <div className="p-4 rounded-lg bg-amber-50/80 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-800 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <div>
+                        <h4 className="text-xs font-semibold text-amber-950 dark:text-amber-200">
+                          {storageStatus?.encryptionKeyFromEnv
+                            ? 'Umgebungsvariable STORAGE_ENCRYPTION_KEY ist ungültig'
+                            : 'Umgebungsvariable STORAGE_ENCRYPTION_KEY fehlt'}
+                        </h4>
+                        <p className="text-[11px] text-amber-900/90 dark:text-amber-300/90 mt-1 leading-relaxed max-w-2xl">
+                          Der AES-256-Schlüssel wird aus Sicherheitsgründen <strong>nicht</strong> im
+                          Webinterface eingetragen, sondern ausschließlich über die Umgebungsvariable{' '}
+                          <code className="font-mono font-semibold">STORAGE_ENCRYPTION_KEY</code>{' '}
+                          geladen. Bitte ergänzen Sie die Variable (64-stelliger Hex-Schlüssel oder
+                          Passphrase mit mind. 16 Zeichen) in Ihrer{' '}
+                          <code className="font-mono">.env</code> bzw.{' '}
+                          <code className="font-mono">docker-compose.yml</code>, starten Sie
+                          Archivium neu und richten Sie den externen Speicher danach ein.
+                        </p>
+                      </div>
+                    </div>
                     <button
                       type="button"
                       disabled={storageBusy !== null}
                       onClick={() => void handleGenerateEncryptionKey()}
-                      className="px-3 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-300 border border-teal-300 dark:border-teal-800 hover:bg-teal-50 dark:hover:bg-teal-950/40 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                      className="px-3 py-1.5 text-xs font-medium text-amber-950 dark:text-amber-200 bg-white/80 dark:bg-slate-900 border border-amber-300 dark:border-amber-700 hover:bg-amber-100/70 dark:hover:bg-amber-950/60 rounded-lg transition-colors whitespace-nowrap cursor-pointer flex items-center gap-1.5"
                     >
-                      {storageBusy === 'keygen' ? 'Erzeuge…' : '256-Bit-Schlüssel erzeugen'}
+                      <KeyRound className="w-3.5 h-3.5" />
+                      {storageBusy === 'keygen' ? 'Erzeuge…' : '256-Bit-Schlüssel für .env erzeugen'}
                     </button>
+                  </div>
+
+                  {generatedKeyBanner && (
+                    <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800 space-y-1.5">
+                      <p className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                        In Ihre <code className="font-mono">.env</code> / Docker-Konfiguration
+                        übernehmen und zusätzlich extern (z.&nbsp;B. im Passwortmanager) sichern:
+                      </p>
+                      <code className="block text-xs font-mono break-all bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded px-2.5 py-1.5 text-slate-900 dark:text-slate-100 select-all">
+                        STORAGE_ENCRYPTION_KEY={generatedKeyBanner}
+                      </code>
+                    </div>
                   )}
                 </div>
-
-                <div>
-                  <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
-                    <span>
-                      STORAGE_ENCRYPTION_KEY{' '}
-                      {!storageEnvLocks?.STORAGE_ENCRYPTION_KEY && storageStatus?.hasEncryptionKey && (
-                        <span className="text-slate-400">(leer lassen zum Beibehalten)</span>
-                      )}
-                    </span>
-                    {storageEnvLocks?.STORAGE_ENCRYPTION_KEY && (
-                      <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
-                        <Lock className="w-3 h-3" /> ENV · Schreibgeschützt
-                      </span>
-                    )}
-                  </label>
-                  <input
-                    type="password"
-                    autoComplete="new-password"
-                    disabled={Boolean(storageEnvLocks?.STORAGE_ENCRYPTION_KEY)}
-                    readOnly={Boolean(storageEnvLocks?.STORAGE_ENCRYPTION_KEY)}
-                    value={encryptionKeyInput}
-                    onChange={(e) => setEncryptionKeyInput(e.target.value)}
-                    placeholder={
-                      storageEnvLocks?.STORAGE_ENCRYPTION_KEY
-                        ? 'Durch STORAGE_ENCRYPTION_KEY (ENV) gesetzt'
-                        : storageStatus?.hasEncryptionKey
-                          ? '•••••••• (aktiv — leer lassen zum Beibehalten)'
-                          : '64 Hex-Zeichen oder Passphrase (mind. 16 Zeichen)'
-                    }
-                    className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
-                      storageEnvLocks?.STORAGE_ENCRYPTION_KEY
-                        ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
-                        : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700'
-                    }`}
-                  />
-                </div>
-
-                {generatedKeyBanner && (
-                  <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 space-y-1.5">
-                    <p className="text-xs font-semibold text-amber-900 dark:text-amber-200">
-                      Wichtig: Neuen AES-256-Schlüssel jetzt extern sichern!
-                    </p>
-                    <p className="text-[11px] text-amber-800 dark:text-amber-300">
-                      Ohne diesen Schlüssel lassen sich verschlüsselte Dokumente nach einem
-                      Container-Neustart nicht entschlüsseln:
-                    </p>
-                    <code className="block text-xs font-mono break-all bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800 rounded px-2.5 py-1.5 text-slate-900 dark:text-slate-100 select-all">
-                      {generatedKeyBanner}
-                    </code>
-                  </div>
-                )}
-              </div>
+              )
             )}
 
             {/* S3 / Hetzner Object Storage / MinIO Felder */}
@@ -3023,28 +3012,39 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
             <div className="flex flex-wrap items-center gap-3 pt-2">
               <button
                 type="button"
-                disabled={storageBusy !== null}
+                disabled={
+                  storageBusy !== null ||
+                  (storageDriver !== 'local' && !storageStatus?.hasEncryptionKey)
+                }
                 onClick={() => void handleTestStorage()}
-                className="px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                className="px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap cursor-pointer"
               >
                 {storageBusy === 'test' ? 'Prüfe Verbindung & AES-256…' : 'Verbindung & AES-256 testen'}
               </button>
               <button
                 type="submit"
-                disabled={storageBusy !== null}
-                className="px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                disabled={
+                  storageBusy !== null ||
+                  (storageDriver !== 'local' && !storageStatus?.hasEncryptionKey)
+                }
+                className="px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap cursor-pointer"
               >
                 {storageBusy === 'save' ? 'Speichere…' : 'Konfiguration speichern'}
               </button>
               {storageDriver !== 'local' && (
                 <button
                   type="button"
-                  disabled={storageBusy !== null}
+                  disabled={storageBusy !== null || !storageStatus?.hasEncryptionKey}
                   onClick={(e) => void handleSaveStorage(e, true)}
-                  className="px-3.5 py-2 text-xs font-medium text-teal-800 dark:text-teal-300 border border-teal-300 dark:border-teal-800 hover:bg-teal-50 dark:hover:bg-teal-950/40 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  className="px-3.5 py-2 text-xs font-medium text-teal-800 dark:text-teal-300 border border-teal-300 dark:border-teal-800 hover:bg-teal-50 dark:hover:bg-teal-950/40 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                 >
                   {storageBusy === 'activate' ? 'Prüfe & aktiviere…' : 'Prüfen & sofort aktivieren'}
                 </button>
+              )}
+              {storageDriver !== 'local' && !storageStatus?.hasEncryptionKey && (
+                <span className="text-[11px] text-amber-700 dark:text-amber-400">
+                  Zuerst <code className="font-mono">STORAGE_ENCRYPTION_KEY</code> in der Server-Umgebung setzen
+                </span>
               )}
             </div>
 
@@ -3134,15 +3134,21 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
               </span>
             </label>
 
-            <div>
+            <div className="flex flex-wrap items-center gap-3">
               <button
                 type="submit"
-                disabled={storageBusy !== null}
-                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap cursor-pointer"
+                disabled={storageBusy !== null || !storageStatus?.hasEncryptionKey}
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap cursor-pointer"
               >
                 <ArrowLeftRight className="w-3.5 h-3.5" />
                 {storageBusy === 'migrate' ? 'Migration läuft…' : 'Dateimigration jetzt starten'}
               </button>
+              {!storageStatus?.hasEncryptionKey && (
+                <span className="text-[11px] text-amber-700 dark:text-amber-400">
+                  Migration erfordert gesetzte Umgebungsvariable{' '}
+                  <code className="font-mono">STORAGE_ENCRYPTION_KEY</code>
+                </span>
+              )}
             </div>
 
             {storageMigrationReport && (

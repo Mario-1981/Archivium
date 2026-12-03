@@ -618,16 +618,12 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
       key: 'STORAGE_ENCRYPTION_KEY',
       label: 'AES-256 Master-Schlüssel (Externer Dateispeicher)',
       description:
-        '256-Bit-Schlüssel (64 Hex-Zeichen oder Passphrase) für die verpflichtende AES-256-GCM-Verschlüsselung auf S3/MinIO/Hetzner und WebDAV.',
+        'Verpflichtender 256-Bit-Schlüssel (64 Hex-Zeichen oder Passphrase) für AES-256-GCM und anonymisierte Objektnamen auf S3/MinIO/Hetzner und WebDAV. Wird ausschließlich über .env / Docker-Umgebungsvariablen geladen.',
       category: 'secrets',
       inputType: 'server_secret_only',
       value: '',
       isSet: storageStatus.hasEncryptionKey,
-      source: storageStatus.encryptionKeyFromEnv
-        ? 'env'
-        : storageStatus.hasEncryptionKey
-          ? 'system'
-          : 'unset',
+      source: storageStatus.encryptionKeyFromEnv ? 'env' : 'unset',
       lockedByEnv: storageStatus.encryptionKeyFromEnv,
       readOnly: true,
       readOnlyReason: secretOnlyReason,

@@ -104,8 +104,8 @@ const HKDF_INFO = Buffer.from('archivium-storage-aes256gcm-v1', 'utf8');
 const HKDF_KEYNAME_INFO = Buffer.from('archivium-storage-keyname-v1', 'utf8');
 const SCRYPT_DOMAIN_SALT = Buffer.from('archivium-master-key-scrypt-v1', 'utf8');
 
-// Runtime-only secrets (NEVER persisted to disk or DB, NEVER returned to browser)
-let runtimeEncryptionKey = '';
+// Runtime-only connection secrets (NEVER persisted to disk or DB, NEVER returned to browser)
+// Note: STORAGE_ENCRYPTION_KEY is strictly read from process.env.STORAGE_ENCRYPTION_KEY only.
 let runtimeS3SecretKey = '';
 let runtimeWebDavPassword = '';
 
@@ -136,14 +136,6 @@ export function generateStorageEncryptionKeyHex(): string {
   return crypto.randomBytes(32).toString('hex');
 }
 
-export function setRuntimeStorageEncryptionKey(key: string): void {
-  const trimmed = key.trim();
-  if (trimmed) {
-    deriveMasterKey32(trimmed); // validate immediately
-    runtimeEncryptionKey = trimmed;
-  }
-}
-
 export function setRuntimeS3SecretKey(secret: string): void {
   if (secret.length > 0) {
     runtimeS3SecretKey = secret;
@@ -157,19 +149,15 @@ export function setRuntimeWebDavPassword(password: string): void {
 }
 
 export function clearRuntimeStorageSecrets(): void {
-  runtimeEncryptionKey = '';
   runtimeS3SecretKey = '';
   runtimeWebDavPassword = '';
 }
 
-function getEffectiveRawEncryptionKey(overrideKey?: string): string {
-  if (overrideKey && overrideKey.trim().length > 0) {
-    return overrideKey.trim();
-  }
+function getEffectiveRawEncryptionKey(): string {
   if (isEnvSet('STORAGE_ENCRYPTION_KEY')) {
     return process.env.STORAGE_ENCRYPTION_KEY!.trim();
   }
-  return runtimeEncryptionKey;
+  return '';
 }
 
 function getEffectiveS3SecretKey(overrideSecret?: string): string {
@@ -196,7 +184,7 @@ export function deriveMasterKey32(rawKey: string): Buffer {
   const trimmed = rawKey.trim();
   if (!trimmed) {
     throw new Error(
-      'Kein AES-256-Verschlüsselungsschlüssel (STORAGE_ENCRYPTION_KEY) konfiguriert. Externe Speicher dürfen ausschließlich verschlüsselt betrieben werden.'
+      'Die Umgebungsvariable STORAGE_ENCRYPTION_KEY fehlt. Bitte setzen Sie einen AES-256-Schlüssel (64 Hex-Zeichen) in Ihrer .env oder Docker-Konfiguration und starten Sie Archivium neu.'
     );
   }
   // 1. Exact 64-char hex = 32 bytes (256-bit)
@@ -214,14 +202,14 @@ export function deriveMasterKey32(rawKey: string): Buffer {
   // 3. High-entropy passphrase (>= 16 chars) deterministically stretched via scrypt
   if (trimmed.length < 16) {
     throw new Error(
-      'Der AES-256-Schlüssel muss ein 64-stelliger Hex-Schlüssel (256 Bit), ein 32-Byte Base64-Schlüssel oder eine Passphrase mit mindestens 16 Zeichen sein.'
+      'STORAGE_ENCRYPTION_KEY ist ungültig: Der AES-256-Schlüssel muss ein 64-stelliger Hex-Schlüssel (256 Bit), ein 32-Byte Base64-Schlüssel oder eine Passphrase mit mindestens 16 Zeichen sein.'
     );
   }
   return crypto.scryptSync(trimmed, SCRYPT_DOMAIN_SALT, 32, { N: 16384, r: 8, p: 1 });
 }
 
-export function getEncryptionKeyFingerprint(overrideKey?: string): string | null {
-  const raw = getEffectiveRawEncryptionKey(overrideKey);
+export function getEncryptionKeyFingerprint(): string | null {
+  const raw = getEffectiveRawEncryptionKey();
   if (!raw) return null;
   try {
     const key32 = deriveMasterKey32(raw);
@@ -428,7 +416,8 @@ function getLocalStorageStats(): { uploadsCount: number; archivesCount: number; 
 export function getStoragePublicStatus(): StoragePublicStatus {
   const cfg = loadPersistedStorageConfig();
   const envLocks = getStorageEnvLocks();
-  const hasEncryptionKey = Boolean(getEffectiveRawEncryptionKey());
+  const fingerprint = getEncryptionKeyFingerprint();
+  const hasEncryptionKey = Boolean(envLocks.STORAGE_ENCRYPTION_KEY && fingerprint);
   const s3SecretSet = Boolean(getEffectiveS3SecretKey());
   const webdavPasswordSet = Boolean(getEffectiveWebDavPassword());
 
@@ -438,7 +427,7 @@ export function getStoragePublicStatus(): StoragePublicStatus {
     encryptionRequiredForExternal: true,
     hasEncryptionKey,
     encryptionKeyFromEnv: envLocks.STORAGE_ENCRYPTION_KEY,
-    encryptionKeyFingerprint: getEncryptionKeyFingerprint(),
+    encryptionKeyFingerprint: fingerprint,
     s3: cfg.s3,
     s3SecretSet,
     s3SecretFromEnv: envLocks.STORAGE_S3_SECRET_KEY,
@@ -1030,7 +1019,6 @@ export async function testStorageConnection(params: {
   s3SecretKey?: string;
   webdav?: Partial<WebDavStorageConfig>;
   webdavPassword?: string;
-  encryptionKey?: string;
 }): Promise<StorageTestResult> {
   const startedAt = Date.now();
   const persisted = loadPersistedStorageConfig();
@@ -1047,7 +1035,7 @@ export async function testStorageConnection(params: {
     };
   }
 
-  const rawKey = getEffectiveRawEncryptionKey(params.encryptionKey);
+  const rawKey = getEffectiveRawEncryptionKey();
   const masterKey32 = deriveMasterKey32(rawKey);
   const probePayload = Buffer.from(
     `archivium-aes256-probe:${crypto.randomUUID()}:${Date.now()}`,
