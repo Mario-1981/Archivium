@@ -1,0 +1,202 @@
+# Archivium
+
+**Archivium** ist ein selbstgehostetes Dokumentenmanagementsystem (DMS) für Privatpersonen, Teams und Unternehmen — mit integrierter OCR-Texterkennung, durchsuchbaren Archiv-PDFs, Smartphone-Foto-Scanner (PWA), automatischem E-Mail-Import, Kalender-Synchronisation, clientseitig AES-256-verschlüsseltem S3-/WebDAV-Speicher sowie einer optionalen, vollständig API-basierten KI-Pipeline.
+
+![Docker Alpine Multi-Arch](https://img.shields.io/badge/Docker-Alpine%20amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white)
+![Node.js 22](https://img.shields.io/badge/Node.js-22-339933?logo=nodedotjs&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-React%2019%20%2B%20Express-3178C6?logo=typescript&logoColor=white)
+
+---
+
+## Funktionsumfang
+
+### Dokumentenarchiv & OCR
+- **Strukturierte Ablage:** Automatische Archiv-Seriennummern (ASN), Korrespondenten, Dokumenttypen, Schlagwörter, Dokumentdatum und Volltextsuche.
+- **Integrierte OCR-Engine:** Lokale Texterkennung per `tesseract.js` (Sprachpakete frei konfigurierbar, z. B. `deu+eng`) sowie native PDF-Textextraktion.
+- **Durchsuchbare Archiv-PDFs:** Erzeugt PDF-Archivkopien mit eingebettetem OCR-Textlayer (`pdf-lib`).
+- **Smartphone-/Tablet-Scanner (PWA):** Direkte Dokumentenaufnahme per Kamera, automatische Kanten- und Perspektivkorrektur, Scan-Filter sowie optionale Vision-LLM-Verfeinerung.
+
+### Optionale KI-Pipeline (API-only)
+KI-Funktionen bleiben standardmäßig inaktiv, bis ein Endpunkt konfiguriert wird. Unterstützt werden:
+- **OpenAI-kompatible APIs** (OpenAI, LiteLLM, vLLM, kompatible Gateways)
+- **Native Ollama REST API** (`/api/chat` & `/api/embed`)
+- **Kontrolle auf Modellebene:**
+  - Getrennte **Kontextlänge**, **max. Antwortlänge** und **Embedding-Limits** je Anbieter (inkl. `num_ctx` / `num_predict` für Ollama).
+  - Unabhängige **Priorisierung für LLM vs. Embeddings** (z. B. OpenAI für LLM, Ollama lokal für Embeddings — oder durch Leerlassen einzelner Modellfelder eindeutig zuordenbar).
+  - Optionaler **automatischer Ausfall-Fallback** bei Nichterreichbarkeit, Timeout oder HTTP-Fehler, inklusive dynamischer Neukürzung auf das Kontextfenster des Fallback-Anbieters.
+- **Automatisierte Jobs:** KI-gestützte OCR-Prüfung, Kategorisierung (Titel, Korrespondent, Typ, Tags, Zusammenfassung), semantische Vektorsuche und Extraktion von Fristen/Terminen.
+
+### E-Mail-Import & Kalender
+- **IMAP-Postfachabruf:** Automatischer Import eingehender E-Mails und Anhänge mit Deduplizierungs-Ledger und konfigurierbarer Aufbewahrungsfrist (`EMAIL_LEDGER_RETENTION_DAYS`).
+- **KI-Kalender & Sync:** Automatische Terminvorschläge aus Dokumenten (z. B. Kündigungs- oder Zahlungsfristen) mit ICS-Export/Feed und CalDAV-Synchronisation.
+
+### Verschlüsselter externer Objektspeicher (S3 / WebDAV)
+- **Unterstützte Backends:** Lokales Dateisystem (Standard), **S3 / MinIO / Hetzner Object Storage** sowie **WebDAV** (z. B. Nextcloud, Hetzner Storage Box).
+- **AES-256-GCM Client-Side-Verschlüsselung:** Alle Dateien auf externen Speichern werden vor dem Upload clientseitig mit AES-256-GCM (authentifizierte Verschlüsselung) verschlüsselt.
+- **Metadatenfreie Objektbenennung:** Gespeichert wird ausschließlich unter opaken Hashes (`objects/<2hex>/<64hex>.bin`) — weder Dateinamen noch Dateiendungen oder Dateitypen sind auf dem externen Speicher erkennbar.
+- **ENV-only Schlüsselverwaltung:** `STORAGE_ENCRYPTION_KEY` wird ausschließlich als Server-Umgebungsvariable gelesen und niemals in der Datenbank gespeichert oder im Webinterface abgefragt.
+- **Integrierte Speichermigration:** Dokumente lassen sich direkt im Admin-Bereich zwischen lokalem Speicher, S3 und WebDAV migrieren.
+
+### Datenbank, Sicherheit & Benutzerverwaltung
+- **SQLite & MariaDB:** Läuft out-of-the-box mit SQLite (`./data/archivium.db`) oder skalierbar mit MariaDB — inklusive integriertem Konvertierungs- und Migrationswerkzeug zwischen beiden Datenbank-Engines.
+- **Rollen- & Rechteverwaltung (RBAC):** Granulare Berechtigungen, Benutzer- und Gruppenfreigaben auf Dokumentebene.
+- **Moderne Authentifizierung:** Passwort-Login mit sicherer Erst-Einrichtung (First-Run Admin Setup), **2FA (TOTP)**, **Passkeys (WebAuthn)**, **OIDC/SSO** und scoped **API-Keys**.
+- **Systemvariablen-Übersicht:** Alle per Server-ENV vorgegebenen Parameter werden im Webinterface als schreibgeschützt (`ENV`-Lock) markiert.
+
+---
+
+## Schnellstart mit Docker (empfohlen)
+
+Archivium wird als leichtgewichtiges Multi-Stage-Image auf Basis von `node:22-alpine` gebaut, läuft als Non-Root-Benutzer (`node`), nutzt `tini` als Init-Prozess und bringt einen integrierten Healthcheck (`/api/v1/health`) mit.
+
+### 1. Konfiguration anlegen
+
+```bash
+git clone https://github.com/<github-user>/<repo-name>.git
+cd <repo-name>
+cp .env.example .env
+```
+
+Passen Sie `.env` nach Bedarf an (für den lokalen SQLite-Start sind keine zusätzlichen Schlüssel erforderlich).
+
+### 2. Container starten
+
+```bash
+docker compose up -d --build
+```
+
+Archivium ist anschließend unter `http://localhost:3000` erreichbar. Beim ersten Aufruf legen Sie über den Einrichtungsassistenten das initiale Administratorkonto fest (alternativ über `ADMIN_INITIAL_PASSWORD` in `.env`).
+
+### Vorkompilierte Images aus der GitHub Container Registry (GHCR)
+
+Die enthaltene GitHub-Actions-Pipeline (`.github/workflows/docker-image.yml`) baut bei jedem Push auf `main`/`master` sowie bei Versionstags (`v*.*.*`) automatisch Multi-Arch-Images (`linux/amd64` und `linux/arm64`):
+
+```yaml
+services:
+  archivium:
+    image: ghcr.io/<github-user>/<repo-name>:latest
+    container_name: archivium
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    volumes:
+      - archivium_data:/app/data
+
+volumes:
+  archivium_data:
+```
+
+---
+
+## Lokale Entwicklung
+
+Voraussetzungen: **Node.js 22+** (sowie Build-Tools wie `python3`, `make`, `g++` für `better-sqlite3`, falls kein Prebuild vorliegt).
+
+```bash
+# Abhängigkeiten installieren
+npm install
+
+# Beispiel-Konfiguration kopieren
+cp .env.example .env
+
+# Entwicklungsserver (Express + Vite auf Port 3000) starten
+npm run dev
+```
+
+Weitere Skripte:
+
+| Befehl | Beschreibung |
+| --- | --- |
+| `npm run dev` | Startet Backend & Vite-Dev-Server auf Port `3000` |
+| `npm run build` | Baut das Produktions-Frontend (`dist/`) |
+| `npm run start` | Startet den Produktionsserver (`tsx server.ts`) |
+| `npm run lint` | TypeScript-Typprüfung (`tsc --noEmit`) |
+
+---
+
+## Konfiguration & Umgebungsvariablen
+
+Alle Einstellungen sind in `.env.example` dokumentiert. Variablen, die über die Server-Umgebung gesetzt sind, haben stets Vorrang vor Werten in der Datenbank und werden im Admin-Bereich als schreibgeschützt gekennzeichnet.
+
+### Basis & Datenbank
+
+| Variable | Standard | Beschreibung |
+| --- | --- | --- |
+| `PORT` | `3000` | HTTP-Port des Servers |
+| `APP_URL` | `""` | Öffentliche URL (für OIDC-/SSO-Callbacks) |
+| `DB_DRIVER` | `sqlite` | Datenbank-Engine: `sqlite` oder `mariadb` |
+| `SQLITE_PATH` | `./data/archivium.db` | Pfad zur SQLite-Datenbankdatei |
+| `MARIADB_HOST`, `MARIADB_PORT`, `MARIADB_USER`, `MARIADB_PASSWORD`, `MARIADB_DATABASE`, `MARIADB_SSL` | — | Zugangsdaten bei `DB_DRIVER="mariadb"` |
+| `OCR_LANGUAGE` | `deu+eng` | Tesseract-Sprachpakete (z. B. `deu`, `deu+eng`) |
+
+### KI-Anbieter, Kontextlimits & Modell-Priorität
+
+| Variable | Standard | Beschreibung |
+| --- | --- | --- |
+| `OPENAI_API_BASE_URL` / `OPENAI_API_KEY` | `""` | Basis-URL & Bearer-Key für OpenAI-kompatible APIs |
+| `OPENAI_LLM_MODEL` / `OPENAI_EMBEDDING_MODEL` | `gpt-4o-mini` / `text-embedding-3-small` | Modellnamen (leer lassen = Aufgabe auf diesem Anbieter deaktivieren) |
+| `OPENAI_CONTEXT_MAX_TOKENS` / `OPENAI_MAX_OUTPUT_TOKENS` / `OPENAI_EMBEDDING_MAX_TOKENS` | `32768` / `4096` / `8192` | Token-Limits für OpenAI-kompatible Anfragen |
+| `OLLAMA_API_BASE_URL` / `OLLAMA_API_KEY` | `""` | Basis-URL für Ollama (API-Key optional bei Reverse-Proxy) |
+| `OLLAMA_LLM_MODEL` / `OLLAMA_EMBEDDING_MODEL` | `llama3.2` / `nomic-embed-text` | Installierte Ollama-Modelle (leer lassen = Aufgabe deaktivieren) |
+| `OLLAMA_CONTEXT_MAX_TOKENS` / `OLLAMA_MAX_OUTPUT_TOKENS` / `OLLAMA_EMBEDDING_MAX_TOKENS` | `8192` / `2048` / `2048` | Token-Limits für Ollama (`num_ctx`, `num_predict`, Embedding) |
+| `AI_PREFER_LLM_PROVIDER` | `auto` | LLM-Priorität: `auto`, `openai-compatible` oder `ollama` |
+| `AI_PREFER_EMBEDDING_PROVIDER` | `auto` | Embedding-Priorität: `auto`, `ollama` oder `openai-compatible` |
+| `AI_FALLBACK_ON_ERROR` | `false` | `true` aktiviert automatisches Failover je Modelltyp bei Ausfall/Fehler |
+| `AI_TRUNCATE_STRATEGY` | `head_tail` | Kürzung langer Dokumente: `head_tail` (Anfang + Ende) oder `head` |
+
+### Externer Speicher (S3 / Hetzner Object Storage / WebDAV)
+
+| Variable | Standard | Beschreibung |
+| --- | --- | --- |
+| `STORAGE_DRIVER` | `local` | Speicher-Backend: `local`, `s3` oder `webdav` |
+| `STORAGE_ENCRYPTION_KEY` | `""` | **Pflicht für `s3`/`webdav`**: 64-stelliger Hex-Key (32 Byte) oder Passphrase für AES-256-GCM |
+| `STORAGE_ALLOW_PRIVATE_ENDPOINTS` | `false` | Nur auf `true` setzen für lokale LAN-/Docker-Endpunkte (MinIO, Nextcloud) |
+| `STORAGE_S3_ENDPOINT`, `STORAGE_S3_REGION`, `STORAGE_S3_BUCKET`, `STORAGE_S3_PREFIX`, `STORAGE_S3_ACCESS_KEY`, `STORAGE_S3_SECRET_KEY`, `STORAGE_S3_FORCE_PATH_STYLE` | `fsn1`, `archivium`, `true` | S3-/MinIO-/Hetzner-Object-Storage-Konfiguration (z. B. `https://fsn1.your-objectstorage.com`) |
+| `STORAGE_WEBDAV_URL`, `STORAGE_WEBDAV_USERNAME`, `STORAGE_WEBDAV_PASSWORD`, `STORAGE_WEBDAV_PREFIX` | `archivium` | WebDAV-Konfiguration (Nextcloud, Hetzner Storage Box) |
+
+### Sicherheit, E-Mail & Kalender
+
+| Variable | Standard | Beschreibung |
+| --- | --- | --- |
+| `ADMIN_INITIAL_PASSWORD` | `""` | Optionales initiales Admin-Passwort (sonst Erst-Setup im Browser) |
+| `SSO_CLIENT_SECRET` | `""` | OIDC Client Secret für konfigurierte SSO-Anbieter |
+| `CALDAV_USERNAME` / `CALDAV_PASSWORD` | `""` | Zugangsdaten für externe CalDAV-Synchronisation |
+| `IMAP_PASSWORD` | `""` | Globaler Fallback für automatischen IMAP-E-Mail-Abruf |
+| `EMAIL_LEDGER_RETENTION_DAYS` | `0` | Aufbewahrung des E-Mail-Deduplizierungs-Ledgers (`0` = unbegrenzt, sonst `7`–`36500` Tage) |
+
+---
+
+## Verschlüsselter Speicher, Backup & Wiederherstellung
+
+### Verschlüsselungsschlüssel erzeugen
+
+Vor der Aktivierung von S3 oder WebDAV muss `STORAGE_ENCRYPTION_KEY` in der `.env` bzw. den Container-Secrets hinterlegt werden:
+
+```bash
+openssl rand -hex 32
+```
+
+> **Wichtig:** Bewahren Sie `STORAGE_ENCRYPTION_KEY` sicher im Backup/Passwortmanager auf. Ohne diesen Schlüssel können extern gespeicherte Dokumente nicht wieder entschlüsselt werden.
+
+### Vollständiges Backup & Disaster Recovery
+
+Für eine vollständige Wiederherstellung sichern Sie:
+1. **Konfiguration & Secrets:** `.env` (insbesondere `STORAGE_ENCRYPTION_KEY`) und `docker-compose.yml`
+2. **Datenbank:** SQLite-Datei (`/app/data/archivium.db`) bzw. MariaDB-Dump
+3. **Dokumentenspeicher:** Lokales `/app/data`-Volume oder die verschlüsselten Dateien im S3-Bucket / WebDAV-Verzeichnis
+
+**Besonderheiten bei externen Speichern:**
+- **Zero-Knowledge-Backup:** Ein externes Backup-Programm (z. B. `rclone`, `restic`, `borg`) kann den S3-Bucket oder WebDAV-Ordner (sogar mit Read-Only-Zugangsdaten) 1:1 sichern, **ohne** den `STORAGE_ENCRYPTION_KEY` zu kennen.
+- **Speicher-Portabilität (S3 ↔ WebDAV):** Da beide Backends identisch verschlüsselte Dateien unter demselben Objektpfad (`<prefix>/objects/<2hex>/<64hex>.bin`) ablegen, lässt sich ein S3-Backup direkt in ein WebDAV-Verzeichnis (oder umgekehrt) zurückspielen und mit derselben Datenbank und demselben `STORAGE_ENCRYPTION_KEY` nahtlos weiterverwenden.
+
+---
+
+## Tech-Stack
+
+- **Frontend:** React 19, TypeScript, Tailwind CSS v4, Vite 8, `vite-plugin-pwa`, Lucide Icons
+- **Backend:** Node.js 22, Express, `tsx`, Zod-Validierung
+- **Datenbank:** `better-sqlite3` (SQLite) & `mysql2` (MariaDB)
+- **Dokumente & Ingestion:** `tesseract.js`, `pdf-parse`, `pdf-lib`, `imapflow`, `mailparser`
+- **Container:** Multi-Stage `node:22-alpine` mit `tini`, Non-Root `node`-User & GHCR-Workflow
