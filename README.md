@@ -15,6 +15,7 @@
 - **Strukturierte Ablage:** Automatische Archiv-Seriennummern (ASN), Korrespondenten, Dokumenttypen, Schlagwörter, Dokumentdatum und Volltextsuche.
 - **Integrierte OCR-Engine:** Lokale Texterkennung per `tesseract.js` (Sprachpakete frei konfigurierbar, z. B. `deu+eng`) sowie native PDF-Textextraktion.
 - **Durchsuchbare Archiv-PDFs:** Erzeugt PDF-Archivkopien mit eingebettetem OCR-Textlayer (`pdf-lib`).
+- **Passwortgeschützte PDFs:** Einmalige Passworteingabe beim Upload oder nachträglich in den Dokumentdetails sowie persönliche, AES-256-GCM-verschlüsselte Passwortlisten (max. 10 Passwörter pro Benutzer für eigene Dokumente inkl. E-Mail-Import) — der PDF-Passwortschutz wird beim Entsperren dauerhaft entfernt und das Dokument direkt indiziert.
 - **Smartphone-/Tablet-Scanner (PWA):** Direkte Dokumentenaufnahme per Kamera, automatische Kanten- und Perspektivkorrektur, Scan-Filter sowie optionale Vision-LLM-Verfeinerung.
 
 ### Optionale KI-Pipeline (API-only)
@@ -166,6 +167,7 @@ Alle Einstellungen sind in `.env.example` dokumentiert. Variablen, die über die
 | `CALDAV_USERNAME` / `CALDAV_PASSWORD` | `""` | Zugangsdaten für externe CalDAV-Synchronisation |
 | `IMAP_PASSWORD` | `""` | Globaler Fallback für automatischen IMAP-E-Mail-Abruf |
 | `EMAIL_LEDGER_RETENTION_DAYS` | `0` | Aufbewahrung des E-Mail-Deduplizierungs-Ledgers (`0` = unbegrenzt, sonst `7`–`36500` Tage) |
+| `PDF_PASSWORD_ENCRYPTION_KEY` | `""` | Optionaler 256-Bit-Schlüssel für persönliche PDF-Passwortlisten (fällt ohne Angabe kryptografisch getrennt auf `STORAGE_ENCRYPTION_KEY` zurück) |
 
 ---
 
@@ -199,7 +201,7 @@ Für eine vollständige Wiederherstellung sichern Sie:
 - **Frontend:** React 19, TypeScript, Tailwind CSS v4, Vite 8, `vite-plugin-pwa`, Lucide Icons
 - **Backend:** Node.js 22, Express, `tsx`, Zod-Validierung
 - **Datenbank:** `better-sqlite3` (SQLite) & `mysql2` (MariaDB)
-- **Dokumente & Ingestion:** `tesseract.js`, `pdf-parse`, `pdf-lib`, `imapflow`, `mailparser`
+- **Dokumente & Ingestion:** `tesseract.js`, `pdf-parse`, `pdf-lib`, `@neslinesli93/qpdf-wasm`, `imapflow`, `mailparser`
 - **Container:** Multi-Stage `node:22-alpine` mit `tini`, Non-Root `node`-User & GHCR-Workflow
 
 ---

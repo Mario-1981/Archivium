@@ -114,6 +114,7 @@ const SERVER_SECRET_ONLY_KEYS = new Set([
   'STORAGE_ENCRYPTION_KEY',
   'STORAGE_S3_SECRET_KEY',
   'STORAGE_WEBDAV_PASSWORD',
+  'PDF_PASSWORD_ENCRYPTION_KEY',
 ]);
 
 export function resolveEffectiveAppSetting(
@@ -183,6 +184,7 @@ export function getAllEnvLocks(): Record<string, boolean> {
     OLLAMA_API_KEY: isEnvVarSet('OLLAMA_API_KEY'),
     SSO_CLIENT_SECRET: isEnvVarSet('SSO_CLIENT_SECRET'),
     ADMIN_INITIAL_PASSWORD: isEnvVarSet('ADMIN_INITIAL_PASSWORD'),
+    PDF_PASSWORD_ENCRYPTION_KEY: isEnvVarSet('PDF_PASSWORD_ENCRYPTION_KEY'),
   };
 }
 
@@ -802,6 +804,21 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
           ? 'system'
           : 'unset',
       lockedByEnv: storageStatus.webdavPasswordFromEnv,
+      readOnly: true,
+      readOnlyReason: secretOnlyReason,
+      defaultValue: '',
+    },
+    {
+      key: 'PDF_PASSWORD_ENCRYPTION_KEY',
+      label: 'AES-256 Schlüssel (Benutzer-PDF-Passwortlisten)',
+      description:
+        'Optionaler 256-Bit-Schlüssel (64 Hex-Zeichen oder Passphrase) zur verschlüsselten Speicherung der persönlichen PDF-Passwortlisten (max. 10 pro Nutzer). Fällt ohne Angabe automatisch kryptografisch getrennt auf STORAGE_ENCRYPTION_KEY zurück.',
+      category: 'secrets',
+      inputType: 'server_secret_only',
+      value: '',
+      isSet: isEnvVarSet('PDF_PASSWORD_ENCRYPTION_KEY'),
+      source: isEnvVarSet('PDF_PASSWORD_ENCRYPTION_KEY') ? 'env' : 'unset',
+      lockedByEnv: isEnvVarSet('PDF_PASSWORD_ENCRYPTION_KEY'),
       readOnly: true,
       readOnlyReason: secretOnlyReason,
       defaultValue: '',

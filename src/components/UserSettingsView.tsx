@@ -3,6 +3,9 @@ import {
   AlertCircle,
   Check,
   Copy,
+  Eye,
+  EyeOff,
+  FileLock2,
   Fingerprint,
   KeyRound,
   Lock,
@@ -20,6 +23,8 @@ import {
   type ApiKeyRecord,
   type AuthUser,
   type PasskeyRecord,
+  type UserPdfPasswordListResponse,
+  type UserPdfPasswordRecord,
 } from '../types';
 
 interface UserSettingsViewProps {
@@ -43,7 +48,7 @@ function bufferToBase64Url(buf: ArrayBuffer): string {
   return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-type AccountTab = 'profile' | '2fa' | 'passkeys' | 'apikeys';
+type AccountTab = 'profile' | '2fa' | 'passkeys' | 'apikeys' | 'pdf_passwords';
 
 export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) {
   const [tab, setTab] = useState<AccountTab>('profile');
@@ -91,6 +96,17 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
   const [copiedSnippet, setCopiedSnippet] = useState<'multipart' | 'json' | null>(null);
   const [confirmDeleteKeyId, setConfirmDeleteKeyId] = useState<number | null>(null);
 
+  // Per-user PDF password list state (max 10)
+  const [pdfPasswords, setPdfPasswords] = useState<UserPdfPasswordRecord[]>([]);
+  const [pdfMaxCount, setPdfMaxCount] = useState<number>(10);
+  const [pdfKeyPersistent, setPdfKeyPersistent] = useState<boolean>(true);
+  const [pdfKeySource, setPdfKeySource] = useState<'pdf_env' | 'storage_env' | 'ephemeral'>('pdf_env');
+  const [newPdfLabel, setNewPdfLabel] = useState('');
+  const [newPdfPassword, setNewPdfPassword] = useState('');
+  const [showNewPdfPassword, setShowNewPdfPassword] = useState(false);
+  const [savingPdfPassword, setSavingPdfPassword] = useState(false);
+  const [deletingPdfId, setDeletingPdfId] = useState<number | null>(null);
+
   const canUploadViaApi =
     user.permissions.includes('documents.write') ||
     user.permissions.includes('documents.manage_all');
@@ -106,12 +122,17 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
 
   const loadPersonalSecurity = useCallback(async () => {
     try {
-      const [pkRes, akRes] = await Promise.all([
+      const [pkRes, akRes, pdfRes] = await Promise.all([
         apiRequest<{ passkeys: PasskeyRecord[] }>('/api/v1/auth/passkeys'),
         apiRequest<{ apiKeys: ApiKeyRecord[] }>('/api/v1/auth/api-keys'),
+        apiRequest<UserPdfPasswordListResponse>('/api/v1/auth/pdf-passwords'),
       ]);
       setPasskeys(pkRes.passkeys);
       setApiKeys(akRes.apiKeys);
+      setPdfPasswords(pdfRes.passwords);
+      setPdfMaxCount(pdfRes.maxCount || 10);
+      setPdfKeyPersistent(pdfRes.keyPersistent);
+      setPdfKeySource(pdfRes.keySource);
     } catch {
       // ignore transient load error
     }
@@ -401,6 +422,58 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
     }
   }
 
+  async function handleAddPdfPassword(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    if (!newPdfPassword) {
+      setError('Bitte geben Sie ein PDF-Passwort ein.');
+      return;
+    }
+    setSavingPdfPassword(true);
+    try {
+      const res = await apiRequest<UserPdfPasswordListResponse>('/api/v1/auth/pdf-passwords', {
+        method: 'POST',
+        body: JSON.stringify({
+          label: newPdfLabel.trim(),
+          password: newPdfPassword,
+        }),
+      });
+      setPdfPasswords(res.passwords);
+      setPdfMaxCount(res.maxCount || 10);
+      setPdfKeyPersistent(res.keyPersistent);
+      setPdfKeySource(res.keySource);
+      setNewPdfLabel('');
+      setNewPdfPassword('');
+      setShowNewPdfPassword(false);
+      setFeedback(
+        'PDF-Passwort verschlüsselt gespeichert. Eigene passwortgeschützte PDFs werden ab sofort automatisch damit entsperrt.'
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'PDF-Passwort konnte nicht gespeichert werden.');
+    } finally {
+      setSavingPdfPassword(false);
+    }
+  }
+
+  async function handleDeletePdfPassword(id: number) {
+    setError(null);
+    setFeedback(null);
+    setDeletingPdfId(id);
+    try {
+      const res = await apiRequest<UserPdfPasswordListResponse>(`/api/v1/auth/pdf-passwords/${id}`, {
+        method: 'DELETE',
+      });
+      setPdfPasswords(res.passwords);
+      setPdfMaxCount(res.maxCount || 10);
+      setFeedback('PDF-Passwort aus Ihrer persönlichen Liste entfernt.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Eintrag konnte nicht entfernt werden.');
+    } finally {
+      setDeletingPdfId(null);
+    }
+  }
+
   return (
     <div className="space-y-6 max-w-5xl">
       <div>
@@ -408,7 +481,7 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
           Benutzereinstellungen
         </h2>
         <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-          Verwalten Sie Ihr persönliches Profil, Ihr Passwort, Zwei-Faktor-Authentifizierung, Passkeys sowie persönliche API-Keys.
+          Verwalten Sie Ihr persönliches Profil, Ihr Passwort, Zwei-Faktor-Authentifizierung, Passkeys, persönliche API-Keys sowie Ihre PDF-Passwortliste.
         </p>
       </div>
 
@@ -420,6 +493,7 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
             ['2fa', '2FA (Authenticator)', ShieldCheck],
             ['passkeys', 'Passkeys', Fingerprint],
             ['apikeys', 'API-Keys', KeyRound],
+            ['pdf_passwords', `PDF-Passwörter (${pdfPasswords.length}/${pdfMaxCount})`, FileLock2],
           ] as const
         ).map(([key, label, Icon]) => (
           <button
@@ -1181,8 +1255,173 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
                 , <code className="font-mono">documentDate</code> (JJJJ-MM-TT),{' '}
                 <code className="font-mono">correspondentId</code>,{' '}
                 <code className="font-mono">documentTypeId</code>,{' '}
-                <code className="font-mono">tagIds</code>, <code className="font-mono">runAi</code> (max.
-                25 MB; OCR &amp; KI-Pipeline starten automatisch).
+                <code className="font-mono">tagIds</code>, <code className="font-mono">pdfPassword</code>{' '}
+                (optional, einmalig), <code className="font-mono">runAi</code> (max. 25 MB; OCR &amp;
+                KI-Pipeline starten automatisch).
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: Personal PDF Password List (max 10 per user) */}
+      {tab === 'pdf_passwords' && (
+        <div className="space-y-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <FileLock2 className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                  Persönliche PDF-Passwortliste
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-2xl leading-relaxed">
+                  Hinterlegen Sie bis zu <strong>{pdfMaxCount}</strong> wiederkehrende PDF-Passwörter (z. B. für Gehaltsabrechnungen, Kontoauszüge oder Versicherungsbelege). Beim Hochladen oder E-Mail-Import Ihrer <strong>eigenen Dokumente</strong> testet Archivium diese Liste automatisch, entfernt den Passwortschutz dauerhaft und startet OCR sowie die Indizierung.
+                </p>
+              </div>
+              <div className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-xs tabular-nums text-slate-800 dark:text-slate-200 shrink-0">
+                {pdfPasswords.length} / {pdfMaxCount} belegt
+              </div>
+            </div>
+
+            {!pdfKeyPersistent && (
+              <div className="p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                <strong>Hinweis zur Schlüssel-Persistenz:</strong> Derzeit ist weder{' '}
+                <code className="font-mono">PDF_PASSWORD_ENCRYPTION_KEY</code> noch{' '}
+                <code className="font-mono">STORAGE_ENCRYPTION_KEY</code> als Server-Umgebungsvariable gesetzt. Einträge werden mit einem temporären Sitzungsschlüssel verschlüsselt und sind nach einem Server-Neustart nicht mehr lesbar. Bitte lassen Sie den Administrator eine der Variablen in <code className="font-mono">.env</code> hinterlegen.
+              </div>
+            )}
+
+            <form
+              onSubmit={handleAddPdfPassword}
+              className="grid grid-cols-1 sm:grid-cols-12 gap-3 pt-1 text-xs items-end"
+            >
+              <div className="sm:col-span-4 space-y-1">
+                <label className="block font-medium text-slate-700 dark:text-slate-300">
+                  Bezeichnung (optional)
+                </label>
+                <input
+                  type="text"
+                  value={newPdfLabel}
+                  onChange={(e) => setNewPdfLabel(e.target.value)}
+                  maxLength={80}
+                  disabled={pdfPasswords.length >= pdfMaxCount || savingPdfPassword}
+                  placeholder="z. B. Gehaltsabrechnung, Hausbank"
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                />
+              </div>
+
+              <div className="sm:col-span-5 space-y-1">
+                <label className="block font-medium text-slate-700 dark:text-slate-300">
+                  PDF-Passwort
+                </label>
+                <div className="relative">
+                  <input
+                    type={showNewPdfPassword ? 'text' : 'password'}
+                    value={newPdfPassword}
+                    onChange={(e) => setNewPdfPassword(e.target.value)}
+                    autoComplete="new-password"
+                    maxLength={256}
+                    disabled={pdfPasswords.length >= pdfMaxCount || savingPdfPassword}
+                    placeholder="Passwort zum automatischen Entsperren"
+                    className="w-full pl-3 pr-9 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPdfPassword((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                    aria-label={showNewPdfPassword ? 'Passwort verbergen' : 'Passwort anzeigen'}
+                  >
+                    {showNewPdfPassword ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="sm:col-span-3">
+                <button
+                  type="submit"
+                  disabled={
+                    pdfPasswords.length >= pdfMaxCount || savingPdfPassword || !newPdfPassword
+                  }
+                  className="w-full px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {savingPdfPassword ? 'Speichert…' : 'Hinzufügen'}
+                </button>
+              </div>
+            </form>
+
+            {pdfPasswords.length >= pdfMaxCount && (
+              <p className="text-xs text-amber-700 dark:text-amber-400">
+                Das Maximum von {pdfMaxCount} gespeicherten PDF-Passwörtern ist erreicht. Entfernen Sie einen vorhandenen Eintrag, um ein neues Passwort zu hinterlegen.
+              </p>
+            )}
+
+            <div className="border-t border-slate-200 dark:border-slate-800 pt-4">
+              {pdfPasswords.length === 0 ? (
+                <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Noch keine PDF-Passwörter hinterlegt. Sie können passwortgeschützte PDFs jederzeit auch einmalig beim Upload oder in den Dokumentdetails entsperren.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                  {pdfPasswords.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-slate-900"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <span className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {entry.label || 'Ohne Bezeichnung'}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-400">••••••••</span>
+                          {entry.decryption_unavailable && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-medium bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 rounded">
+                              Schlüssel geändert — bitte neu anlegen
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Angelegt: {formatDateTimeDe(entry.created_at)} · Verwendet:{' '}
+                          <span className="font-mono tabular-nums">{entry.use_count}×</span>
+                          {entry.last_used_at
+                            ? ` · Zuletzt: ${formatDateTimeDe(entry.last_used_at)}`
+                            : ''}
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={deletingPdfId === entry.id}
+                        onClick={() => void handleDeletePdfPassword(entry.id)}
+                        className="px-2.5 py-1.5 text-xs font-medium text-red-700 dark:text-red-400 border border-red-200 dark:border-red-900/60 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 rounded-md transition-colors flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Entfernen
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1">
+              <p>
+                <strong>Datenschutz &amp; Geltungsbereich:</strong> Alle Passwörter werden mit AES-256-GCM verschlüsselt gespeichert, niemals im Klartext zurückgegeben und ausschließlich für Ihre eigenen Dokumente (Upload, E-Mail-Postfach &amp; Dokumentdetails) verwendet.
+              </p>
+              <p>
+                Schlüsselquelle:{' '}
+                <span className="font-mono text-slate-700 dark:text-slate-300">
+                  {pdfKeySource === 'pdf_env'
+                    ? 'PDF_PASSWORD_ENCRYPTION_KEY (ENV)'
+                    : pdfKeySource === 'storage_env'
+                      ? 'STORAGE_ENCRYPTION_KEY (ENV, abgeleitet)'
+                      : 'Temporärer Laufzeitschlüssel'}
+                </span>
               </p>
             </div>
           </div>

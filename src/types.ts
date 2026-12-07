@@ -105,7 +105,7 @@ export interface DocumentRecord {
   document_date: string | null;
   ocr_raw_text: string;
   ocr_verified_text: string;
-  ocr_status: 'pending' | 'extracted' | 'ai_verified' | 'needs_review';
+  ocr_status: 'pending' | 'extracted' | 'ai_verified' | 'needs_review' | 'password_required';
   ocr_verification_notes: string;
   ocr_confidence: number;
   ai_summary: string;
@@ -285,6 +285,22 @@ export interface ApiKeyRecord {
   expires_at: string | null;
   last_used_at: string | null;
   created_at: string;
+}
+
+export interface UserPdfPasswordRecord {
+  id: number;
+  label: string;
+  created_at: string;
+  last_used_at: string | null;
+  use_count: number;
+  decryption_unavailable: boolean;
+}
+
+export interface UserPdfPasswordListResponse {
+  passwords: UserPdfPasswordRecord[];
+  maxCount: number;
+  keyPersistent: boolean;
+  keySource: 'pdf_env' | 'storage_env' | 'ephemeral';
 }
 
 export interface SsoProviderRecord {

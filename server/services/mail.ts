@@ -8,6 +8,7 @@ import { simpleParser, type ParsedMail } from 'mailparser';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import type { DbAdapter } from '../db/adapter.ts';
 import { generateSearchableArchivePdf } from './archivePdf.ts';
+import { isPdfBuffer, processIncomingPdfBuffer } from './pdfProtection.ts';
 import { storeDocumentFile } from './storage.ts';
 import { resolveEffectiveAppSetting } from './systemVars.ts';
 import { enqueueDocumentPipeline } from './worker.ts';
@@ -886,44 +887,86 @@ export async function ingestMailItemAsDocuments(
   const correspondentId = await ensureCorrespondentFromSender(db, fromName, fromAddress);
 
   if (validAttachments.length > 0) {
+    let lockedPdfCount = 0;
+    let unlockedPdfCount = 0;
+
     for (const att of validAttachments) {
-      const checksum = crypto.createHash('sha256').update(att.buffer).digest('hex').slice(0, 16);
-      const existingDup = await db.get<{ id: number }>(
+      const rawChecksum = crypto.createHash('sha256').update(att.buffer).digest('hex').slice(0, 16);
+      const existingRawDup = await db.get<{ id: number }>(
         'SELECT id FROM documents WHERE owner_id = ? AND checksum = ?',
-        [account.owner_id, checksum]
+        [account.owner_id, rawChecksum]
       );
-      if (existingDup) {
+      if (existingRawDup) {
         duplicateCount += 1;
         continue;
       }
 
+      let finalBuffer = att.buffer;
+      let ocrStatus: 'pending' | 'password_required' = 'pending';
+      let pdfUnlockNote = '';
+
+      if (isPdfBuffer(att.buffer, att.mimeType, att.originalFilename)) {
+        const pdfResult = await processIncomingPdfBuffer(db, att.buffer, {
+          autoTryUserId: account.owner_id,
+        });
+        if (pdfResult.status === 'unlocked') {
+          finalBuffer = pdfResult.buffer;
+          unlockedPdfCount += 1;
+          if (pdfResult.method === 'password_list') {
+            pdfUnlockNote = pdfResult.matchedLabel
+              ? ` · PDF-Passwortschutz automatisch über persönliche Passwortliste („${pdfResult.matchedLabel}“) entfernt`
+              : ' · PDF-Passwortschutz automatisch über persönliche Passwortliste entfernt';
+          } else {
+            pdfUnlockNote = ' · PDF-Eigentümerbeschränkungen automatisch entfernt';
+          }
+        } else if (pdfResult.status === 'password_required') {
+          ocrStatus = 'password_required';
+          lockedPdfCount += 1;
+          pdfUnlockNote =
+            ' · PDF ist passwortgeschützt (kein Treffer in Ihrer Passwortliste) — bitte in den Dokumentdetails entsperren';
+        }
+      }
+
+      const checksum = crypto.createHash('sha256').update(finalBuffer).digest('hex').slice(0, 16);
+      if (checksum !== rawChecksum) {
+        const existingDecryptedDup = await db.get<{ id: number }>(
+          'SELECT id FROM documents WHERE owner_id = ? AND checksum = ?',
+          [account.owner_id, checksum]
+        );
+        if (existingDecryptedDup) {
+          duplicateCount += 1;
+          continue;
+        }
+      }
+
       const asn = await generateNextAsn(db);
-      const storedFilename = await writeBufferSafelyToUploads(att.buffer, att.extension);
+      const storedFilename = await writeBufferSafelyToUploads(finalBuffer, att.extension);
       const fileBaseTitle = path.parse(att.originalFilename).name;
       const docTitle =
         validAttachments.length === 1 && subject.length > 0
           ? `${subject} — ${fileBaseTitle}`.slice(0, 220)
           : `${fileBaseTitle} (${subject})`.slice(0, 220);
 
-      const noteLine = `Importiert aus E-Mail-Postfach "${account.name}" · Von: ${fromDisplay} · Betreff: ${subject}`;
+      const noteLine = `Importiert aus E-Mail-Postfach "${account.name}" · Von: ${fromDisplay} · Betreff: ${subject}${pdfUnlockNote}`;
       const inserted = await db.run(
         `INSERT INTO documents (
           archive_serial_number, title, original_filename, stored_filename, mime_type,
           file_size, checksum, owner_id, correspondent_id, document_date,
           ocr_raw_text, ocr_status, ocr_verification_notes, ocr_confidence
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 0)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
         [
           asn,
           docTitle,
           att.originalFilename,
           storedFilename,
           att.mimeType,
-          att.buffer.length,
+          finalBuffer.length,
           checksum,
           account.owner_id,
           correspondentId,
           mailDate,
           '',
+          ocrStatus,
           noteLine,
         ]
       );
@@ -947,10 +990,12 @@ export async function ingestMailItemAsDocuments(
         });
       }
 
-      await enqueueDocumentPipeline(db, docId, {
-        hasFile: true,
-        runAi: Boolean(account.run_ai_pipeline),
-      });
+      if (ocrStatus !== 'password_required') {
+        await enqueueDocumentPipeline(db, docId, {
+          hasFile: true,
+          runAi: Boolean(account.run_ai_pipeline),
+        });
+      }
       createdDocIds.push(docId);
     }
 
@@ -962,11 +1007,17 @@ export async function ingestMailItemAsDocuments(
       };
     }
 
+    const summaryExtras: string[] = [];
+    if (unlockedPdfCount > 0) summaryExtras.push(`${unlockedPdfCount} PDF automatisch entsperrt`);
+    if (lockedPdfCount > 0) summaryExtras.push(`${lockedPdfCount} PDF wartet auf Passwort`);
+
     return {
       createdDocIds,
       duplicateCount,
       skippedReason: null,
-      importSummary: `${createdDocIds.length} Anhang-Dokument(e) importiert & Benutzer zugewiesen`,
+      importSummary: `${createdDocIds.length} Anhang-Dokument(e) importiert & Benutzer zugewiesen${
+        summaryExtras.length > 0 ? ` (${summaryExtras.join(', ')})` : ''
+      }`,
     };
   }
 

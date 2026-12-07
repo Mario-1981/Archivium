@@ -36,6 +36,7 @@ export interface DatabaseConversionReport {
 // Ordered topologically for referential integrity across SQLite and MariaDB
 const MIGRATION_TABLES = [
   'users',
+  'user_pdf_passwords',
   'user_groups',
   'user_group_members',
   'sso_providers',

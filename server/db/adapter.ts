@@ -304,6 +304,18 @@ CREATE TABLE IF NOT EXISTS api_keys (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS user_pdf_passwords (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  label TEXT NOT NULL DEFAULT '',
+  password_enc TEXT NOT NULL,
+  password_fingerprint TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  last_used_at TEXT,
+  use_count INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(user_id, password_fingerprint)
+);
+
 CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -318,6 +330,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON async_jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_email_accounts_owner ON email_accounts(owner_id);
 CREATE INDEX IF NOT EXISTS idx_email_import_logs_account ON email_import_logs(account_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_pdf_passwords_user ON user_pdf_passwords(user_id);
 `;
 
 export function getMariaDbSchemaSql(): string {
@@ -636,6 +649,20 @@ CREATE TABLE IF NOT EXISTS api_keys (
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_ak_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
   INDEX idx_ak_user (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS user_pdf_passwords (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  user_id BIGINT NOT NULL,
+  label VARCHAR(120) NOT NULL DEFAULT '',
+  password_enc TEXT NOT NULL,
+  password_fingerprint VARCHAR(128) NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_used_at VARCHAR(64) NULL,
+  use_count INT NOT NULL DEFAULT 0,
+  UNIQUE KEY uq_upp_user_fp (user_id, password_fingerprint),
+  CONSTRAINT fk_upp_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  INDEX idx_upp_user (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -1293,6 +1320,22 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_epm_account_uid ON email_processed_messages(account_id, last_uid_key);
       CREATE INDEX IF NOT EXISTS idx_epm_account_legacy_uid ON email_processed_messages(account_id, legacy_uid_key);
     `);
+
+    // 11. Ensure user_pdf_passwords exists for per-user encrypted PDF unlock password lists (max 10/user)
+    await adapter.exec(`
+      CREATE TABLE IF NOT EXISTS user_pdf_passwords (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        label TEXT NOT NULL DEFAULT '',
+        password_enc TEXT NOT NULL,
+        password_fingerprint TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        last_used_at TEXT,
+        use_count INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(user_id, password_fingerprint)
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_pdf_passwords_user ON user_pdf_passwords(user_id);
+    `);
     return;
   }
 
@@ -1469,6 +1512,22 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
       CONSTRAINT fk_epm_owner FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
       INDEX idx_epm_account_uid (account_id, last_uid_key),
       INDEX idx_epm_account_legacy_uid (account_id, legacy_uid_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
+  await adapter.exec(`
+    CREATE TABLE IF NOT EXISTS user_pdf_passwords (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      user_id BIGINT NOT NULL,
+      label VARCHAR(120) NOT NULL DEFAULT '',
+      password_enc TEXT NOT NULL,
+      password_fingerprint VARCHAR(128) NOT NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_used_at VARCHAR(64) NULL,
+      use_count INT NOT NULL DEFAULT 0,
+      UNIQUE KEY uq_upp_user_fp (user_id, password_fingerprint),
+      CONSTRAINT fk_upp_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+      INDEX idx_upp_user (user_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
 }

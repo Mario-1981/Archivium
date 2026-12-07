@@ -25,6 +25,16 @@ import {
   removeArchivePdfFile,
 } from './server/services/archivePdf.ts';
 import {
+  addUserPdfPassword,
+  decryptPdfBufferWithPassword,
+  deleteUserPdfPassword,
+  inspectPdfProtection,
+  isPdfBuffer,
+  listUserPdfPasswords,
+  processIncomingPdfBuffer,
+  tryDecryptPdfWithUserPasswordList,
+} from './server/services/pdfProtection.ts';
+import {
   deleteDocumentFile,
   deriveMasterKey32,
   generateStorageEncryptionKeyHex,
@@ -1081,6 +1091,69 @@ async function startServer(): Promise<void> {
   );
 
   // =========================================================================
+  // Per-User PDF Password List (encrypted at rest, max 10 per user)
+  // =========================================================================
+
+  app.get(
+    '/api/v1/auth/pdf-passwords',
+    requireAuth,
+    requireInteractiveSession,
+    async (req: AuthedRequest, res) => {
+      const payload = await listUserPdfPasswords(db, req.user!.id);
+      res.json(payload);
+    }
+  );
+
+  app.post(
+    '/api/v1/auth/pdf-passwords',
+    requireAuth,
+    requireInteractiveSession,
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        label: z.string().max(80).optional().default(''),
+        password: z.string().min(1).max(256),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Bitte ein gültiges PDF-Passwort (1–256 Zeichen) angeben.' });
+        return;
+      }
+      try {
+        const item = await addUserPdfPassword(db, req.user!.id, {
+          label: parsed.data.label,
+          password: parsed.data.password,
+        });
+        const list = await listUserPdfPasswords(db, req.user!.id);
+        res.status(201).json({ item, ...list });
+      } catch (err: unknown) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'PDF-Passwort konnte nicht gespeichert werden.',
+        });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/v1/auth/pdf-passwords/:id',
+    requireAuth,
+    requireInteractiveSession,
+    async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Ungültige PDF-Passwort-ID.' });
+        return;
+      }
+      const deleted = await deleteUserPdfPassword(db, req.user!.id, id);
+      if (!deleted) {
+        res.status(404).json({ error: 'PDF-Passwort-Eintrag nicht gefunden.' });
+        return;
+      }
+      const list = await listUserPdfPasswords(db, req.user!.id);
+      res.json({ ok: true, ...list });
+    }
+  );
+
+  // =========================================================================
   // 2FA (TOTP) Management
   // =========================================================================
 
@@ -1455,7 +1528,10 @@ async function startServer(): Promise<void> {
       clauses.push('d.correspondent_id = ?');
       params.push(correspondentId);
     }
-    if (ocrStatus && ['pending', 'extracted', 'ai_verified', 'needs_review'].includes(ocrStatus)) {
+    if (
+      ocrStatus &&
+      ['pending', 'extracted', 'ai_verified', 'needs_review', 'password_required'].includes(ocrStatus)
+    ) {
       clauses.push('d.ocr_status = ?');
       params.push(ocrStatus);
     }
@@ -1526,6 +1602,10 @@ async function startServer(): Promise<void> {
       const documentDateRaw = typeof body.documentDate === 'string' ? body.documentDate.trim() : '';
       const documentDate = /^\d{4}-\d{2}-\d{2}$/.test(documentDateRaw) ? documentDateRaw : null;
       const runAi = body.runAi !== 'false' && body.runAi !== false;
+      const oneTimePdfPassword =
+        typeof body.pdfPassword === 'string' && body.pdfPassword.length > 0
+          ? body.pdfPassword.slice(0, 256)
+          : null;
 
       if (!uploadedFile && !fileBase64Raw && !textContent) {
         res.status(400).json({
@@ -1535,36 +1615,43 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      // Determine owner BEFORE PDF decryption so a user's personal password list
+      // is ONLY auto-attempted for their own documents (never across users).
+      let finalOwnerId = req.user!.id;
+      const rawOwnerId = body.ownerId !== undefined && body.ownerId !== '' ? Number(body.ownerId) : null;
+      if (
+        rawOwnerId !== null &&
+        Number.isInteger(rawOwnerId) &&
+        rawOwnerId > 0 &&
+        (hasPermission(req.user!, 'documents.assign') ||
+          hasPermission(req.user!, 'documents.manage_all'))
+      ) {
+        const ownerRow = await db.get<{ id: number }>('SELECT id FROM users WHERE id = ?', [
+          rawOwnerId,
+        ]);
+        if (ownerRow) {
+          finalOwnerId = ownerRow.id;
+        }
+      }
+
       const asn = await generateNextAsn(db);
       let originalFilename = `${titleInput || asn}.txt`;
       let storedFilename: string | null = null;
       let mimeType = 'text/plain';
       let fileSize = Buffer.byteLength(textContent, 'utf8');
       let checksum = '';
+      let fileBufferToStore: Buffer | null = null;
+      let safeExt = '.bin';
 
       if (uploadedFile) {
         originalFilename = path.basename(uploadedFile.originalname || `${asn}.bin`).slice(0, 240);
         const ext = path.extname(originalFilename).toLowerCase();
-        const safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.bin';
-        storedFilename = `${crypto.randomUUID()}${safeExt}`;
+        safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.bin';
         mimeType =
           uploadedFile.mimetype && uploadedFile.mimetype !== 'application/octet-stream'
             ? uploadedFile.mimetype
             : inferMimeFromFilename(originalFilename, 'application/octet-stream');
-        const buf = uploadedFile.buffer;
-        fileSize = buf.length;
-        checksum = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
-        try {
-          await storeDocumentFile('uploads', storedFilename, buf);
-        } catch (err: unknown) {
-          res.status(502).json({
-            error:
-              err instanceof Error
-                ? `Datei konnte nicht im konfigurierten Speicher abgelegt werden: ${err.message}`
-                : 'Datei konnte nicht im konfigurierten Speicher abgelegt werden.',
-          });
-          return;
-        }
+        fileBufferToStore = uploadedFile.buffer;
       } else if (fileBase64Raw) {
         // Strip optional data URI prefix (e.g. data:application/pdf;base64,...)
         const dataUriMatch = /^data:([^;]+);base64,(.+)$/i.exec(fileBase64Raw);
@@ -1589,10 +1676,63 @@ async function startServer(): Promise<void> {
             ? path.basename(body.filename.trim()).slice(0, 240)
             : `${titleInput || asn}.pdf`;
         const ext = path.extname(requestedName).toLowerCase();
-        const safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.bin';
+        safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.bin';
+        originalFilename = requestedName;
+        const requestedMime =
+          typeof body.mimeType === 'string' && body.mimeType.trim()
+            ? body.mimeType.trim().toLowerCase()
+            : dataUriMatch?.[1]?.toLowerCase() || '';
+        mimeType = requestedMime || inferMimeFromFilename(originalFilename, 'application/octet-stream');
+        fileBufferToStore = buf;
+      } else {
+        checksum = crypto.createHash('sha256').update(textContent).digest('hex').slice(0, 16);
+      }
+
+      let pdfPasswordRequired = false;
+      let pdfUnlockedBy: 'one_time' | 'password_list' | 'owner_stripped' | null = null;
+      let initialVerificationNotes = '';
+
+      if (fileBufferToStore && isPdfBuffer(fileBufferToStore, mimeType, originalFilename)) {
+        const pdfResult = await processIncomingPdfBuffer(db, fileBufferToStore, {
+          oneTimePassword: oneTimePdfPassword,
+          autoTryUserId: finalOwnerId === req.user!.id ? req.user!.id : null,
+        });
+
+        if (pdfResult.status === 'invalid_password') {
+          res.status(422).json({
+            error:
+              'Das eingegebene PDF-Passwort ist ungültig. Bitte prüfen Sie das Passwort oder laden Sie die Datei ohne Passwort hoch, um sie später zu entsperren.',
+            code: 'PDF_INVALID_PASSWORD',
+          });
+          return;
+        }
+
+        if (pdfResult.status === 'unlocked') {
+          fileBufferToStore = pdfResult.buffer;
+          pdfUnlockedBy = pdfResult.method;
+          if (pdfResult.method === 'one_time') {
+            initialVerificationNotes =
+              'PDF-Passwortschutz beim Upload einmalig entfernt (Passwort wurde nicht gespeichert).';
+          } else if (pdfResult.method === 'password_list') {
+            initialVerificationNotes = pdfResult.matchedLabel
+              ? `PDF-Passwortschutz automatisch über persönliche Passwortliste („${pdfResult.matchedLabel}“) entfernt.`
+              : 'PDF-Passwortschutz automatisch über persönliche Passwortliste entfernt.';
+          } else {
+            initialVerificationNotes = 'PDF-Eigentümerbeschränkungen beim Upload automatisch entfernt.';
+          }
+        } else if (pdfResult.status === 'password_required') {
+          pdfPasswordRequired = true;
+          initialVerificationNotes =
+            'Dieses PDF ist passwortgeschützt. Öffnen Sie das Dokument, um das Passwort einmalig einzugeben oder Ihre persönliche Passwortliste anzuwenden.';
+        }
+      }
+
+      if (fileBufferToStore) {
         storedFilename = `${crypto.randomUUID()}${safeExt}`;
+        fileSize = fileBufferToStore.length;
+        checksum = crypto.createHash('sha256').update(fileBufferToStore).digest('hex').slice(0, 16);
         try {
-          await storeDocumentFile('uploads', storedFilename, buf);
+          await storeDocumentFile('uploads', storedFilename, fileBufferToStore);
         } catch (err: unknown) {
           res.status(502).json({
             error:
@@ -1602,39 +1742,9 @@ async function startServer(): Promise<void> {
           });
           return;
         }
-
-        originalFilename = requestedName;
-        const requestedMime =
-          typeof body.mimeType === 'string' && body.mimeType.trim()
-            ? body.mimeType.trim().toLowerCase()
-            : dataUriMatch?.[1]?.toLowerCase() || '';
-        mimeType = requestedMime || inferMimeFromFilename(originalFilename, 'application/octet-stream');
-        fileSize = buf.length;
-        checksum = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
-      } else {
-        checksum = crypto.createHash('sha256').update(textContent).digest('hex').slice(0, 16);
       }
 
       const title = titleInput || path.parse(originalFilename).name || asn;
-
-      // Owner defaults strictly to the authenticated user (works identically for session & personal API keys).
-      // Only users with documents.assign or documents.manage_all may assign to another existing user.
-      let finalOwnerId = req.user!.id;
-      const rawOwnerId = body.ownerId !== undefined && body.ownerId !== '' ? Number(body.ownerId) : null;
-      if (
-        rawOwnerId !== null &&
-        Number.isInteger(rawOwnerId) &&
-        rawOwnerId > 0 &&
-        (hasPermission(req.user!, 'documents.assign') ||
-          hasPermission(req.user!, 'documents.manage_all'))
-      ) {
-        const ownerRow = await db.get<{ id: number }>('SELECT id FROM users WHERE id = ?', [
-          rawOwnerId,
-        ]);
-        if (ownerRow) {
-          finalOwnerId = ownerRow.id;
-        }
-      }
 
       // Optional taxonomy references (validated against existing DB records)
       let correspondentId: number | null = null;
@@ -1680,12 +1790,17 @@ async function startServer(): Promise<void> {
       }
 
       const hasStoredFile = Boolean(storedFilename);
+      const initialOcrStatus = pdfPasswordRequired
+        ? 'password_required'
+        : hasStoredFile
+          ? 'pending'
+          : 'extracted';
       const inserted = await db.run(
         `INSERT INTO documents (
           archive_serial_number, title, original_filename, stored_filename, mime_type,
           file_size, checksum, owner_id, correspondent_id, document_type_id, document_date,
-          ocr_raw_text, ocr_status, ocr_confidence
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ocr_raw_text, ocr_status, ocr_verification_notes, ocr_confidence
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           asn,
           title,
@@ -1699,7 +1814,8 @@ async function startServer(): Promise<void> {
           documentTypeId,
           documentDate,
           textContent,
-          hasStoredFile ? 'pending' : 'extracted',
+          initialOcrStatus,
+          initialVerificationNotes,
           hasStoredFile ? 0 : 100,
         ]
       );
@@ -1719,16 +1835,23 @@ async function startServer(): Promise<void> {
         }
       }
 
-      const jobIds = await enqueueDocumentPipeline(db, docId, {
-        hasFile: hasStoredFile,
-        runAi,
-      });
+      const jobIds = pdfPasswordRequired
+        ? []
+        : await enqueueDocumentPipeline(db, docId, {
+            hasFile: hasStoredFile,
+            runAi,
+          });
 
       const docRow = await db.get<Record<string, unknown>>('SELECT * FROM documents WHERE id = ?', [
         docId,
       ]);
       const [enriched] = docRow ? await enrichDocuments(db, [docRow], req.user!) : [];
-      res.status(201).json({ document: enriched, queuedJobs: jobIds });
+      res.status(201).json({
+        document: enriched,
+        queuedJobs: jobIds,
+        pdfPasswordRequired,
+        pdfUnlockedBy,
+      });
     } catch (err) {
       console.error('Upload error:', err);
       res.status(500).json({ error: 'Dokument konnte nicht gespeichert werden.' });
@@ -1822,6 +1945,187 @@ async function startServer(): Promise<void> {
     res.json({ document, jobs, events });
   });
 
+  app.post('/api/v1/documents/:id/unlock-pdf', requireAuth, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Ungültige Dokument-ID.' });
+      return;
+    }
+    if (!(await canAccessDocument(db, req.user!, id, 'write'))) {
+      res.status(403).json({ error: 'Keine Schreibberechtigung für dieses Dokument.' });
+      return;
+    }
+
+    const schema = z.object({
+      password: z.string().min(1).max(256).optional(),
+      usePasswordList: z.boolean().optional().default(false),
+      runAi: z.boolean().optional().default(true),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Ungültige Anfrage zum Entsperren des PDFs.' });
+      return;
+    }
+
+    const current = await db.get<Record<string, unknown>>('SELECT * FROM documents WHERE id = ?', [id]);
+    if (!current) {
+      res.status(404).json({ error: 'Dokument nicht gefunden.' });
+      return;
+    }
+
+    const oldStoredFilename = current.stored_filename ? String(current.stored_filename) : null;
+    const oldArchiveFilename = current.archive_filename ? String(current.archive_filename) : null;
+    if (!oldStoredFilename) {
+      res.status(400).json({ error: 'Dieses Dokument besitzt keine gespeicherte PDF-Datei.' });
+      return;
+    }
+
+    const fileBuf = await readDocumentFile('uploads', oldStoredFilename);
+    if (!fileBuf) {
+      res.status(404).json({ error: 'Originaldatei wurde im Speicher nicht gefunden.' });
+      return;
+    }
+
+    if (
+      !isPdfBuffer(
+        fileBuf,
+        String(current.mime_type || ''),
+        String(current.original_filename || '')
+      )
+    ) {
+      res.status(400).json({ error: 'Diese Funktion steht nur für PDF-Dokumente zur Verfügung.' });
+      return;
+    }
+
+    const inspection = await inspectPdfProtection(fileBuf);
+    let decryptedBuffer: Buffer | null = null;
+    let unlockedMethod: 'one_time' | 'password_list' | 'owner_stripped' | 'already_plain' = 'one_time';
+    let matchedLabel = '';
+
+    if (inspection === 'plain') {
+      unlockedMethod = 'already_plain';
+      decryptedBuffer = fileBuf;
+    } else if (inspection === 'owner_restricted') {
+      const stripped = await decryptPdfBufferWithPassword(fileBuf, '');
+      if (!stripped.ok) {
+        res.status(422).json({ error: 'PDF-Schutz konnte nicht entfernt werden.' });
+        return;
+      }
+      unlockedMethod = 'owner_stripped';
+      decryptedBuffer = stripped.decryptedBuffer;
+    } else if (inspection === 'password_required') {
+      if (parsed.data.password) {
+        const unlocked = await decryptPdfBufferWithPassword(fileBuf, parsed.data.password);
+        if (!unlocked.ok) {
+          res.status(422).json({ error: 'Das eingegebene PDF-Passwort ist ungültig.' });
+          return;
+        }
+        unlockedMethod = 'one_time';
+        decryptedBuffer = unlocked.decryptedBuffer;
+      } else if (parsed.data.usePasswordList) {
+        if (Number(current.owner_id) !== req.user!.id) {
+          res.status(403).json({
+            error:
+              'Die persönliche PDF-Passwortliste kann nur auf eigene Dokumente angewendet werden. Für fremde Dokumente bitte das Passwort einmalig eingeben.',
+          });
+          return;
+        }
+        const listAttempt = await tryDecryptPdfWithUserPasswordList(db, req.user!.id, fileBuf);
+        if (!listAttempt.ok) {
+          res.status(422).json({
+            error:
+              listAttempt.triedCount === 0
+                ? 'Ihre persönliche PDF-Passwortliste enthält noch keine Einträge. Bitte hinterlegen Sie Passwörter in den Benutzereinstellungen oder geben Sie das Passwort einmalig ein.'
+                : 'Keines der hinterlegten Passwörter aus Ihrer persönlichen Passwortliste passt zu diesem PDF.',
+          });
+          return;
+        }
+        unlockedMethod = 'password_list';
+        matchedLabel = listAttempt.matchedLabel;
+        decryptedBuffer = listAttempt.decryptedBuffer;
+      } else {
+        res.status(400).json({
+          error: 'Bitte ein einmaliges PDF-Passwort angeben oder die eigene Passwortliste verwenden.',
+        });
+        return;
+      }
+    } else {
+      res.status(422).json({ error: 'Die PDF-Datei scheint beschädigt oder nicht lesbar zu sein.' });
+      return;
+    }
+
+    const note =
+      unlockedMethod === 'one_time'
+        ? 'PDF-Passwortschutz einmalig entfernt (Passwort nicht gespeichert) — Neuindizierung gestartet.'
+        : unlockedMethod === 'password_list'
+          ? matchedLabel
+            ? `PDF-Passwortschutz über persönliche Passwortliste („${matchedLabel}“) entfernt — Neuindizierung gestartet.`
+            : 'PDF-Passwortschutz über persönliche Passwortliste entfernt — Neuindizierung gestartet.'
+          : unlockedMethod === 'owner_stripped'
+            ? 'PDF-Eigentümerbeschränkungen entfernt — Neuindizierung gestartet.'
+            : 'PDF war nicht passwortgeschützt — Indizierung gestartet.';
+
+    let nextStoredFilename = oldStoredFilename;
+    if (unlockedMethod !== 'already_plain' && decryptedBuffer) {
+      nextStoredFilename = `${crypto.randomUUID()}.pdf`;
+      try {
+        await storeDocumentFile('uploads', nextStoredFilename, decryptedBuffer);
+      } catch (err: unknown) {
+        res.status(502).json({
+          error:
+            err instanceof Error
+              ? `Entschlüsselte Datei konnte nicht gespeichert werden: ${err.message}`
+              : 'Entschlüsselte Datei konnte nicht gespeichert werden.',
+        });
+        return;
+      }
+    }
+
+    const finalBuf = decryptedBuffer || fileBuf;
+    const newChecksum = crypto.createHash('sha256').update(finalBuf).digest('hex').slice(0, 16);
+
+    await db.run(
+      `UPDATE documents
+       SET stored_filename = ?,
+           archive_filename = NULL,
+           archive_size = 0,
+           file_size = ?,
+           checksum = ?,
+           ocr_status = 'pending',
+           ocr_confidence = 0,
+           ocr_verification_notes = ?,
+           updated_at = datetime('now')
+       WHERE id = ?`,
+      [nextStoredFilename, finalBuf.length, newChecksum, note, id]
+    );
+
+    if (nextStoredFilename !== oldStoredFilename) {
+      await deleteDocumentFile('uploads', oldStoredFilename).catch(() => {});
+    }
+    if (oldArchiveFilename) {
+      await removeArchivePdfFile(oldArchiveFilename).catch(() => {});
+    }
+
+    const jobIds = await enqueueDocumentPipeline(db, id, {
+      hasFile: true,
+      runAi: parsed.data.runAi,
+    });
+
+    const updatedRow = await db.get<Record<string, unknown>>('SELECT * FROM documents WHERE id = ?', [id]);
+    const [enriched] = updatedRow ? await enrichDocuments(db, [updatedRow], req.user!) : [];
+    const jobs = await db.query(
+      'SELECT * FROM async_jobs WHERE document_id = ? ORDER BY id DESC LIMIT 15',
+      [id]
+    );
+    res.json({
+      document: enriched,
+      jobs,
+      queuedJobs: jobIds,
+      unlockedMethod,
+      matchedLabel: matchedLabel || null,
+    });
+  });
+
   app.patch('/api/v1/documents/:id', requireAuth, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id)) {
@@ -1840,7 +2144,9 @@ async function startServer(): Promise<void> {
       documentDate: z.string().nullable().optional(),
       ownerId: z.number().int().nullable().optional(),
       ocrVerifiedText: z.string().optional(),
-      ocrStatus: z.enum(['pending', 'extracted', 'ai_verified', 'needs_review']).optional(),
+      ocrStatus: z
+        .enum(['pending', 'extracted', 'ai_verified', 'needs_review', 'password_required'])
+        .optional(),
       aiSummary: z.string().optional(),
       tagIds: z.array(z.number().int()).optional(),
     });

@@ -6,8 +6,10 @@ import {
   Cpu,
   Download,
   Eye,
+  EyeOff,
   FileSearch,
   FileText,
+  KeyRound,
   Lock,
   Maximize2,
   Minimize2,
@@ -17,6 +19,7 @@ import {
   Save,
   SlidersHorizontal,
   Trash2,
+  Unlock,
   X,
   ZoomIn,
   ZoomOut,
@@ -71,6 +74,10 @@ const OCR_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
   extracted: { label: 'OCR erfasst', cls: 'text-amber-700 dark:text-amber-400' },
   ai_verified: { label: 'KI-geprüft', cls: 'text-emerald-700 dark:text-emerald-400' },
   needs_review: { label: 'Prüfung erforderlich', cls: 'text-red-700 dark:text-red-400' },
+  password_required: {
+    label: 'Passwort erforderlich',
+    cls: 'text-amber-700 dark:text-amber-400 font-medium',
+  },
 };
 
 function buildArchiveDownloadName(originalFilename: string, asn: string): string {
@@ -103,6 +110,11 @@ export function DocumentDetailModal({
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // PDF password unlock state
+  const [unlockPassword, setUnlockPassword] = useState('');
+  const [showUnlockPassword, setShowUnlockPassword] = useState(false);
+  const [unlockingMode, setUnlockingMode] = useState<'one_time' | 'password_list' | null>(null);
 
   // Document preview & download state
   const [previewVariant, setPreviewVariant] = useState<'original' | 'archive'>('original');
@@ -377,6 +389,48 @@ export function DocumentDetailModal({
       );
     } finally {
       setRebuildingArchive(false);
+    }
+  }
+
+  async function handleUnlockPdf(mode: 'one_time' | 'password_list') {
+    if (!doc) return;
+    if (mode === 'one_time' && !unlockPassword) {
+      setError('Bitte geben Sie das PDF-Passwort ein.');
+      return;
+    }
+    setUnlockingMode(mode);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{
+        document: DocumentRecord;
+        jobs: AsyncJobRecord[];
+        unlockedMethod: string;
+        matchedLabel: string | null;
+      }>(`/api/v1/documents/${doc.id}/unlock-pdf`, {
+        method: 'POST',
+        body: JSON.stringify(
+          mode === 'one_time'
+            ? { password: unlockPassword, runAi: aiEnabled }
+            : { usePasswordList: true, runAi: aiEnabled }
+        ),
+      });
+      setUnlockPassword('');
+      setShowUnlockPassword(false);
+      setDoc(res.document);
+      setJobs(res.jobs);
+      setFeedback(
+        res.unlockedMethod === 'password_list'
+          ? res.matchedLabel
+            ? `PDF-Passwortschutz über Passwortliste („${res.matchedLabel}“) dauerhaft entfernt — OCR & Indizierung gestartet.`
+            : 'PDF-Passwortschutz über Ihre Passwortliste dauerhaft entfernt — OCR & Indizierung gestartet.'
+          : 'PDF-Passwortschutz einmalig entfernt (Passwort nicht gespeichert) — OCR & Indizierung gestartet.'
+      );
+      onUpdated();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'PDF konnte nicht entsperrt werden.');
+    } finally {
+      setUnlockingMode(null);
     }
   }
 
@@ -664,6 +718,86 @@ export function DocumentDetailModal({
             <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-sm text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
               <Check className="w-4 h-4 shrink-0" />
               {feedback}
+            </div>
+          )}
+
+          {doc && doc.ocr_status === 'password_required' && (
+            <div className="p-4 sm:p-5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-lg bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 shrink-0">
+                  <Lock className="w-4 h-4" />
+                </div>
+                <div className="space-y-1 min-w-0">
+                  <h3 className="text-sm font-semibold text-amber-950 dark:text-amber-100">
+                    Passwortgeschütztes PDF entsperren
+                  </h3>
+                  <p className="text-xs leading-relaxed text-amber-900/90 dark:text-amber-200/90">
+                    Dieses PDF ist durch ein Passwort geschützt und noch nicht indiziert. Nach dem Entsperren entfernt Archivium den PDF-Passwortschutz dauerhaft, speichert die ungeschützte Datei im Archiv und startet automatisch OCR{aiEnabled ? ' sowie die KI-Indizierung' : ''}.
+                  </p>
+                </div>
+              </div>
+
+              {effectiveCanWrite ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleUnlockPdf('one_time');
+                  }}
+                  className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
+                >
+                  <div className="relative flex-1 min-w-0">
+                    <input
+                      type={showUnlockPassword ? 'text' : 'password'}
+                      value={unlockPassword}
+                      onChange={(e) => setUnlockPassword(e.target.value)}
+                      autoComplete="new-password"
+                      maxLength={256}
+                      placeholder="Einmaliges PDF-Passwort eingeben (wird nicht gespeichert)…"
+                      className="w-full pl-3.5 pr-9 py-2 text-xs bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 rounded-lg text-slate-900 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowUnlockPassword((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      aria-label={showUnlockPassword ? 'Passwort verbergen' : 'Passwort anzeigen'}
+                    >
+                      {showUnlockPassword ? (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={unlockingMode !== null || !unlockPassword}
+                    className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Unlock className="w-3.5 h-3.5" />
+                    {unlockingMode === 'one_time'
+                      ? 'Wird entsperrt…'
+                      : 'Entsperren & indizieren'}
+                  </button>
+                  {doc.access?.isOwner && (
+                    <button
+                      type="button"
+                      disabled={unlockingMode !== null}
+                      onClick={() => void handleUnlockPdf('password_list')}
+                      className="px-3.5 py-2 text-xs font-medium text-amber-950 dark:text-amber-100 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 disabled:opacity-50 rounded-lg transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                      title="Alle hinterlegten Einträge aus Ihrer persönlichen PDF-Passwortliste testen"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      {unlockingMode === 'password_list'
+                        ? 'Prüft Liste…'
+                        : 'Passwortliste testen'}
+                    </button>
+                  )}
+                </form>
+              ) : (
+                <p className="text-xs text-amber-900/80 dark:text-amber-300/80">
+                  Sie haben nur Leserechte für dieses Dokument. Zum Entfernen des PDF-Passwortschutzes sind Schreibrechte erforderlich.
+                </p>
+              )}
             </div>
           )}
 

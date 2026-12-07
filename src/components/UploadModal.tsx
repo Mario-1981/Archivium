@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronUp, FileText, FileUp, Plus, ScanLine, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Eye, EyeOff, FileText, FileUp, Lock, Plus, ScanLine, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { COLOR_SWATCHES } from './TaxonomyManagerModal';
 import { DocumentScannerModal } from './DocumentScannerModal';
@@ -42,6 +42,15 @@ export function UploadModal({
   const [textContent, setTextContent] = useState('');
   const [ownerId, setOwnerId] = useState<number>(currentUserId);
   const [runAi, setRunAi] = useState(aiEnabled);
+  const [pdfPassword, setPdfPassword] = useState('');
+  const [showPdfPassword, setShowPdfPassword] = useState(false);
+
+  const isPdfSelected =
+    mode === 'file' &&
+    Boolean(
+      file &&
+        (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'))
+    );
 
   // Manual metadata assignment (works with or without AI)
   const [showManualMeta, setShowManualMeta] = useState(!aiEnabled);
@@ -117,6 +126,9 @@ export function UploadModal({
       if (selectedTagIds.length > 0) form.append('tagIds', JSON.stringify(selectedTagIds));
       if (mode === 'file' && file) {
         form.append('file', file);
+        if (isPdfSelected && pdfPassword.length > 0) {
+          form.append('pdfPassword', pdfPassword);
+        }
       } else {
         form.append('textContent', textContent.trim());
       }
@@ -247,6 +259,37 @@ export function UploadModal({
                   Zugeschnittener Scan übernommen ({scanPageCount}{' '}
                   {scanPageCount === 1 ? 'Seite' : 'Seiten'}).
                 </p>
+              )}
+
+              {isPdfSelected && (
+                <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2">
+                  <label className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+                    <Lock className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400 shrink-0" />
+                    PDF-Passwort (optional, einmalig)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showPdfPassword ? 'text' : 'password'}
+                      value={pdfPassword}
+                      onChange={(e) => setPdfPassword(e.target.value)}
+                      autoComplete="new-password"
+                      maxLength={256}
+                      placeholder="Nur bei passwortgeschütztem PDF eingeben…"
+                      className="w-full pl-3 pr-9 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPdfPassword((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      aria-label={showPdfPassword ? 'Passwort verbergen' : 'Passwort anzeigen'}
+                    >
+                      {showPdfPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                    Einmalig eingegebene Passwörter entfernen den PDF-Schutz dauerhaft und werden nicht gespeichert. Ohne Eingabe prüft Archivium bei eigenen Dokumenten automatisch Ihre persönliche PDF-Passwortliste.
+                  </p>
+                </div>
               )}
             </div>
           ) : (

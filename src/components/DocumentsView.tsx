@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronRight, Eye, FileUp, Search, SlidersHorizontal, Tags } from 'lucide-react';
+import { ChevronRight, Eye, FileUp, Lock, Search, SlidersHorizontal, Tags } from 'lucide-react';
 import { formatBytes, formatDateDe } from '../lib/api';
 import type { DocumentRecord, TagItem, TaxonomyItem, TaxonomyKind } from '../types';
 
@@ -20,6 +20,7 @@ const OCR_LABEL: Record<string, { text: string; cls: string }> = {
   extracted: { text: 'OCR erfasst', cls: 'text-amber-700 dark:text-amber-400' },
   pending: { text: 'In Verarbeitung', cls: 'text-slate-500 dark:text-slate-400' },
   needs_review: { text: 'Prüfung offen', cls: 'text-red-700 dark:text-red-400' },
+  password_required: { text: 'Passwort nötig', cls: 'text-amber-700 dark:text-amber-400 font-medium' },
 };
 
 export function DocumentsView({
@@ -70,7 +71,8 @@ export function DocumentsView({
     const verified = documents.filter((d) => d.ocr_status === 'ai_verified').length;
     const categorized = documents.filter((d) => d.ai_categorized === 1 || d.document_type_id).length;
     const embedded = documents.filter((d) => d.has_embedding).length;
-    return { total, verified, categorized, embedded };
+    const locked = documents.filter((d) => d.ocr_status === 'password_required').length;
+    return { total, verified, categorized, embedded, locked };
   }, [documents]);
 
   return (
@@ -149,7 +151,10 @@ export function DocumentsView({
                 ['ai_verified', 'KI-geprüft'],
                 ['extracted', 'OCR erfasst'],
                 ['pending', 'Offen'],
-              ] as const
+                ...(stats.locked > 0 || statusFilter === 'password_required'
+                  ? ([['password_required', `Passwort nötig (${stats.locked})`]] as const)
+                  : []),
+              ] as ReadonlyArray<readonly [string, string]>
             ).map(([val, label]) => (
               <button
                 key={val}
@@ -158,7 +163,9 @@ export function DocumentsView({
                 className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                   statusFilter === val
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    : val === 'password_required'
+                      ? 'text-amber-700 dark:text-amber-400 hover:text-amber-900 dark:hover:text-amber-300'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
                 {label}
@@ -224,6 +231,27 @@ export function DocumentsView({
           </div>
         </div>
       </div>
+
+      {stats.locked > 0 && statusFilter !== 'password_required' && (
+        <div className="px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+          <div className="flex items-center gap-2">
+            <Lock className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+            <span>
+              <strong>
+                {stats.locked} {stats.locked === 1 ? 'passwortgeschütztes PDF wartet' : 'passwortgeschützte PDFs warten'}
+              </strong>{' '}
+              auf Entsperrung, damit der Passwortschutz entfernt und das Dokument indiziert werden kann.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStatusFilter('password_required')}
+            className="px-3 py-1.5 text-xs font-medium text-amber-900 dark:text-amber-100 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 hover:bg-amber-100/60 dark:hover:bg-amber-900/40 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+          >
+            Gesperrte PDFs anzeigen
+          </button>
+        </div>
+      )}
 
       {/* High-Density Archival Data Grid (Desktop/iPad) + Touch List (iPhone/Android) */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">

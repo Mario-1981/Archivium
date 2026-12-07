@@ -10,6 +10,7 @@ import {
   verifyOcrWithAi,
 } from './ai.ts';
 import { readDocumentFile } from './storage.ts';
+import { inspectPdfProtection, isPdfBuffer } from './pdfProtection.ts';
 import { resolveEffectiveAppSetting } from './systemVars.ts';
 
 export type JobType =
@@ -194,6 +195,25 @@ async function executeSingleJob(
     const fileBuffer = await readDocumentFile('uploads', doc.stored_filename);
     if (!fileBuffer) {
       throw new Error('Originaldatei für OCR nicht im Speicher gefunden.');
+    }
+
+    if (
+      isPdfBuffer(fileBuffer, doc.mime_type, doc.original_filename) &&
+      (await inspectPdfProtection(fileBuffer)) === 'password_required'
+    ) {
+      await db.run(
+        `UPDATE documents
+         SET ocr_status = 'password_required',
+             ocr_confidence = 0,
+             ocr_verification_notes = ?,
+             updated_at = datetime('now')
+         WHERE id = ?`,
+        [
+          'Dieses PDF ist passwortgeschützt. Öffnen Sie die Dokumentdetails, um das Passwort einmalig einzugeben oder Ihre persönliche Passwortliste anzuwenden.',
+          doc.id,
+        ]
+      );
+      return 'PDF ist passwortgeschützt — Wartet auf Entsperrung durch Benutzer.';
     }
 
     const settings = await getSettingMap(db);
