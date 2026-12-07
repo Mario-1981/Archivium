@@ -5,6 +5,7 @@
 ![Docker Alpine Multi-Arch](https://img.shields.io/badge/Docker-Alpine%20amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white)
 ![Node.js 22](https://img.shields.io/badge/Node.js-22-339933?logo=nodedotjs&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-React%2019%20%2B%20Express-3178C6?logo=typescript&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
 ---
 
@@ -200,3 +201,9 @@ Für eine vollständige Wiederherstellung sichern Sie:
 - **Datenbank:** `better-sqlite3` (SQLite) & `mysql2` (MariaDB)
 - **Dokumente & Ingestion:** `tesseract.js`, `pdf-parse`, `pdf-lib`, `imapflow`, `mailparser`
 - **Container:** Multi-Stage `node:22-alpine` mit `tini`, Non-Root `node`-User & GHCR-Workflow
+
+---
+
+## Lizenz
+
+Dieses Projekt steht unter der **MIT-Lizenz**. Details finden Sie in der Datei [LICENSE](./LICENSE).
