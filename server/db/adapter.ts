@@ -103,20 +103,32 @@ CREATE TABLE IF NOT EXISTS correspondents (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL UNIQUE,
   match_pattern TEXT NOT NULL DEFAULT '',
-  description TEXT NOT NULL DEFAULT ''
+  description TEXT NOT NULL DEFAULT '',
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS document_types (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL UNIQUE,
-  description TEXT NOT NULL DEFAULT ''
+  description TEXT NOT NULL DEFAULT '',
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS tags (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL UNIQUE,
-  color TEXT NOT NULL DEFAULT '#0f766e'
+  color TEXT NOT NULL DEFAULT '#0f766e',
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL
 );
+
+CREATE TABLE IF NOT EXISTS user_taxonomy_items (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('correspondents', 'document_types', 'tags')),
+  item_id INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (user_id, kind, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_taxonomy_items_kind_item ON user_taxonomy_items(kind, item_id);
 
 CREATE TABLE IF NOT EXISTS calendar_categories (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -427,19 +439,35 @@ CREATE TABLE IF NOT EXISTS correspondents (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(255) NOT NULL UNIQUE,
   match_pattern VARCHAR(255) NOT NULL DEFAULT '',
-  description VARCHAR(300) NOT NULL DEFAULT ''
+  description VARCHAR(300) NOT NULL DEFAULT '',
+  created_by BIGINT NULL,
+  CONSTRAINT fk_correspondents_created_by FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS document_types (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(255) NOT NULL UNIQUE,
-  description TEXT NOT NULL DEFAULT ''
+  description TEXT NOT NULL DEFAULT '',
+  created_by BIGINT NULL,
+  CONSTRAINT fk_document_types_created_by FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS tags (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(128) NOT NULL UNIQUE,
-  color VARCHAR(32) NOT NULL DEFAULT '#0f766e'
+  color VARCHAR(32) NOT NULL DEFAULT '#0f766e',
+  created_by BIGINT NULL,
+  CONSTRAINT fk_tags_created_by FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS user_taxonomy_items (
+  user_id BIGINT NOT NULL,
+  kind VARCHAR(32) NOT NULL,
+  item_id BIGINT NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, kind, item_id),
+  CONSTRAINT fk_uti_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  INDEX idx_uti_kind_item (kind, item_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS calendar_categories (
@@ -1415,6 +1443,26 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
       );
       CREATE INDEX IF NOT EXISTS idx_user_pdf_passwords_user ON user_pdf_passwords(user_id);
     `);
+
+    // 12. Ensure user-scoped taxonomy columns & personal link table exist
+    for (const taxTable of ['correspondents', 'document_types', 'tags'] as const) {
+      const cols = await adapter.query<{ name: string }>(`PRAGMA table_info(${taxTable})`);
+      if (cols.length > 0 && !cols.some((c) => c.name === 'created_by')) {
+        await adapter.exec(
+          `ALTER TABLE ${taxTable} ADD COLUMN created_by INTEGER REFERENCES users(id) ON DELETE SET NULL`
+        );
+      }
+    }
+    await adapter.exec(`
+      CREATE TABLE IF NOT EXISTS user_taxonomy_items (
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK(kind IN ('correspondents', 'document_types', 'tags')),
+        item_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (user_id, kind, item_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_taxonomy_items_kind_item ON user_taxonomy_items(kind, item_id);
+    `);
     return;
   }
 
@@ -1640,6 +1688,30 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
       UNIQUE KEY uq_upp_user_fp (user_id, password_fingerprint),
       CONSTRAINT fk_upp_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
       INDEX idx_upp_user (user_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
+  for (const taxTable of ['correspondents', 'document_types', 'tags'] as const) {
+    const taxCols = await adapter.query<{ COLUMN_NAME: string }>(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
+      [taxTable]
+    );
+    const taxColNames = new Set(taxCols.map((c) => String(c.COLUMN_NAME).toLowerCase()));
+    if (taxColNames.size > 0 && !taxColNames.has('created_by')) {
+      await adapter.exec(`ALTER TABLE \`${taxTable}\` ADD COLUMN created_by BIGINT NULL`);
+    }
+  }
+
+  await adapter.exec(`
+    CREATE TABLE IF NOT EXISTS user_taxonomy_items (
+      user_id BIGINT NOT NULL,
+      kind VARCHAR(32) NOT NULL,
+      item_id BIGINT NOT NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (user_id, kind, item_id),
+      CONSTRAINT fk_uti_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+      INDEX idx_uti_kind_item (kind, item_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
 
@@ -2071,6 +2143,7 @@ export async function exportMariaDbMigrationDump(db: DbAdapter): Promise<string>
     'correspondents',
     'document_types',
     'tags',
+    'user_taxonomy_items',
     'calendar_categories',
     'sso_providers',
     'documents',
@@ -2116,6 +2189,7 @@ export async function exportSqliteMigrationDump(db: DbAdapter): Promise<string> 
     'correspondents',
     'document_types',
     'tags',
+    'user_taxonomy_items',
     'calendar_categories',
     'sso_providers',
     'documents',

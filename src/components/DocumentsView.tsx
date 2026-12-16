@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ChevronRight, Eye, FileUp, Lock, Search, SlidersHorizontal, Tags } from 'lucide-react';
 import { formatBytes, formatDateDe } from '../lib/api';
 import type { DocumentRecord, TagItem, TaxonomyItem, TaxonomyKind } from '../types';
@@ -45,6 +45,76 @@ export function DocumentsView({
     () => documents.some((d) => d.access && !d.access.isOwner),
     [documents]
   );
+
+  // Only show document types, correspondents, and tags that belong to documents the user can actually access
+  const visibleDocumentTypes = useMemo(() => {
+    const byId = new Map<number, TaxonomyItem>();
+    const propMap = new Map(documentTypes.map((t) => [t.id, t]));
+    for (const doc of documents) {
+      if (doc.document_type_id) {
+        const existing = propMap.get(doc.document_type_id);
+        byId.set(
+          doc.document_type_id,
+          existing ?? {
+            id: doc.document_type_id,
+            name: doc.document_type_name || `#${doc.document_type_id}`,
+          }
+        );
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name, 'de'));
+  }, [documents, documentTypes]);
+
+  const visibleCorrespondents = useMemo(() => {
+    const byId = new Map<number, TaxonomyItem>();
+    const propMap = new Map(correspondents.map((c) => [c.id, c]));
+    for (const doc of documents) {
+      if (doc.correspondent_id) {
+        const existing = propMap.get(doc.correspondent_id);
+        byId.set(
+          doc.correspondent_id,
+          existing ?? {
+            id: doc.correspondent_id,
+            name: doc.correspondent_name || `#${doc.correspondent_id}`,
+          }
+        );
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name, 'de'));
+  }, [documents, correspondents]);
+
+  const visibleTags = useMemo(() => {
+    const byId = new Map<number, TagItem>();
+    const propMap = new Map(tags.map((t) => [t.id, t]));
+    for (const doc of documents) {
+      for (const tag of doc.tags) {
+        const existing = propMap.get(tag.id);
+        byId.set(tag.id, existing ?? tag);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name, 'de'));
+  }, [documents, tags]);
+
+  useEffect(() => {
+    if (typeFilter && !visibleDocumentTypes.some((t) => String(t.id) === typeFilter)) {
+      setTypeFilter('');
+    }
+  }, [typeFilter, visibleDocumentTypes]);
+
+  useEffect(() => {
+    if (
+      correspondentFilter &&
+      !visibleCorrespondents.some((c) => String(c.id) === correspondentFilter)
+    ) {
+      setCorrespondentFilter('');
+    }
+  }, [correspondentFilter, visibleCorrespondents]);
+
+  useEffect(() => {
+    if (tagFilter && !visibleTags.some((t) => String(t.id) === tagFilter)) {
+      setTagFilter('');
+    }
+  }, [tagFilter, visibleTags]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -187,7 +257,7 @@ export function DocumentsView({
               className="min-h-[38px] px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-700 dark:text-slate-300"
             >
               <option value="">Alle Typen</option>
-              {documentTypes.map((t) => (
+              {visibleDocumentTypes.map((t) => (
                 <option key={t.id} value={t.id}>
                   {t.name}
                 </option>
@@ -201,7 +271,7 @@ export function DocumentsView({
               className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-700 dark:text-slate-300"
             >
               <option value="">Alle Absender</option>
-              {correspondents.map((c) => (
+              {visibleCorrespondents.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
                 </option>
@@ -215,7 +285,7 @@ export function DocumentsView({
               className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-700 dark:text-slate-300"
             >
               <option value="">Alle Schlagwörter</option>
-              {tags.map((t) => (
+              {visibleTags.map((t) => (
                 <option key={t.id} value={t.id}>
                   {t.name}
                 </option>

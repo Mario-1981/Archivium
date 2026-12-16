@@ -11,6 +11,8 @@ import {
 import { readDocumentFile } from './storage.ts';
 import { inspectPdfProtection, isPdfBuffer } from './pdfProtection.ts';
 import { resolveEffectiveAppSetting } from './systemVars.ts';
+import { loadAuthUser } from './security.ts';
+import { getScopedTaxonomyForUser } from './taxonomy.ts';
 
 export type JobType =
   | 'ocr_extract'
@@ -243,17 +245,27 @@ async function executeSingleJob(
   }
 
   if (jobType === 'ai_categorize') {
-    const correspondents = await db.query<{ name: string }>('SELECT name FROM correspondents');
-    const docTypes = await db.query<{ name: string }>('SELECT name FROM document_types');
-    const tags = await db.query<{ name: string }>('SELECT name FROM tags');
+    let correspondentNames: string[] = [];
+    let docTypeNames: string[] = [];
+    let tagNames: string[] = [];
+
+    if (doc.owner_id !== null && doc.owner_id !== undefined) {
+      const owner = await loadAuthUser(db, Number(doc.owner_id));
+      if (owner) {
+        const scoped = await getScopedTaxonomyForUser(db, owner);
+        correspondentNames = scoped.correspondents.map((c) => c.name);
+        docTypeNames = scoped.documentTypes.map((t) => t.name);
+        tagNames = scoped.tags.map((t) => t.name);
+      }
+    }
 
     const result = await categorizeDocumentWithAi(
       db,
       effectiveText,
       doc.original_filename,
-      correspondents.map((c) => c.name),
-      docTypes.map((t) => t.name),
-      tags.map((t) => t.name)
+      correspondentNames,
+      docTypeNames,
+      tagNames
     );
 
     const correspondentId = result.correspondent

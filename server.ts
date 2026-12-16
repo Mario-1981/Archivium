@@ -85,6 +85,14 @@ import {
   type Permission,
 } from './server/services/security.ts';
 import {
+  deleteTaxonomyLinksForItem,
+  getScopedTaxonomyForUser,
+  getVisibleTaxonomyIdSets,
+  linkUserTaxonomyItem,
+  unlinkUserTaxonomyItem,
+  type DocumentTaxonomyKind,
+} from './server/services/taxonomy.ts';
+import {
   answerSemanticQueryWithAi,
   cosineSimilarity,
   detectDocumentScanWithAi,
@@ -2413,25 +2421,7 @@ async function startServer(): Promise<void> {
 
       const title = titleInput || path.parse(originalFilename).name || asn;
 
-      // Optional taxonomy references (validated against existing DB records)
-      let correspondentId: number | null = null;
-      if (body.correspondentId !== undefined && body.correspondentId !== null && body.correspondentId !== '') {
-        const cid = Number(body.correspondentId);
-        if (Number.isInteger(cid) && cid > 0) {
-          const exists = await db.get<{ id: number }>('SELECT id FROM correspondents WHERE id = ?', [cid]);
-          if (exists) correspondentId = exists.id;
-        }
-      }
-
-      let documentTypeId: number | null = null;
-      if (body.documentTypeId !== undefined && body.documentTypeId !== null && body.documentTypeId !== '') {
-        const dtid = Number(body.documentTypeId);
-        if (Number.isInteger(dtid) && dtid > 0) {
-          const exists = await db.get<{ id: number }>('SELECT id FROM document_types WHERE id = ?', [dtid]);
-          if (exists) documentTypeId = exists.id;
-        }
-      }
-
+      // Optional taxonomy references (validated strictly against caller's visible taxonomy)
       const parsedTagIds: number[] = [];
       if (Array.isArray(body.tagIds)) {
         for (const item of body.tagIds) {
@@ -2453,6 +2443,46 @@ async function startServer(): Promise<void> {
             const n = Number(part.trim());
             if (Number.isInteger(n) && n > 0) parsedTagIds.push(n);
           }
+        }
+      }
+
+      const rawCorrProvided =
+        body.correspondentId !== undefined && body.correspondentId !== null && body.correspondentId !== '';
+      const rawTypeProvided =
+        body.documentTypeId !== undefined && body.documentTypeId !== null && body.documentTypeId !== '';
+      const visibleTax =
+        rawCorrProvided || rawTypeProvided || parsedTagIds.length > 0
+          ? await getVisibleTaxonomyIdSets(db, req.user!)
+          : null;
+
+      let correspondentId: number | null = null;
+      if (rawCorrProvided) {
+        const cid = Number(body.correspondentId);
+        if (!Number.isInteger(cid) || cid <= 0 || !visibleTax?.correspondentIds.has(cid)) {
+          if (storedFilename) await deleteDocumentFile('uploads', storedFilename).catch(() => {});
+          res.status(400).json({ error: 'Der gewählte Absender ist ungültig oder nicht verfügbar.' });
+          return;
+        }
+        correspondentId = cid;
+      }
+
+      let documentTypeId: number | null = null;
+      if (rawTypeProvided) {
+        const dtid = Number(body.documentTypeId);
+        if (!Number.isInteger(dtid) || dtid <= 0 || !visibleTax?.documentTypeIds.has(dtid)) {
+          if (storedFilename) await deleteDocumentFile('uploads', storedFilename).catch(() => {});
+          res.status(400).json({ error: 'Der gewählte Dokumenttyp ist ungültig oder nicht verfügbar.' });
+          return;
+        }
+        documentTypeId = dtid;
+      }
+
+      const uniqueTagIds = Array.from(new Set(parsedTagIds));
+      for (const tid of uniqueTagIds) {
+        if (!visibleTax?.tagIds.has(tid)) {
+          if (storedFilename) await deleteDocumentFile('uploads', storedFilename).catch(() => {});
+          res.status(400).json({ error: 'Mindestens ein ausgewähltes Schlagwort ist ungültig oder nicht verfügbar.' });
+          return;
         }
       }
 
@@ -2489,16 +2519,13 @@ async function startServer(): Promise<void> {
 
       const docId = inserted.lastInsertRowid;
 
-      if (parsedTagIds.length > 0) {
-        const uniqueTagIds = Array.from(new Set(parsedTagIds));
+      if (uniqueTagIds.length > 0) {
+        const insertTagSql =
+          db.driver === 'mariadb'
+            ? 'INSERT IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)'
+            : 'INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)';
         for (const tid of uniqueTagIds) {
-          const exists = await db.get<{ id: number }>('SELECT id FROM tags WHERE id = ?', [tid]);
-          if (exists) {
-            await db.run('INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)', [
-              docId,
-              tid,
-            ]);
-          }
+          await db.run(insertTagSql, [docId, tid]);
         }
       }
 
@@ -2830,6 +2857,56 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const needsTaxonomyCheck =
+      (d.correspondentId !== undefined && d.correspondentId !== null) ||
+      (d.documentTypeId !== undefined && d.documentTypeId !== null) ||
+      (d.tagIds !== undefined && d.tagIds.length > 0);
+    if (needsTaxonomyCheck) {
+      const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
+      const currentCorrId =
+        current.correspondent_id !== null && current.correspondent_id !== undefined
+          ? Number(current.correspondent_id)
+          : null;
+      const currentTypeId =
+        current.document_type_id !== null && current.document_type_id !== undefined
+          ? Number(current.document_type_id)
+          : null;
+
+      if (
+        d.correspondentId !== undefined &&
+        d.correspondentId !== null &&
+        d.correspondentId !== currentCorrId &&
+        !visibleTax.correspondentIds.has(d.correspondentId)
+      ) {
+        res.status(400).json({ error: 'Der gewählte Absender ist ungültig oder nicht verfügbar.' });
+        return;
+      }
+      if (
+        d.documentTypeId !== undefined &&
+        d.documentTypeId !== null &&
+        d.documentTypeId !== currentTypeId &&
+        !visibleTax.documentTypeIds.has(d.documentTypeId)
+      ) {
+        res.status(400).json({ error: 'Der gewählte Dokumenttyp ist ungültig oder nicht verfügbar.' });
+        return;
+      }
+      if (d.tagIds && d.tagIds.length > 0) {
+        const existingTagRows = await db.query<{ tag_id: number }>(
+          'SELECT tag_id FROM document_tags WHERE document_id = ?',
+          [id]
+        );
+        const existingTagSet = new Set(existingTagRows.map((r) => Number(r.tag_id)));
+        for (const tid of d.tagIds) {
+          if (!visibleTax.tagIds.has(tid) && !existingTagSet.has(tid)) {
+            res.status(400).json({
+              error: 'Mindestens ein ausgewähltes Schlagwort ist ungültig oder nicht verfügbar.',
+            });
+            return;
+          }
+        }
+      }
+    }
+
     const nextOwnerId =
       d.ownerId !== undefined &&
       (hasPermission(req.user!, 'documents.assign') ||
@@ -2871,11 +2948,12 @@ async function startServer(): Promise<void> {
 
     if (d.tagIds) {
       await db.run('DELETE FROM document_tags WHERE document_id = ?', [id]);
-      for (const tid of d.tagIds) {
-        await db.run('INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)', [
-          id,
-          tid,
-        ]);
+      const insertTagSql =
+        db.driver === 'mariadb'
+          ? 'INSERT IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)'
+          : 'INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)';
+      for (const tid of Array.from(new Set(d.tagIds))) {
+        await db.run(insertTagSql, [id, tid]);
       }
     }
 
@@ -4411,29 +4489,9 @@ async function startServer(): Promise<void> {
       'calendar.read',
       'calendar.write',
     ]),
-    async (_req, res) => {
-      const [correspondents, documentTypes, tags, calendarCategories] = await Promise.all([
-        db.query(
-          `SELECT c.id, c.name, c.match_pattern, c.description, COUNT(d.id) AS usage_count
-           FROM correspondents c
-           LEFT JOIN documents d ON d.correspondent_id = c.id
-           GROUP BY c.id, c.name, c.match_pattern, c.description
-           ORDER BY c.name ASC`
-        ),
-        db.query(
-          `SELECT dt.id, dt.name, dt.description, COUNT(d.id) AS usage_count
-           FROM document_types dt
-           LEFT JOIN documents d ON d.document_type_id = dt.id
-           GROUP BY dt.id, dt.name, dt.description
-           ORDER BY dt.name ASC`
-        ),
-        db.query(
-          `SELECT t.id, t.name, t.color, COUNT(dt.document_id) AS usage_count
-           FROM tags t
-           LEFT JOIN document_tags dt ON dt.tag_id = t.id
-           GROUP BY t.id, t.name, t.color
-           ORDER BY t.name ASC`
-        ),
+    async (req: AuthedRequest, res) => {
+      const [scoped, calendarCategories] = await Promise.all([
+        getScopedTaxonomyForUser(db, req.user!),
         db.query(
           `SELECT cc.id, cc.name, cc.color, cc.description, COUNT(ce.id) AS usage_count
            FROM calendar_categories cc
@@ -4443,9 +4501,9 @@ async function startServer(): Promise<void> {
         ),
       ]);
       res.json({
-        correspondents: correspondents.map((r: any) => ({ ...r, usage_count: Number(r.usage_count || 0) })),
-        documentTypes: documentTypes.map((r: any) => ({ ...r, usage_count: Number(r.usage_count || 0) })),
-        tags: tags.map((r: any) => ({ ...r, usage_count: Number(r.usage_count || 0) })),
+        correspondents: scoped.correspondents,
+        documentTypes: scoped.documentTypes,
+        tags: scoped.tags,
         calendarCategories: calendarCategories.map((r: any) => ({
           ...r,
           usage_count: Number(r.usage_count || 0),
@@ -4453,6 +4511,59 @@ async function startServer(): Promise<void> {
       });
     }
   );
+
+  async function inspectDocumentTaxonomyUsageForUser(
+    user: AuthUser,
+    kind: DocumentTaxonomyKind,
+    itemId: number,
+    createdBy: number | null
+  ): Promise<{
+    unwritableDocCount: number;
+    readableDocCount: number;
+    usedByOtherUsers: boolean;
+  }> {
+    const docRefRows =
+      kind === 'correspondents'
+        ? await db.query<{ id: number }>('SELECT id FROM documents WHERE correspondent_id = ?', [itemId])
+        : kind === 'document_types'
+          ? await db.query<{ id: number }>('SELECT id FROM documents WHERE document_type_id = ?', [itemId])
+          : await db.query<{ id: number }>(
+              'SELECT document_id AS id FROM document_tags WHERE tag_id = ?',
+              [itemId]
+            );
+
+    let unwritableDocCount = 0;
+    let readableDocCount = 0;
+    for (const ref of docRefRows) {
+      const docId = Number(ref.id);
+      if (await canAccessDocument(db, user, docId, 'read')) {
+        readableDocCount += 1;
+      }
+      if (!(await canAccessDocument(db, user, docId, 'write'))) {
+        unwritableDocCount += 1;
+      }
+    }
+
+    const otherLink = await db.get<{ user_id: number }>(
+      'SELECT user_id FROM user_taxonomy_items WHERE kind = ? AND item_id = ? AND user_id <> ? LIMIT 1',
+      [kind, itemId, user.id]
+    );
+    const otherCreator = createdBy !== null && Number(createdBy) !== user.id;
+    let otherMailTag = false;
+    if (kind === 'tags') {
+      const mailRef = await db.get<{ id: number }>(
+        'SELECT id FROM email_accounts WHERE default_tag_id = ? AND owner_id <> ? LIMIT 1',
+        [itemId, user.id]
+      );
+      otherMailTag = Boolean(mailRef);
+    }
+
+    return {
+      unwritableDocCount,
+      readableDocCount,
+      usedByOtherUsers: Boolean(otherLink) || otherCreator || otherMailTag,
+    };
+  }
 
   app.post('/api/v1/taxonomy/:kind', requireAuth, async (req: AuthedRequest, res) => {
     const kind = String(req.params.kind || '');
@@ -4489,18 +4600,32 @@ async function startServer(): Promise<void> {
 
     try {
       if (kind === 'correspondents') {
-        const dup = await db.get<{ id: number }>(
-          'SELECT id FROM correspondents WHERE LOWER(name) = LOWER(?)',
+        const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
+        const dup = await db.get<{ id: number; name: string }>(
+          'SELECT id, name FROM correspondents WHERE LOWER(name) = LOWER(?)',
           [cleanName]
         );
         if (dup) {
-          res.status(409).json({ error: 'Ein Absender mit diesem Namen existiert bereits.' });
+          if (visibleTax.correspondentIds.has(Number(dup.id))) {
+            res.status(409).json({ error: 'Ein Absender mit diesem Namen existiert bereits.' });
+            return;
+          }
+          await linkUserTaxonomyItem(db, req.user!.id, 'correspondents', Number(dup.id));
+          const item = {
+            id: Number(dup.id),
+            name: dup.name,
+            match_pattern: '',
+            description: '',
+            usage_count: 0,
+          };
+          res.status(201).json({ ...item, item });
           return;
         }
         const r = await db.run(
-          'INSERT INTO correspondents (name, match_pattern, description) VALUES (?, ?, ?)',
-          [cleanName, cleanPattern, cleanDesc]
+          'INSERT INTO correspondents (name, match_pattern, description, created_by) VALUES (?, ?, ?, ?)',
+          [cleanName, cleanPattern, cleanDesc, req.user!.id]
         );
+        await linkUserTaxonomyItem(db, req.user!.id, 'correspondents', r.lastInsertRowid);
         const item = {
           id: r.lastInsertRowid,
           name: cleanName,
@@ -4513,18 +4638,31 @@ async function startServer(): Promise<void> {
       }
 
       if (kind === 'document_types') {
-        const dup = await db.get<{ id: number }>(
-          'SELECT id FROM document_types WHERE LOWER(name) = LOWER(?)',
+        const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
+        const dup = await db.get<{ id: number; name: string }>(
+          'SELECT id, name FROM document_types WHERE LOWER(name) = LOWER(?)',
           [cleanName]
         );
         if (dup) {
-          res.status(409).json({ error: 'Ein Dokumenttyp mit diesem Namen existiert bereits.' });
+          if (visibleTax.documentTypeIds.has(Number(dup.id))) {
+            res.status(409).json({ error: 'Ein Dokumenttyp mit diesem Namen existiert bereits.' });
+            return;
+          }
+          await linkUserTaxonomyItem(db, req.user!.id, 'document_types', Number(dup.id));
+          const item = {
+            id: Number(dup.id),
+            name: dup.name,
+            description: '',
+            usage_count: 0,
+          };
+          res.status(201).json({ ...item, item });
           return;
         }
-        const r = await db.run('INSERT INTO document_types (name, description) VALUES (?, ?)', [
-          cleanName,
-          cleanDesc,
-        ]);
+        const r = await db.run(
+          'INSERT INTO document_types (name, description, created_by) VALUES (?, ?, ?)',
+          [cleanName, cleanDesc, req.user!.id]
+        );
+        await linkUserTaxonomyItem(db, req.user!.id, 'document_types', r.lastInsertRowid);
         const item = {
           id: r.lastInsertRowid,
           name: cleanName,
@@ -4536,18 +4674,32 @@ async function startServer(): Promise<void> {
       }
 
       if (kind === 'tags') {
-        const dup = await db.get<{ id: number }>(
-          'SELECT id FROM tags WHERE LOWER(name) = LOWER(?)',
+        const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
+        const dup = await db.get<{ id: number; name: string; color: string }>(
+          'SELECT id, name, color FROM tags WHERE LOWER(name) = LOWER(?)',
           [cleanName]
         );
         if (dup) {
-          res.status(409).json({ error: 'Ein Schlagwort mit diesem Namen existiert bereits.' });
+          if (visibleTax.tagIds.has(Number(dup.id))) {
+            res.status(409).json({ error: 'Ein Schlagwort mit diesem Namen existiert bereits.' });
+            return;
+          }
+          await linkUserTaxonomyItem(db, req.user!.id, 'tags', Number(dup.id));
+          const item = {
+            id: Number(dup.id),
+            name: dup.name,
+            color: dup.color || cleanColor,
+            usage_count: 0,
+          };
+          res.status(201).json({ ...item, item });
           return;
         }
-        const r = await db.run('INSERT INTO tags (name, color) VALUES (?, ?)', [
+        const r = await db.run('INSERT INTO tags (name, color, created_by) VALUES (?, ?, ?)', [
           cleanName,
           cleanColor,
+          req.user!.id,
         ]);
+        await linkUserTaxonomyItem(db, req.user!.id, 'tags', r.lastInsertRowid);
         const item = {
           id: r.lastInsertRowid,
           name: cleanName,
@@ -4618,17 +4770,39 @@ async function startServer(): Promise<void> {
     }
 
     const d = parsed.data;
+    const canManageAll = hasPermission(req.user!, 'documents.manage_all');
+
     try {
       if (kind === 'correspondents') {
+        const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
+        if (!visibleTax.correspondentIds.has(id)) {
+          res.status(404).json({ error: 'Absender nicht gefunden.' });
+          return;
+        }
         const current = await db.get<{
           id: number;
           name: string;
           match_pattern: string;
           description: string;
-        }>('SELECT id, name, match_pattern, description FROM correspondents WHERE id = ?', [id]);
+          created_by: number | null;
+        }>('SELECT id, name, match_pattern, description, created_by FROM correspondents WHERE id = ?', [id]);
         if (!current) {
           res.status(404).json({ error: 'Absender nicht gefunden.' });
           return;
+        }
+        if (!canManageAll) {
+          const usage = await inspectDocumentTaxonomyUsageForUser(
+            req.user!,
+            'correspondents',
+            id,
+            current.created_by
+          );
+          if (usage.unwritableDocCount > 0 || usage.usedByOtherUsers) {
+            res.status(403).json({
+              error: 'Dieser Absender wird auch anderweitig verwendet und kann nicht geändert werden.',
+            });
+            return;
+          }
         }
         const nextName = d.name ?? current.name;
         const dup = await db.get<{ id: number }>(
@@ -4636,7 +4810,7 @@ async function startServer(): Promise<void> {
           [nextName, id]
         );
         if (dup) {
-          res.status(409).json({ error: 'Ein anderer Absender trägt bereits diesen Namen.' });
+          res.status(409).json({ error: 'Dieser Name ist bereits vergeben.' });
           return;
         }
         const nextPattern = d.match_pattern !== undefined ? d.match_pattern : current.match_pattern;
@@ -4651,13 +4825,34 @@ async function startServer(): Promise<void> {
       }
 
       if (kind === 'document_types') {
-        const current = await db.get<{ id: number; name: string; description: string }>(
-          'SELECT id, name, description FROM document_types WHERE id = ?',
-          [id]
-        );
+        const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
+        if (!visibleTax.documentTypeIds.has(id)) {
+          res.status(404).json({ error: 'Dokumenttyp nicht gefunden.' });
+          return;
+        }
+        const current = await db.get<{
+          id: number;
+          name: string;
+          description: string;
+          created_by: number | null;
+        }>('SELECT id, name, description, created_by FROM document_types WHERE id = ?', [id]);
         if (!current) {
           res.status(404).json({ error: 'Dokumenttyp nicht gefunden.' });
           return;
+        }
+        if (!canManageAll) {
+          const usage = await inspectDocumentTaxonomyUsageForUser(
+            req.user!,
+            'document_types',
+            id,
+            current.created_by
+          );
+          if (usage.unwritableDocCount > 0 || usage.usedByOtherUsers) {
+            res.status(403).json({
+              error: 'Dieser Dokumenttyp wird auch anderweitig verwendet und kann nicht geändert werden.',
+            });
+            return;
+          }
         }
         const nextName = d.name ?? current.name;
         const dup = await db.get<{ id: number }>(
@@ -4665,7 +4860,7 @@ async function startServer(): Promise<void> {
           [nextName, id]
         );
         if (dup) {
-          res.status(409).json({ error: 'Ein anderer Dokumenttyp trägt bereits diesen Namen.' });
+          res.status(409).json({ error: 'Dieser Name ist bereits vergeben.' });
           return;
         }
         const nextDesc = d.description !== undefined ? d.description : current.description;
@@ -4680,13 +4875,34 @@ async function startServer(): Promise<void> {
       }
 
       if (kind === 'tags') {
-        const current = await db.get<{ id: number; name: string; color: string }>(
-          'SELECT id, name, color FROM tags WHERE id = ?',
-          [id]
-        );
+        const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
+        if (!visibleTax.tagIds.has(id)) {
+          res.status(404).json({ error: 'Schlagwort nicht gefunden.' });
+          return;
+        }
+        const current = await db.get<{
+          id: number;
+          name: string;
+          color: string;
+          created_by: number | null;
+        }>('SELECT id, name, color, created_by FROM tags WHERE id = ?', [id]);
         if (!current) {
           res.status(404).json({ error: 'Schlagwort nicht gefunden.' });
           return;
+        }
+        if (!canManageAll) {
+          const usage = await inspectDocumentTaxonomyUsageForUser(
+            req.user!,
+            'tags',
+            id,
+            current.created_by
+          );
+          if (usage.unwritableDocCount > 0 || usage.usedByOtherUsers) {
+            res.status(403).json({
+              error: 'Dieses Schlagwort wird auch anderweitig verwendet und kann nicht geändert werden.',
+            });
+            return;
+          }
         }
         const nextName = d.name ?? current.name;
         const dup = await db.get<{ id: number }>(
@@ -4694,7 +4910,7 @@ async function startServer(): Promise<void> {
           [nextName, id]
         );
         if (dup) {
-          res.status(409).json({ error: 'Ein anderes Schlagwort trägt bereits diesen Namen.' });
+          res.status(409).json({ error: 'Dieser Name ist bereits vergeben.' });
           return;
         }
         const nextColor = d.color ?? current.color;
@@ -4766,77 +4982,69 @@ async function startServer(): Promise<void> {
 
     const canManageAll = hasPermission(req.user!, 'documents.manage_all');
 
-    if (kind === 'correspondents') {
-      const current = await db.get<{ id: number }>('SELECT id FROM correspondents WHERE id = ?', [id]);
-      if (!current) {
-        res.status(404).json({ error: 'Absender nicht gefunden.' });
-        return;
-      }
-      if (!canManageAll) {
-        const refs = await db.query<{ id: number }>(
-          'SELECT id FROM documents WHERE correspondent_id = ?',
-          [id]
-        );
-        for (const ref of refs) {
-          if (!(await canAccessDocument(db, req.user!, ref.id, 'write'))) {
-            res.status(403).json({
-              error: 'Dieser Absender wird noch von Dokumenten anderer Benutzer verwendet und kann nicht gelöscht werden.',
-            });
-            return;
-          }
-        }
-      }
-      await db.run('DELETE FROM correspondents WHERE id = ?', [id]);
-      res.json({ ok: true, id });
-      return;
-    }
+    if (kind === 'correspondents' || kind === 'document_types' || kind === 'tags') {
+      const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
+      const isVisible =
+        kind === 'correspondents'
+          ? visibleTax.correspondentIds.has(id)
+          : kind === 'document_types'
+            ? visibleTax.documentTypeIds.has(id)
+            : visibleTax.tagIds.has(id);
+      const notFoundMsg =
+        kind === 'correspondents'
+          ? 'Absender nicht gefunden.'
+          : kind === 'document_types'
+            ? 'Dokumenttyp nicht gefunden.'
+            : 'Schlagwort nicht gefunden.';
 
-    if (kind === 'document_types') {
-      const current = await db.get<{ id: number }>('SELECT id FROM document_types WHERE id = ?', [id]);
-      if (!current) {
-        res.status(404).json({ error: 'Dokumenttyp nicht gefunden.' });
+      if (!isVisible) {
+        res.status(404).json({ error: notFoundMsg });
         return;
       }
-      if (!canManageAll) {
-        const refs = await db.query<{ id: number }>(
-          'SELECT id FROM documents WHERE document_type_id = ?',
-          [id]
-        );
-        for (const ref of refs) {
-          if (!(await canAccessDocument(db, req.user!, ref.id, 'write'))) {
-            res.status(403).json({
-              error: 'Dieser Dokumenttyp wird noch von Dokumenten anderer Benutzer verwendet und kann nicht gelöscht werden.',
-            });
-            return;
-          }
-        }
-      }
-      await db.run('DELETE FROM document_types WHERE id = ?', [id]);
-      res.json({ ok: true, id });
-      return;
-    }
 
-    if (kind === 'tags') {
-      const current = await db.get<{ id: number }>('SELECT id FROM tags WHERE id = ?', [id]);
+      const current = await db.get<{ id: number; created_by: number | null }>(
+        `SELECT id, created_by FROM ${kind} WHERE id = ?`,
+        [id]
+      );
       if (!current) {
-        res.status(404).json({ error: 'Schlagwort nicht gefunden.' });
+        res.status(404).json({ error: notFoundMsg });
         return;
       }
+
       if (!canManageAll) {
-        const refs = await db.query<{ document_id: number }>(
-          'SELECT document_id FROM document_tags WHERE tag_id = ?',
-          [id]
+        const usage = await inspectDocumentTaxonomyUsageForUser(
+          req.user!,
+          kind,
+          id,
+          current.created_by
         );
-        for (const ref of refs) {
-          if (!(await canAccessDocument(db, req.user!, ref.document_id, 'write'))) {
-            res.status(403).json({
-              error: 'Dieses Schlagwort wird noch von Dokumenten anderer Benutzer verwendet und kann nicht gelöscht werden.',
-            });
+        if (usage.unwritableDocCount > 0 || usage.usedByOtherUsers) {
+          if (usage.readableDocCount === 0) {
+            // Item is only personally linked for this user (not on any readable doc):
+            // remove only their personal link so it disappears cleanly without leaking cross-user usage.
+            await unlinkUserTaxonomyItem(db, req.user!.id, kind, id);
+            await db.run(`UPDATE ${kind} SET created_by = NULL WHERE id = ? AND created_by = ?`, [
+              id,
+              req.user!.id,
+            ]);
+            if (kind === 'tags') {
+              await db.run(
+                'UPDATE email_accounts SET default_tag_id = NULL WHERE owner_id = ? AND default_tag_id = ?',
+                [req.user!.id, id]
+              );
+            }
+            res.json({ ok: true, id });
             return;
           }
+          res.status(403).json({
+            error: 'Dieser Eintrag wird noch von anderen geschützten Dokumenten verwendet und kann nicht gelöscht werden.',
+          });
+          return;
         }
       }
-      await db.run('DELETE FROM tags WHERE id = ?', [id]);
+
+      await deleteTaxonomyLinksForItem(db, kind, id);
+      await db.run(`DELETE FROM ${kind} WHERE id = ?`, [id]);
       res.json({ ok: true, id });
       return;
     }
@@ -6362,11 +6570,9 @@ async function startServer(): Promise<void> {
         }
 
         if (d.default_tag_id) {
-          const tagExists = await db.get<{ id: number }>('SELECT id FROM tags WHERE id = ?', [
-            d.default_tag_id,
-          ]);
-          if (!tagExists) {
-            res.status(400).json({ error: 'Das gewählte Standard-Tag existiert nicht.' });
+          const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
+          if (!visibleTax.tagIds.has(d.default_tag_id)) {
+            res.status(400).json({ error: 'Das gewählte Standard-Tag ist ungültig oder nicht verfügbar.' });
             return;
           }
         }
@@ -6474,12 +6680,10 @@ async function startServer(): Promise<void> {
           targetOwnerId = targetUser.id;
         }
 
-        if (d.default_tag_id) {
-          const tagExists = await db.get<{ id: number }>('SELECT id FROM tags WHERE id = ?', [
-            d.default_tag_id,
-          ]);
-          if (!tagExists) {
-            res.status(400).json({ error: 'Das gewählte Standard-Tag existiert nicht.' });
+        if (d.default_tag_id && d.default_tag_id !== existing.default_tag_id) {
+          const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
+          if (!visibleTax.tagIds.has(d.default_tag_id)) {
+            res.status(400).json({ error: 'Das gewählte Standard-Tag ist ungültig oder nicht verfügbar.' });
             return;
           }
         }

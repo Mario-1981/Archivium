@@ -43,6 +43,7 @@ const MIGRATION_TABLES = [
   'correspondents',
   'document_types',
   'tags',
+  'user_taxonomy_items',
   'calendar_categories',
   'documents',
   'document_tags',
