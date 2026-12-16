@@ -905,6 +905,13 @@ export function resolveMariaDbPassword(overridePassword?: string | null): string
   return '';
 }
 
+const ISO_DATETIME_PARAM_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function toMariaDbUtcDatetime(d: Date): string {
+  return d.toISOString().slice(0, 19).replace('T', ' ');
+}
+
 export class MariaDbAdapter implements DbAdapter {
   driver: DbDriver = 'mariadb';
   private pool: mysql.Pool;
@@ -923,6 +930,7 @@ export class MariaDbAdapter implements DbAdapter {
       connectTimeout: 6000,
       multipleStatements: true,
       charset: 'utf8mb4',
+      timezone: 'Z',
       ssl: config.ssl ? { rejectUnauthorized: false } : undefined,
     });
   }
@@ -930,17 +938,51 @@ export class MariaDbAdapter implements DbAdapter {
   private normalizeSql(sql: string): string {
     return sql
       .replace(/\bINSERT\s+OR\s+IGNORE\s+INTO\b/gi, 'INSERT IGNORE INTO')
-      .replace(/datetime\('now',\s*'-2 hours'\)/gi, 'DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 2 HOUR)')
-      .replace(/datetime\('now'\)/gi, 'CURRENT_TIMESTAMP')
+      .replace(/datetime\('now',\s*'-2 hours'\)/gi, 'DATE_SUB(UTC_TIMESTAMP(), INTERVAL 2 HOUR)')
+      .replace(/datetime\('now'\)/gi, 'UTC_TIMESTAMP()')
       .replace(/(?<!`)\bkey\b(?!`)/g, '`key`');
+  }
+
+  private normalizeParams(
+    params: unknown[]
+  ): Array<string | number | boolean | null | Buffer> {
+    return params.map((p) => {
+      if (p === undefined) return null;
+      if (p instanceof Date) {
+        return Number.isNaN(p.getTime()) ? null : toMariaDbUtcDatetime(p);
+      }
+      if (typeof p === 'string' && ISO_DATETIME_PARAM_RE.test(p)) {
+        const parsed = new Date(p);
+        if (!Number.isNaN(parsed.getTime())) {
+          return toMariaDbUtcDatetime(parsed);
+        }
+      }
+      return p as string | number | boolean | null | Buffer;
+    });
+  }
+
+  private normalizeRows<T>(rows: unknown[]): T[] {
+    if (!Array.isArray(rows)) return [];
+    return rows.map((row) => {
+      if (!row || typeof row !== 'object') return row as T;
+      const record = row as Record<string, unknown>;
+      let out: Record<string, unknown> | null = null;
+      for (const [k, v] of Object.entries(record)) {
+        if (v instanceof Date) {
+          if (!out) out = { ...record };
+          out[k] = Number.isNaN(v.getTime()) ? null : v.toISOString();
+        }
+      }
+      return (out ?? record) as T;
+    });
   }
 
   async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
     const [rows] = await this.pool.execute(
       this.normalizeSql(sql),
-      params as Array<string | number | boolean | null | Buffer>
+      this.normalizeParams(params)
     );
-    return rows as T[];
+    return this.normalizeRows<T>(rows as unknown[]);
   }
 
   async get<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | undefined> {
@@ -951,7 +993,7 @@ export class MariaDbAdapter implements DbAdapter {
   async run(sql: string, params: unknown[] = []): Promise<DbRunResult> {
     const [result] = await this.pool.execute<mysql.ResultSetHeader>(
       this.normalizeSql(sql),
-      params as Array<string | number | boolean | null | Buffer>
+      this.normalizeParams(params)
     );
     return {
       changes: result.affectedRows ?? 0,

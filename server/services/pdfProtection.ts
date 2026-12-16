@@ -435,8 +435,8 @@ export async function tryDecryptPdfWithUserPasswordList(
      FROM user_pdf_passwords
      WHERE user_id = ?
      ORDER BY use_count DESC, id DESC
-     LIMIT ?`,
-    [userId, MAX_USER_PDF_PASSWORDS]
+     LIMIT ${MAX_USER_PDF_PASSWORDS}`,
+    [userId]
   );
 
   let triedCount = 0;
