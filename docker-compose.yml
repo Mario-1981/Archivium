@@ -13,10 +13,12 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Europe/Berlin}
       DB_DRIVER: ${DB_DRIVER:-sqlite}
       SQLITE_PATH: /app/data/archivium.db
       OCR_LANGUAGE: ${OCR_LANGUAGE:-deu+eng}
-      TZ: ${TZ:-Europe/Berlin}
     volumes:
       - archivium_data:/app/data
 

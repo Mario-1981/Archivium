@@ -32,11 +32,14 @@ LABEL org.opencontainers.image.title="Archivium" \
 
 WORKDIR /app
 
-# Runtime libraries only: libstdc++ for better-sqlite3/esbuild, tini for clean PID 1 signal handling
-RUN apk add --no-cache libstdc++ ca-certificates tzdata tini
+# Runtime libraries only: libstdc++ for better-sqlite3/esbuild, tini for PID 1, su-exec & shadow for PUID/PGID
+RUN apk add --no-cache libstdc++ ca-certificates tzdata tini su-exec shadow
 
 ENV NODE_ENV=production \
     PORT=3000 \
+    PUID=1000 \
+    PGID=1000 \
+    TZ=Europe/Berlin \
     SQLITE_PATH=/app/data/archivium.db
 
 # Copy runtime dependencies, compiled frontend, and server code
@@ -47,11 +50,12 @@ COPY --from=builder --chown=node:node /app/server.ts ./server.ts
 COPY --from=builder --chown=node:node /app/package.json ./package.json
 COPY --from=builder --chown=node:node /app/tsconfig.json ./tsconfig.json
 COPY --from=builder --chown=node:node /app/metadata.json ./metadata.json
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-# Prepare writable persistent data directories for non-root user
-RUN mkdir -p /app/data/uploads /app/data/archives && chown -R node:node /app/data
-
-USER node
+# Prepare writable persistent data directories and executable entrypoint
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh && \
+    mkdir -p /app/data/uploads /app/data/archives && \
+    chown -R node:node /app/data
 
 EXPOSE 3000
 
@@ -60,5 +64,5 @@ VOLUME ["/app/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/v1/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
-ENTRYPOINT ["/sbin/tini", "--"]
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
 CMD ["./node_modules/.bin/tsx", "server.ts"]

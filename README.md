@@ -81,6 +81,10 @@ services:
     restart: unless-stopped
     ports:
       - "3000:3000"
+    environment:
+      PUID: 1000
+      PGID: 1000
+      TZ: Europe/Berlin
     env_file:
       - .env
     volumes:
@@ -127,6 +131,8 @@ Alle Einstellungen sind in `.env.example` dokumentiert. Variablen, die über die
 | Variable | Standard | Beschreibung |
 | --- | --- | --- |
 | `PORT` | `3000` | HTTP-Port des Servers |
+| `PUID` / `PGID` | `1000` / `1000` | Linux-Benutzer- & Gruppen-ID im Docker-Container (automatisches Mapping & Rechte auf `/app/data` per `su-exec`) |
+| `TZ` | `Europe/Berlin` | IANA-Zeitzone für Zeitstempel, Kalender, Logs und geplante Jobs |
 | `APP_URL` | `""` | Öffentliche URL (für OIDC-/SSO-Callbacks) |
 | `DB_DRIVER` | `sqlite` | Datenbank-Engine: `sqlite` oder `mariadb` |
 | `SQLITE_PATH` | `./data/archivium.db` | Pfad zur SQLite-Datenbankdatei |

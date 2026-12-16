@@ -157,6 +157,9 @@ export function getAllEnvLocks(): Record<string, boolean> {
   const storageLocks = getStorageEnvLocks();
   return {
     APP_URL: isEnvVarSet('APP_URL'),
+    TZ: isEnvVarSet('TZ'),
+    PUID: isEnvVarSet('PUID'),
+    PGID: isEnvVarSet('PGID'),
     ...dbLocks,
     ...storageLocks,
     OPENAI_API_BASE_URL: isEnvVarSet('OPENAI_API_BASE_URL'),
@@ -252,6 +255,63 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
       readOnlyReason: appUrl.lockedByEnv ? envLockReason : null,
       defaultValue: '',
       placeholder: 'https://archiv.firma.de',
+    },
+    {
+      key: 'TZ',
+      label: 'Zeitzone (Container / Server)',
+      description:
+        'IANA-Zeitzone für Zeitstempel, Kalender, Logs und geplante Aufgaben (z. B. Europe/Berlin). Wird über die Server-/Docker-Umgebung gesetzt.',
+      category: 'app',
+      inputType: 'text',
+      value: isEnvVarSet('TZ')
+        ? process.env.TZ!.trim()
+        : Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Berlin',
+      isSet: true,
+      source: isEnvVarSet('TZ') ? 'env' : 'default',
+      lockedByEnv: isEnvVarSet('TZ'),
+      readOnly: true,
+      readOnlyReason:
+        'Wird beim Container-/Serverstart über die Umgebungsvariable TZ vorgegeben (schreibgeschützt).',
+      defaultValue: 'Europe/Berlin',
+      placeholder: 'Europe/Berlin',
+    },
+    {
+      key: 'PUID',
+      label: 'Benutzer-ID (PUID)',
+      description:
+        'Numerische Linux-Benutzer-ID für den Docker-Prozess und Dateiberechtigungen auf /app/data (Standard: 1000).',
+      category: 'app',
+      inputType: 'number',
+      value: isEnvVarSet('PUID')
+        ? process.env.PUID!.trim()
+        : String(typeof process.getuid === 'function' ? process.getuid() : 1000),
+      isSet: true,
+      source: isEnvVarSet('PUID') ? 'env' : 'default',
+      lockedByEnv: isEnvVarSet('PUID'),
+      readOnly: true,
+      readOnlyReason:
+        'Wird beim Docker-Containerstart über die Umgebungsvariable PUID angewendet (schreibgeschützt).',
+      defaultValue: '1000',
+      placeholder: '1000',
+    },
+    {
+      key: 'PGID',
+      label: 'Gruppen-ID (PGID)',
+      description:
+        'Numerische Linux-Gruppen-ID für den Docker-Prozess und Dateiberechtigungen auf /app/data (Standard: 1000).',
+      category: 'app',
+      inputType: 'number',
+      value: isEnvVarSet('PGID')
+        ? process.env.PGID!.trim()
+        : String(typeof process.getgid === 'function' ? process.getgid() : 1000),
+      isSet: true,
+      source: isEnvVarSet('PGID') ? 'env' : 'default',
+      lockedByEnv: isEnvVarSet('PGID'),
+      readOnly: true,
+      readOnlyReason:
+        'Wird beim Docker-Containerstart über die Umgebungsvariable PGID angewendet (schreibgeschützt).',
+      defaultValue: '1000',
+      placeholder: '1000',
     },
 
     // --- Datenbank ---
@@ -841,11 +901,15 @@ export async function updateSystemVariables(
   let dbSwitched = false;
 
   // Reject any attempt to set server-secret-only API keys via HTTP
+  const containerRuntimeKeys = new Set(['PUID', 'PGID', 'TZ']);
   for (const key of Object.keys(updates)) {
     if (SERVER_SECRET_ONLY_KEYS.has(key)) {
       throw new Error(
         `${key} ist ein API-Schlüssel/Server-Secret und kann aus Sicherheitsgründen ausschließlich über Server-Umgebungsvariablen konfiguriert werden.`
       );
+    }
+    if (containerRuntimeKeys.has(key)) {
+      skippedEnvLocked.push(key);
     }
   }
 
