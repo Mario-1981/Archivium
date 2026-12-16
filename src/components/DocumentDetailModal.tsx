@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Calendar,
   Check,
@@ -33,6 +33,7 @@ import {
   formatDateTimeDe,
 } from '../lib/api';
 import { COLOR_SWATCHES } from './TaxonomyManagerModal';
+import { PdfCanvasPreview } from './PdfCanvasPreview';
 import type {
   AsyncJobRecord,
   CalendarEventRecord,
@@ -123,6 +124,7 @@ export function DocumentDetailModal({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewPdfBytes, setPreviewPdfBytes] = useState<Uint8Array | null>(null);
   const [previewMime, setPreviewMime] = useState<string>('');
   const [previewHasFile, setPreviewHasFile] = useState<boolean>(false);
   const [previewText, setPreviewText] = useState<string>('');
@@ -130,6 +132,11 @@ export function DocumentDetailModal({
   const [previewRotation, setPreviewRotation] = useState<number>(0);
   const [previewMono, setPreviewMono] = useState<boolean>(false);
   const [copiedPreviewText, setCopiedPreviewText] = useState<boolean>(false);
+  const [previewVersion, setPreviewVersion] = useState<number>(0);
+
+  const activeObjectUrlRef = useRef<string | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const previewRequestSeqRef = useRef<number>(0);
 
   // Editable fields
   const [title, setTitle] = useState('');
@@ -192,9 +199,11 @@ export function DocumentDetailModal({
     }
   }
 
-  async function loadDetail() {
-    setLoading(true);
-    setError(null);
+  async function loadDetail(silent = false) {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const data = await apiRequest<{
         document: DocumentRecord;
@@ -204,26 +213,44 @@ export function DocumentDetailModal({
       setDoc(data.document);
       setJobs(data.jobs);
       setEvents(data.events);
-      setTitle(data.document.title);
-      setCorrespondentId(data.document.correspondent_id ? String(data.document.correspondent_id) : '');
-      setDocumentTypeId(data.document.document_type_id ? String(data.document.document_type_id) : '');
-      setDocumentDate(data.document.document_date || '');
-      setAiSummary(data.document.ai_summary || '');
-      setSelectedTagIds(data.document.tags.map((t) => t.id));
-      setVerifiedText(data.document.ocr_verified_text || data.document.ocr_raw_text || '');
-      setOwnerId(data.document.owner_id ? String(data.document.owner_id) : '');
-      setAclList(data.document.permissions || []);
+      if (!silent || tab !== 'meta') {
+        setTitle(data.document.title);
+        setCorrespondentId(data.document.correspondent_id ? String(data.document.correspondent_id) : '');
+        setDocumentTypeId(data.document.document_type_id ? String(data.document.document_type_id) : '');
+        setDocumentDate(data.document.document_date || '');
+        setAiSummary(data.document.ai_summary || '');
+        setSelectedTagIds(data.document.tags.map((t) => t.id));
+      }
+      if (!silent || tab !== 'ocr') {
+        setVerifiedText(data.document.ocr_verified_text || data.document.ocr_raw_text || '');
+      }
+      if (!silent || tab !== 'acl') {
+        setOwnerId(data.document.owner_id ? String(data.document.owner_id) : '');
+        setAclList(data.document.permissions || []);
+      }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Dokument konnte nicht geladen werden.');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Dokument konnte nicht geladen werden.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }
 
   useEffect(() => {
     setPreviewVariant('original');
-    void loadDetail();
+    void loadDetail(false);
   }, [documentId]);
+
+  const replaceObjectUrl = useCallback((nextUrl: string | null) => {
+    if (activeObjectUrlRef.current && activeObjectUrlRef.current !== nextUrl) {
+      URL.revokeObjectURL(activeObjectUrlRef.current);
+    }
+    activeObjectUrlRef.current = nextUrl;
+    setPreviewUrl(nextUrl);
+  }, []);
 
   const loadPreview = useCallback(
     async (
@@ -232,12 +259,20 @@ export function DocumentDetailModal({
       fallbackText: string,
       variant: 'original' | 'archive' = 'original'
     ) => {
+      previewAbortRef.current?.abort();
+      const controller = new AbortController();
+      previewAbortRef.current = controller;
+      const seq = previewRequestSeqRef.current + 1;
+      previewRequestSeqRef.current = seq;
+
       if (!canLoadFile) {
-        setPreviewUrl(null);
+        replaceObjectUrl(null);
+        setPreviewPdfBytes(null);
         setPreviewText('');
         setPreviewMime('');
         setPreviewHasFile(false);
         setPreviewError('Keine Berechtigung zum Abrufen dieser Datei.');
+        setPreviewLoading(false);
         return;
       }
 
@@ -249,46 +284,61 @@ export function DocumentDetailModal({
       let createdObjectUrl: string | null = null;
       try {
         const suffix = variant === 'archive' ? '?variant=archive' : '';
-        const { blob, contentType, hasStoredFile } = await fetchAuthenticatedFileBlob(
-          `/api/v1/documents/${docIdToLoad}/file${suffix}`
+        const { blob, bytes, contentType, hasStoredFile } = await fetchAuthenticatedFileBlob(
+          `/api/v1/documents/${docIdToLoad}/file${suffix}`,
+          controller.signal
         );
+        if (controller.signal.aborted || seq !== previewRequestSeqRef.current) return;
+
         setPreviewMime(contentType);
         setPreviewHasFile(hasStoredFile);
 
+        const isPdf = hasStoredFile && contentType === 'application/pdf';
         const isTextual =
           variant !== 'archive' &&
+          !isPdf &&
           (contentType.startsWith('text/') ||
             contentType === 'application/json' ||
             !hasStoredFile);
 
-        if (isTextual) {
-          const textVal = await blob.text();
+        if (isPdf) {
+          setPreviewPdfBytes(bytes);
+          setPreviewText('');
+          replaceObjectUrl(null);
+        } else if (isTextual) {
+          const textVal = new TextDecoder('utf-8').decode(bytes);
+          setPreviewPdfBytes(null);
           setPreviewText(textVal || fallbackText || '');
-          setPreviewUrl((prev) => {
-            if (prev) URL.revokeObjectURL(prev);
-            return null;
-          });
+          replaceObjectUrl(null);
         } else {
           createdObjectUrl = URL.createObjectURL(blob);
+          setPreviewPdfBytes(null);
           setPreviewText('');
-          setPreviewUrl((prev) => {
-            if (prev) URL.revokeObjectURL(prev);
-            return createdObjectUrl;
-          });
+          replaceObjectUrl(createdObjectUrl);
         }
       } catch (err: unknown) {
         if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
+        if (controller.signal.aborted || seq !== previewRequestSeqRef.current) return;
+        setPreviewPdfBytes(null);
+        replaceObjectUrl(null);
         setPreviewError(
           err instanceof Error ? err.message : 'Dokumentenvorschau konnte nicht geladen werden.'
         );
       } finally {
-        setPreviewLoading(false);
+        if (seq === previewRequestSeqRef.current) {
+          setPreviewLoading(false);
+        }
       }
     },
-    []
+    [replaceObjectUrl]
   );
 
-  // Load authenticated file preview whenever the document or selected variant changes
+  const activePreviewFilename =
+    previewVariant === 'archive' ? doc?.archive_filename : doc?.stored_filename;
+
+  const isPasswordLocked = doc?.ocr_status === 'password_required';
+
+  // Load authenticated file preview whenever the document or active file variant changes
   useEffect(() => {
     if (!doc) return;
     const canDownloadNow = doc.access?.canDownload ?? true;
@@ -296,29 +346,35 @@ export function DocumentDetailModal({
     void loadPreview(doc.id, canDownloadNow, fallbackText, previewVariant);
   }, [
     doc?.id,
-    doc?.stored_filename,
-    doc?.archive_filename,
+    activePreviewFilename,
+    doc?.file_size,
+    isPasswordLocked,
     doc?.access?.canDownload,
     previewVariant,
+    previewVersion,
     loadPreview,
   ]);
 
-  // Revoke object URL on unmount
+  // Cancel pending preview request and revoke object URL strictly on unmount
   useEffect(() => {
     return () => {
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewAbortRef.current?.abort();
+      if (activeObjectUrlRef.current) {
+        URL.revokeObjectURL(activeObjectUrlRef.current);
+        activeObjectUrlRef.current = null;
+      }
     };
-  }, [previewUrl]);
+  }, []);
 
-  // Auto-refresh while document has active queued/running jobs
+  // Auto-refresh silently while document has active queued/running jobs
   useEffect(() => {
     const hasActive = jobs.some((j) => j.status === 'queued' || j.status === 'running');
     if (!hasActive) return;
     const timer = setInterval(() => {
-      void loadDetail();
+      void loadDetail(true);
     }, 2500);
     return () => clearInterval(timer);
-  }, [jobs]);
+  }, [jobs, tab]);
 
   async function handleSaveMeta() {
     if (!doc) return;
@@ -381,7 +437,8 @@ export function DocumentDetailModal({
         method: 'POST',
       });
       setFeedback('Durchsuchbares Archiv-PDF (OCR) wurde neu erzeugt.');
-      await loadDetail();
+      await loadDetail(true);
+      setPreviewVersion((v) => v + 1);
       onUpdated();
     } catch (err: unknown) {
       setError(
@@ -419,6 +476,7 @@ export function DocumentDetailModal({
       setShowUnlockPassword(false);
       setDoc(res.document);
       setJobs(res.jobs);
+      setPreviewVersion((v) => v + 1);
       setFeedback(
         res.unlockedMethod === 'password_list'
           ? res.matchedLabel
@@ -857,7 +915,8 @@ export function DocumentDetailModal({
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
-                  {(previewMime.startsWith('image/') ||
+                  {(previewMime === 'application/pdf' ||
+                    previewMime.startsWith('image/') ||
                     previewMime.startsWith('text/') ||
                     previewMime === 'application/json' ||
                     !previewHasFile) && (
@@ -894,17 +953,18 @@ export function DocumentDetailModal({
                     </>
                   )}
 
-                  {previewMime.startsWith('image/') && previewHasFile && (
-                    <button
-                      type="button"
-                      onClick={() => setPreviewRotation((r) => (r + 90) % 360)}
-                      className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md cursor-pointer"
-                      title="Um 90° drehen"
-                      aria-label="Um 90° drehen"
-                    >
-                      <RotateCw className="w-3.5 h-3.5" />
-                    </button>
-                  )}
+                  {(previewMime.startsWith('image/') || previewMime === 'application/pdf') &&
+                    previewHasFile && (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewRotation((r) => (r + 90) % 360)}
+                        className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                        title="Um 90° drehen"
+                        aria-label="Um 90° drehen"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                      </button>
+                    )}
 
                   {(!previewHasFile ||
                     previewMime.startsWith('text/') ||
@@ -972,14 +1032,16 @@ export function DocumentDetailModal({
                     </button>
                   )}
                 </div>
-              ) : previewHasFile && previewMime === 'application/pdf' && previewUrl ? (
-                <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950">
-                  <iframe
-                    src={previewUrl}
-                    title={`PDF-Vorschau: ${doc.title}`}
-                    className={`w-full border-0 ${fullscreen ? 'h-[78vh]' : 'h-[68vh]'}`}
-                  />
-                </div>
+              ) : previewHasFile && previewMime === 'application/pdf' && previewPdfBytes ? (
+                <PdfCanvasPreview
+                  data={previewPdfBytes}
+                  zoom={previewZoom}
+                  rotation={previewRotation}
+                  fullscreen={fullscreen}
+                  onDownload={
+                    effectiveCanDownload ? () => void handleDownload(previewVariant) : undefined
+                  }
+                />
               ) : previewHasFile && previewMime.startsWith('image/') && previewUrl ? (
                 <div
                   className={`rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 overflow-auto flex items-center justify-center p-6 ${

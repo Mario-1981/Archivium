@@ -2367,6 +2367,8 @@ async function startServer(): Promise<void> {
       let initialVerificationNotes = '';
 
       if (fileBufferToStore && isPdfBuffer(fileBufferToStore, mimeType, originalFilename)) {
+        mimeType = 'application/pdf';
+        if (safeExt !== '.pdf') safeExt = '.pdf';
         const pdfResult = await processIncomingPdfBuffer(db, fileBufferToStore, {
           oneTimePassword: oneTimePdfPassword,
           autoTryUserId: finalOwnerId === req.user!.id ? req.user!.id : null,
@@ -3042,6 +3044,21 @@ async function startServer(): Promise<void> {
       .basename(row.original_filename || `dokument-${id}`)
       .replace(/["\r\n\\]/g, '');
 
+    const buildSafeContentDisposition = (disposition: 'inline' | 'attachment', filename: string): string => {
+      const asciiFallback =
+        filename
+          .normalize('NFKD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[^\x20-\x7e]/g, '_')
+          .replace(/["\\;\r\n]/g, '_')
+          .trim() || `dokument-${id}.bin`;
+      const encodedUtf8 = encodeURIComponent(filename).replace(
+        /[!'()*]/g,
+        (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+      );
+      return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
+    };
+
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store');
 
@@ -3062,7 +3079,7 @@ async function startServer(): Promise<void> {
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader(
           'Content-Disposition',
-          `${forceDownload ? 'attachment' : 'inline'}; filename="${archiveDownloadName}"`
+          buildSafeContentDisposition(forceDownload ? 'attachment' : 'inline', archiveDownloadName)
         );
         res.send(archiveBuf);
         return;
@@ -3084,17 +3101,23 @@ async function startServer(): Promise<void> {
         const originalBuf = await readDocumentFile('uploads', row.stored_filename);
         if (originalBuf) {
           const rawMime = (row.mime_type || '').split(';')[0].trim().toLowerCase();
-          const resolvedMime =
+          let resolvedMime =
             rawMime && rawMime !== 'application/octet-stream'
               ? rawMime
               : inferMimeFromFilename(row.original_filename, 'application/octet-stream');
+          if (
+            resolvedMime !== 'application/pdf' &&
+            isPdfBuffer(originalBuf, resolvedMime, row.original_filename)
+          ) {
+            resolvedMime = 'application/pdf';
+          }
           const allowInline = !forceDownload && SAFE_INLINE_PREVIEW_MIMES.has(resolvedMime);
 
           res.setHeader('X-Archivium-Has-File', '1');
           res.setHeader('Content-Type', allowInline ? resolvedMime : 'application/octet-stream');
           res.setHeader(
             'Content-Disposition',
-            `${allowInline ? 'inline' : 'attachment'}; filename="${safeBaseOriginal}"`
+            buildSafeContentDisposition(allowInline ? 'inline' : 'attachment', safeBaseOriginal)
           );
           res.send(originalBuf);
           return;
@@ -3114,7 +3137,7 @@ async function startServer(): Promise<void> {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader(
       'Content-Disposition',
-      `${forceDownload ? 'attachment' : 'inline'}; filename="${safeBaseOriginal}"`
+      buildSafeContentDisposition(forceDownload ? 'attachment' : 'inline', safeBaseOriginal)
     );
     res.send(row.ocr_verified_text || row.ocr_raw_text || '');
   });

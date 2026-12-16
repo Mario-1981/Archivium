@@ -9,6 +9,7 @@ import {
   resolveSafeLocalPath,
   storeDocumentFile,
 } from './storage.ts';
+import { decryptPdfBufferWithPassword, inspectPdfProtection } from './pdfProtection.ts';
 
 export { ARCHIVES_DIR, UPLOADS_DIR };
 
@@ -223,10 +224,23 @@ export async function generateSearchableArchivePdf(
 
   let pdfDoc: PDFDocument | null = null;
 
-  // Case 1: Original is a PDF — load original pages & embed invisible OCR text layer
+  // Case 1: Original is a PDF — ensure unencrypted, then load pages & embed invisible OCR text layer
   if (hasBinaryUpload && originalBuffer && mime === 'application/pdf') {
+    const protection = await inspectPdfProtection(originalBuffer);
+    if (protection === 'password_required') {
+      throw new Error(
+        'Das PDF ist passwortgeschützt. Bitte entsperren Sie das Dokument zuerst, bevor ein Archiv-PDF erzeugt wird.'
+      );
+    }
+    let cleanPdfBuffer = originalBuffer;
+    if (protection === 'owner_restricted') {
+      const stripped = await decryptPdfBufferWithPassword(originalBuffer, '');
+      if (stripped.ok) {
+        cleanPdfBuffer = stripped.decryptedBuffer;
+      }
+    }
     try {
-      pdfDoc = await PDFDocument.load(originalBuffer, { ignoreEncryption: true });
+      pdfDoc = await PDFDocument.load(cleanPdfBuffer, { ignoreEncryption: false });
       const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
       const pages = pdfDoc.getPages();
       if (effectiveText && pages.length > 0) {

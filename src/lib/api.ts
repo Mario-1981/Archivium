@@ -44,8 +44,29 @@ export async function apiRequest<T = unknown>(
   return (await response.text()) as unknown as T;
 }
 
-export async function fetchAuthenticatedFileBlob(url: string): Promise<{
+function isPdfMagicBytes(bytes: Uint8Array): boolean {
+  if (bytes.length < 5) return false;
+  const limit = Math.min(bytes.length - 4, 1024);
+  for (let i = 0; i < limit; i += 1) {
+    if (
+      bytes[i] === 0x25 && // %
+      bytes[i + 1] === 0x50 && // P
+      bytes[i + 2] === 0x44 && // D
+      bytes[i + 3] === 0x46 && // F
+      bytes[i + 4] === 0x2d // -
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function fetchAuthenticatedFileBlob(
+  url: string,
+  signal?: AbortSignal
+): Promise<{
   blob: Blob;
+  bytes: Uint8Array;
   contentType: string;
   hasStoredFile: boolean;
 }> {
@@ -53,7 +74,7 @@ export async function fetchAuthenticatedFileBlob(url: string): Promise<{
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
-  const res = await fetch(url, { headers });
+  const res = await fetch(url, { headers, signal });
   if (!res.ok) {
     let errMsg = `Vorschau konnte nicht geladen werden (${res.status})`;
     try {
@@ -64,13 +85,29 @@ export async function fetchAuthenticatedFileBlob(url: string): Promise<{
     }
     throw new Error(errMsg);
   }
-  const contentType = (res.headers.get('content-type') || 'application/octet-stream')
+  let contentType = (res.headers.get('content-type') || 'application/octet-stream')
     .split(';')[0]
     .trim()
     .toLowerCase();
-  const hasStoredFile = res.headers.get('x-archivium-has-file') === '1';
-  const blob = await res.blob();
-  return { blob, contentType, hasStoredFile };
+  const arrayBuffer = await res.arrayBuffer();
+  const bytes = new Uint8Array(arrayBuffer);
+  if (
+    (!contentType ||
+      contentType === 'application/octet-stream' ||
+      contentType === 'binary/octet-stream') &&
+    isPdfMagicBytes(bytes)
+  ) {
+    contentType = 'application/pdf';
+  }
+  const hasFileHeader = res.headers.get('x-archivium-has-file');
+  const hasStoredFile =
+    hasFileHeader === '1'
+      ? true
+      : hasFileHeader === '0'
+        ? false
+        : contentType === 'application/pdf' || contentType.startsWith('image/');
+  const blob = new Blob([bytes], { type: contentType || 'application/octet-stream' });
+  return { blob, bytes, contentType, hasStoredFile };
 }
 
 export async function downloadAuthenticatedFile(url: string, fallbackFilename: string): Promise<void> {

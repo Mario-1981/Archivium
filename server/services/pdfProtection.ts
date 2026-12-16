@@ -225,11 +225,12 @@ export async function inspectPdfProtection(pdfBuffer: Buffer): Promise<PdfProtec
   if (!pdfBuffer || pdfBuffer.length < 8) return 'invalid';
 
   try {
-    const qpdf = await createIsolatedQpdfInstance();
-    qpdf.FS.writeFile('/in.pdf', new Uint8Array(pdfBuffer));
+    const checkQpdf = await createIsolatedQpdfInstance();
+    checkQpdf.FS.writeFile('/in.pdf', new Uint8Array(pdfBuffer));
 
-    const encRc = invokeQpdfMainSafe(qpdf, ['--is-encrypted', '/in.pdf']);
-    if (encRc === 2) {
+    const encRc = invokeQpdfMainSafe(checkQpdf, ['--is-encrypted', '/in.pdf']);
+    const qpdfConfirmedEncrypted = encRc === 0 || encRc === 3;
+    if (!qpdfConfirmedEncrypted && encRc === 2) {
       // QPDF exit code 2 for --is-encrypted means NOT encrypted (or not a valid PDF)
       const head = pdfBuffer.subarray(0, Math.min(pdfBuffer.length, 1024)).toString('latin1');
       if (head.includes('%PDF-') && !bufferLooksEncryptedPdf(pdfBuffer)) {
@@ -237,10 +238,20 @@ export async function inspectPdfProtection(pdfBuffer: Buffer): Promise<PdfProtec
       }
     }
 
-    // Try decrypting with empty password (handles owner-only restrictions cleanly)
-    const emptyRc = invokeQpdfMainSafe(qpdf, ['--password=', '--decrypt', '/in.pdf', '/out.pdf']);
+    // Try decrypting with empty password on a fresh QPDF instance (handles owner-only restrictions cleanly)
+    const emptyQpdf = await createIsolatedQpdfInstance();
+    emptyQpdf.FS.writeFile('/in.pdf', new Uint8Array(pdfBuffer));
+    const emptyRc = invokeQpdfMainSafe(emptyQpdf, ['--password=', '--decrypt', '/in.pdf', '/out.pdf']);
     if (emptyRc === 0 || emptyRc === 3) {
-      return encRc === 0 ? 'owner_restricted' : 'plain';
+      return qpdfConfirmedEncrypted ? 'owner_restricted' : 'plain';
+    }
+
+    // If QPDF confirmed encryption OR empty-password decryption failed on a PDF containing
+    // an /Encrypt dictionary (e.g., linearized AES-256 / RC4-128 PDFs where qpdf --is-encrypted
+    // exits with code 2 "invalid password"), require a user password directly.
+    // Do NOT let pdf-lib override this back to 'plain' (pdf-lib misses encryption on linearized PDFs).
+    if (qpdfConfirmedEncrypted || bufferLooksEncryptedPdf(pdfBuffer)) {
+      return 'password_required';
     }
 
     // Confirm with pdf-lib whether encryption is the actual reason (vs. corrupt file)
@@ -268,6 +279,37 @@ export async function inspectPdfProtection(pdfBuffer: Buffer): Promise<PdfProtec
   }
 }
 
+async function runSingleQpdfDecryptAttempt(
+  pdfBuffer: Buffer,
+  passwordArgs: string[]
+): Promise<Buffer | null> {
+  const qpdf = await createIsolatedQpdfInstance();
+  qpdf.FS.writeFile('/in.pdf', new Uint8Array(pdfBuffer));
+
+  const rc = invokeQpdfMainSafe(qpdf, [...passwordArgs, '--decrypt', '/in.pdf', '/out.pdf']);
+  // QPDF returns 0 on success, 3 on success with minor warnings
+  if (rc !== 0 && rc !== 3) {
+    return null;
+  }
+
+  const outBytes = qpdf.FS.readFile('/out.pdf');
+  if (!outBytes || outBytes.byteLength < 16) {
+    return null;
+  }
+  // Always copy out of WASM memory into an independent Node Buffer
+  const decryptedBuffer = Buffer.from(outBytes);
+
+  // Double-check that encryption was genuinely removed
+  const verifyQpdf = await createIsolatedQpdfInstance();
+  verifyQpdf.FS.writeFile('/verify.pdf', new Uint8Array(decryptedBuffer));
+  const stillEncRc = invokeQpdfMainSafe(verifyQpdf, ['--is-encrypted', '/verify.pdf']);
+  if (stillEncRc === 0 || stillEncRc === 3) {
+    return null;
+  }
+
+  return decryptedBuffer;
+}
+
 /**
  * Attempts to decrypt a password-protected PDF buffer using the given password and
  * returns a clean, permanently unencrypted PDF buffer.
@@ -277,30 +319,25 @@ export async function decryptPdfBufferWithPassword(
   password: string
 ): Promise<{ ok: true; decryptedBuffer: Buffer } | { ok: false }> {
   try {
-    const qpdf = await createIsolatedQpdfInstance();
-    qpdf.FS.writeFile('/in.pdf', new Uint8Array(pdfBuffer));
-
-    const rc = invokeQpdfMainSafe(qpdf, [`--password=${password}`, '--decrypt', '/in.pdf', '/out.pdf']);
-    // QPDF returns 0 on success, 3 on success with minor warnings
-    if (rc !== 0 && rc !== 3) {
-      return { ok: false };
+    const primary = await runSingleQpdfDecryptAttempt(pdfBuffer, [`--password=${password}`]);
+    if (primary) {
+      return { ok: true, decryptedBuffer: primary };
     }
 
-    const outBytes = qpdf.FS.readFile('/out.pdf');
-    if (!outBytes || outBytes.byteLength < 16) {
-      return { ok: false };
+    // Legacy R=2/3/4 PDFs (RC4 / AES-128) often encode non-ASCII passwords (e.g. German umlauts)
+    // in ISO-8859-1 / Latin-1 instead of UTF-8. Retry using raw Latin-1 hex bytes.
+    if (/[^\x00-\x7f]/.test(password)) {
+      const latin1Hex = Buffer.from(password, 'latin1').toString('hex');
+      const latin1Attempt = await runSingleQpdfDecryptAttempt(pdfBuffer, [
+        '--password-mode=hex-bytes',
+        `--password=${latin1Hex}`,
+      ]);
+      if (latin1Attempt) {
+        return { ok: true, decryptedBuffer: latin1Attempt };
+      }
     }
-    const decryptedBuffer = Buffer.from(outBytes.buffer, outBytes.byteOffset, outBytes.byteLength);
 
-    // Double-check that encryption was genuinely removed
-    const verifyQpdf = await createIsolatedQpdfInstance();
-    verifyQpdf.FS.writeFile('/verify.pdf', new Uint8Array(decryptedBuffer));
-    const stillEncRc = invokeQpdfMainSafe(verifyQpdf, ['--is-encrypted', '/verify.pdf']);
-    if (stillEncRc === 0) {
-      return { ok: false };
-    }
-
-    return { ok: true, decryptedBuffer };
+    return { ok: false };
   } catch {
     return { ok: false };
   }
