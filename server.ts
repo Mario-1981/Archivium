@@ -534,8 +534,8 @@ async function startServer(): Promise<void> {
   const userCount = await db.get<{ count: number }>('SELECT COUNT(*) as count FROM users');
   if ((userCount?.count || 0) === 0 && process.env.ADMIN_INITIAL_PASSWORD) {
     const res = await db.run(
-      `INSERT INTO users (username, email, display_name, password_hash, permissions_json)
-       VALUES (?, NULL, ?, ?, ?)`,
+      `INSERT INTO users (username, email, display_name, password_hash, permissions_json, totp_recovery_hashes)
+       VALUES (?, NULL, ?, ?, ?, '[]')`,
       [
         'admin',
         'Administrator',
@@ -728,8 +728,8 @@ async function startServer(): Promise<void> {
 
       const normalizedEmail = d.email && d.email.trim() ? d.email.trim().toLowerCase() : null;
       const inserted = await db.run(
-        `INSERT INTO users (username, email, display_name, password_hash, permissions_json, last_login_at)
-         VALUES (?, ?, ?, ?, ?, datetime('now'))`,
+        `INSERT INTO users (username, email, display_name, password_hash, permissions_json, totp_recovery_hashes, last_login_at)
+         VALUES (?, ?, ?, ?, ?, '[]', datetime('now'))`,
         [
           normalizeUsername(d.username),
           normalizedEmail,
@@ -1799,8 +1799,8 @@ async function startServer(): Promise<void> {
         const defaultPerms = JSON.stringify(['documents.read', 'documents.write', 'calendar.read']);
         const inserted = await db.run(
           `INSERT INTO users
-            (username, email, display_name, password_hash, permissions_json, is_active, sso_provider_id, sso_subject)
-           VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+            (username, email, display_name, password_hash, permissions_json, totp_recovery_hashes, is_active, sso_provider_id, sso_subject)
+           VALUES (?, ?, ?, ?, ?, '[]', 1, ?, ?)`,
           [
             username,
             rawEmail,
@@ -2218,8 +2218,8 @@ async function startServer(): Promise<void> {
         `INSERT INTO documents (
           archive_serial_number, title, original_filename, stored_filename, mime_type,
           file_size, checksum, owner_id, correspondent_id, document_type_id, document_date,
-          ocr_raw_text, ocr_status, ocr_verification_notes, ocr_confidence
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ocr_raw_text, ocr_verified_text, ocr_status, ocr_verification_notes, ocr_confidence, ai_summary
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, '')`,
         [
           asn,
           title,
@@ -4751,8 +4751,8 @@ async function startServer(): Promise<void> {
       const normalizedEmail = d.email && d.email.trim() ? d.email.trim().toLowerCase() : null;
       try {
         const inserted = await db.run(
-          `INSERT INTO users (username, email, display_name, password_hash, permissions_json)
-           VALUES (?, ?, ?, ?, ?)`,
+          `INSERT INTO users (username, email, display_name, password_hash, permissions_json, totp_recovery_hashes)
+           VALUES (?, ?, ?, ?, ?, '[]')`,
           [
             normalizeUsername(d.username),
             normalizedEmail,

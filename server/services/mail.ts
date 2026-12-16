@@ -952,8 +952,8 @@ export async function ingestMailItemAsDocuments(
         `INSERT INTO documents (
           archive_serial_number, title, original_filename, stored_filename, mime_type,
           file_size, checksum, owner_id, correspondent_id, document_date,
-          ocr_raw_text, ocr_status, ocr_verification_notes, ocr_confidence
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+          ocr_raw_text, ocr_verified_text, ocr_status, ocr_verification_notes, ocr_confidence, ai_summary
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 0, '')`,
         [
           asn,
           docTitle,
@@ -1111,8 +1111,8 @@ export async function ingestMailItemAsDocuments(
     `INSERT INTO documents (
       archive_serial_number, title, original_filename, stored_filename, mime_type,
       file_size, checksum, owner_id, correspondent_id, document_date,
-      ocr_raw_text, ocr_status, ocr_verification_notes, ocr_confidence
-    ) VALUES (?, ?, ?, ?, 'application/pdf', ?, ?, ?, ?, ?, ?, 'extracted', ?, 100)`,
+      ocr_raw_text, ocr_verified_text, ocr_status, ocr_verification_notes, ocr_confidence, ai_summary
+    ) VALUES (?, ?, ?, ?, 'application/pdf', ?, ?, ?, ?, ?, ?, '', 'extracted', ?, 100, '')`,
     [
       asn,
       subject.slice(0, 220),

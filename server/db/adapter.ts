@@ -346,11 +346,11 @@ CREATE TABLE IF NOT EXISTS users (
   email VARCHAR(255) NULL,
   display_name VARCHAR(255) NOT NULL,
   password_hash TEXT NOT NULL,
-  permissions_json LONGTEXT NOT NULL,
+  permissions_json LONGTEXT NOT NULL DEFAULT '[]',
   is_active TINYINT(1) NOT NULL DEFAULT 1,
   totp_enabled TINYINT(1) NOT NULL DEFAULT 0,
   totp_secret VARCHAR(255) NULL,
-  totp_recovery_hashes LONGTEXT NOT NULL,
+  totp_recovery_hashes LONGTEXT NOT NULL DEFAULT '[]',
   sso_provider_id BIGINT NULL,
   sso_subject VARCHAR(255) NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -374,7 +374,7 @@ CREATE TABLE IF NOT EXISTS passkeys (
   public_key TEXT NOT NULL,
   sign_count BIGINT NOT NULL DEFAULT 0,
   device_name VARCHAR(255) NOT NULL,
-  transports_json TEXT NOT NULL,
+  transports_json TEXT NOT NULL DEFAULT '[]',
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   last_used_at DATETIME NULL,
   CONSTRAINT fk_passkeys_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -406,8 +406,8 @@ CREATE TABLE IF NOT EXISTS sso_providers (
 CREATE TABLE IF NOT EXISTS user_groups (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(255) NOT NULL UNIQUE,
-  description TEXT NOT NULL,
-  permissions_json LONGTEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  permissions_json LONGTEXT NOT NULL DEFAULT '[]',
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -429,7 +429,7 @@ CREATE TABLE IF NOT EXISTS correspondents (
 CREATE TABLE IF NOT EXISTS document_types (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(255) NOT NULL UNIQUE,
-  description TEXT NOT NULL
+  description TEXT NOT NULL DEFAULT ''
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -460,12 +460,12 @@ CREATE TABLE IF NOT EXISTS documents (
   correspondent_id BIGINT NULL,
   document_type_id BIGINT NULL,
   document_date VARCHAR(32) NULL,
-  ocr_raw_text LONGTEXT NOT NULL,
-  ocr_verified_text LONGTEXT NOT NULL,
+  ocr_raw_text LONGTEXT NOT NULL DEFAULT '',
+  ocr_verified_text LONGTEXT NOT NULL DEFAULT '',
   ocr_status VARCHAR(32) NOT NULL DEFAULT 'pending',
-  ocr_verification_notes TEXT NOT NULL,
+  ocr_verification_notes TEXT NOT NULL DEFAULT '',
   ocr_confidence INT NOT NULL DEFAULT 0,
-  ai_summary TEXT NOT NULL,
+  ai_summary TEXT NOT NULL DEFAULT '',
   ai_categorized TINYINT(1) NOT NULL DEFAULT 0,
   embedding_json LONGTEXT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -510,7 +510,7 @@ CREATE TABLE IF NOT EXISTS calendar_sync_sources (
   enabled TINYINT(1) NOT NULL DEFAULT 1,
   last_synced_at VARCHAR(64) NULL,
   last_sync_status VARCHAR(32) NOT NULL DEFAULT 'idle',
-  last_sync_message TEXT NOT NULL,
+  last_sync_message TEXT NOT NULL DEFAULT '',
   last_event_count INT NOT NULL DEFAULT 0,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_css_owner FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
@@ -532,7 +532,7 @@ CREATE TABLE IF NOT EXISTS calendar_events (
   document_id BIGINT NULL,
   owner_id BIGINT NULL,
   title VARCHAR(255) NOT NULL,
-  description TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
   event_date VARCHAR(32) NOT NULL,
   event_time VARCHAR(16) NULL,
   category VARCHAR(64) NOT NULL DEFAULT 'Frist',
@@ -557,9 +557,9 @@ CREATE TABLE IF NOT EXISTS async_jobs (
   status VARCHAR(32) NOT NULL DEFAULT 'queued',
   attempts INT NOT NULL DEFAULT 0,
   max_attempts INT NOT NULL DEFAULT 3,
-  payload_json LONGTEXT NOT NULL,
-  result_summary TEXT NOT NULL,
-  error_message TEXT NOT NULL,
+  payload_json LONGTEXT NOT NULL DEFAULT '{}',
+  result_summary TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
   duration_ms INT NOT NULL DEFAULT 0,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   started_at DATETIME NULL,
@@ -579,11 +579,11 @@ CREATE TABLE IF NOT EXISTS email_accounts (
   imap_username VARCHAR(255) NOT NULL,
   folder VARCHAR(255) NOT NULL DEFAULT 'INBOX',
   only_unread TINYINT(1) NOT NULL DEFAULT 1,
-  sender_filter TEXT NOT NULL,
-  subject_filter TEXT NOT NULL,
+  sender_filter TEXT NOT NULL DEFAULT '',
+  subject_filter TEXT NOT NULL DEFAULT '',
   attachment_only TINYINT(1) NOT NULL DEFAULT 1,
   save_matching_email_as_pdf TINYINT(1) NOT NULL DEFAULT 1,
-  email_pdf_keywords TEXT NOT NULL,
+  email_pdf_keywords TEXT NOT NULL DEFAULT '',
   post_action VARCHAR(32) NOT NULL DEFAULT 'mark_read',
   move_to_folder VARCHAR(255) NOT NULL DEFAULT '',
   auto_poll_minutes INT NOT NULL DEFAULT 15,
@@ -592,7 +592,7 @@ CREATE TABLE IF NOT EXISTS email_accounts (
   enabled TINYINT(1) NOT NULL DEFAULT 1,
   last_polled_at VARCHAR(64) NULL,
   last_poll_status VARCHAR(32) NOT NULL DEFAULT 'idle',
-  last_poll_message TEXT NOT NULL,
+  last_poll_message TEXT NOT NULL DEFAULT '',
   total_imported_docs INT NOT NULL DEFAULT 0,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_ea_owner FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
@@ -609,9 +609,9 @@ CREATE TABLE IF NOT EXISTS email_import_logs (
   message_from VARCHAR(255) NOT NULL DEFAULT '',
   message_date VARCHAR(32) NULL,
   attachments_imported INT NOT NULL DEFAULT 0,
-  document_ids_json TEXT NOT NULL,
+  document_ids_json TEXT NOT NULL DEFAULT '[]',
   status VARCHAR(32) NOT NULL DEFAULT 'imported',
-  notes TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE KEY uq_eil_acc_uid (account_id, message_uid),
   CONSTRAINT fk_eil_account FOREIGN KEY (account_id) REFERENCES email_accounts(id) ON DELETE CASCADE,
@@ -643,7 +643,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
   name VARCHAR(120) NOT NULL,
   key_prefix VARCHAR(32) NOT NULL,
   key_hash VARCHAR(128) NOT NULL UNIQUE,
-  scopes_json TEXT NOT NULL,
+  scopes_json TEXT NOT NULL DEFAULT '[]',
   expires_at VARCHAR(64) NULL,
   last_used_at VARCHAR(64) NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -1004,7 +1004,21 @@ export async function ensureMariaDbDatabaseAndSchema(
         !s.toUpperCase().startsWith('USE ')
     );
   for (const stmt of statements) {
-    await adapter.exec(stmt);
+    try {
+      await adapter.exec(stmt);
+    } catch (err: unknown) {
+      const mysqlErr = err as { errno?: number; code?: string };
+      // MySQL 8.0 compatibility fallback when TEXT/LONGTEXT literal DEFAULT is disallowed (errno 1101)
+      if (mysqlErr?.errno === 1101 || mysqlErr?.code === 'ER_BLOB_CANT_HAVE_DEFAULT') {
+        const compatStmt = stmt.replace(
+          /\b(LONGTEXT|TEXT)\s+NOT\s+NULL\s+DEFAULT\s+'([^']*)'/gi,
+          '$1 NULL'
+        );
+        await adapter.exec(compatStmt);
+      } else {
+        throw err;
+      }
+    }
   }
   await ensureSchemaUpgrades(adapter);
   return adapter;
@@ -1530,6 +1544,72 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
       INDEX idx_upp_user (user_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+
+  // Ensure existing MariaDB TEXT/LONGTEXT columns carry safe defaults so strict-mode INSERTs never fail
+  // (fixes ER_NO_DEFAULT_FOR_FIELD e.g. "Field 'totp_recovery_hashes' doesn't have a default value")
+  const textDefaultFixes: ReadonlyArray<{
+    table: string;
+    column: string;
+    sqlType: 'TEXT' | 'LONGTEXT';
+    defaultValue: string;
+  }> = [
+    { table: 'users', column: 'permissions_json', sqlType: 'LONGTEXT', defaultValue: '[]' },
+    { table: 'users', column: 'totp_recovery_hashes', sqlType: 'LONGTEXT', defaultValue: '[]' },
+    { table: 'passkeys', column: 'transports_json', sqlType: 'TEXT', defaultValue: '[]' },
+    { table: 'user_groups', column: 'description', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'user_groups', column: 'permissions_json', sqlType: 'LONGTEXT', defaultValue: '[]' },
+    { table: 'document_types', column: 'description', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'documents', column: 'ocr_raw_text', sqlType: 'LONGTEXT', defaultValue: '' },
+    { table: 'documents', column: 'ocr_verified_text', sqlType: 'LONGTEXT', defaultValue: '' },
+    { table: 'documents', column: 'ocr_verification_notes', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'documents', column: 'ai_summary', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'calendar_sync_sources', column: 'last_sync_message', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'calendar_events', column: 'description', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'async_jobs', column: 'payload_json', sqlType: 'LONGTEXT', defaultValue: '{}' },
+    { table: 'async_jobs', column: 'result_summary', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'async_jobs', column: 'error_message', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'email_accounts', column: 'sender_filter', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'email_accounts', column: 'subject_filter', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'email_accounts', column: 'email_pdf_keywords', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'email_accounts', column: 'last_poll_message', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'email_import_logs', column: 'document_ids_json', sqlType: 'TEXT', defaultValue: '[]' },
+    { table: 'email_import_logs', column: 'notes', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'api_keys', column: 'scopes_json', sqlType: 'TEXT', defaultValue: '[]' },
+  ];
+
+  const existingMeta = await adapter.query<{
+    TABLE_NAME: string;
+    COLUMN_NAME: string;
+    IS_NULLABLE: string;
+    COLUMN_DEFAULT: string | null;
+  }>(
+    `SELECT TABLE_NAME, COLUMN_NAME, IS_NULLABLE, COLUMN_DEFAULT
+     FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE()`
+  );
+  const metaMap = new Map<string, { isNullable: boolean; hasDefault: boolean }>();
+  for (const row of existingMeta) {
+    metaMap.set(`${String(row.TABLE_NAME).toLowerCase()}.${String(row.COLUMN_NAME).toLowerCase()}`, {
+      isNullable: String(row.IS_NULLABLE).toUpperCase() === 'YES',
+      hasDefault: row.COLUMN_DEFAULT !== null && row.COLUMN_DEFAULT !== undefined,
+    });
+  }
+
+  for (const fix of textDefaultFixes) {
+    const info = metaMap.get(`${fix.table}.${fix.column}`);
+    if (!info || info.hasDefault || info.isNullable) continue;
+    const escapedDefault = fix.defaultValue.replace(/'/g, "''");
+    try {
+      await adapter.exec(
+        `ALTER TABLE \`${fix.table}\` MODIFY COLUMN \`${fix.column}\` ${fix.sqlType} NOT NULL DEFAULT '${escapedDefault}'`
+      );
+    } catch {
+      // Fallback for MySQL servers that disallow DEFAULT on TEXT/LONGTEXT columns
+      await adapter
+        .exec(`ALTER TABLE \`${fix.table}\` MODIFY COLUMN \`${fix.column}\` ${fix.sqlType} NULL`)
+        .catch(() => {});
+    }
+  }
 }
 
 const DEFAULT_CALENDAR_CATEGORIES: ReadonlyArray<{

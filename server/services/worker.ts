@@ -30,8 +30,8 @@ export async function enqueueJob(
   payload: Record<string, unknown> = {}
 ): Promise<number> {
   const res = await db.run(
-    `INSERT INTO async_jobs (document_id, job_type, status, payload_json)
-     VALUES (?, ?, 'queued', ?)`,
+    `INSERT INTO async_jobs (document_id, job_type, status, payload_json, result_summary, error_message)
+     VALUES (?, ?, 'queued', ?, '', '')`,
     [documentId, jobType, JSON.stringify(payload)]
   );
   scheduleWorkerTick(db);
@@ -148,7 +148,10 @@ async function getOrCreateByName(
   );
   if (existing) return existing.id;
 
-  const inserted = await db.run(`INSERT INTO ${table} (name) VALUES (?)`, [clean]);
+  const inserted =
+    table === 'document_types'
+      ? await db.run(`INSERT INTO document_types (name, description) VALUES (?, '')`, [clean])
+      : await db.run(`INSERT INTO ${table} (name) VALUES (?)`, [clean]);
   return inserted.lastInsertRowid;
 }
 

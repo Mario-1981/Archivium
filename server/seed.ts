@@ -135,7 +135,7 @@ export async function seedInitialWorkspaceData(db: DbAdapter, adminUserId: numbe
     if (existing) {
       typeIds[name] = existing.id;
     } else {
-      const r = await db.run('INSERT INTO document_types (name) VALUES (?)', [name]);
+      const r = await db.run("INSERT INTO document_types (name, description) VALUES (?, '')", [name]);
       typeIds[name] = r.lastInsertRowid;
     }
   }
@@ -354,14 +354,14 @@ export async function seedInitialWorkspaceData(db: DbAdapter, adminUserId: numbe
 
     // Seed completed pipeline history for realistic async job log
     await db.run(
-      `INSERT INTO async_jobs (document_id, job_type, status, attempts, result_summary, duration_ms, started_at, completed_at)
-       VALUES (?, 'ocr_extract', 'completed', 1, ?, 380, datetime('now', '-2 hours'), datetime('now', '-2 hours'))`,
+      `INSERT INTO async_jobs (document_id, job_type, status, attempts, payload_json, result_summary, error_message, duration_ms, started_at, completed_at)
+       VALUES (?, 'ocr_extract', 'completed', 1, '{}', ?, '', 380, datetime('now', '-2 hours'), datetime('now', '-2 hours'))`,
       [docId, `OCR extrahiert (${item.ocrRaw.length} Zeichen, ${item.confidence}% Konfidenz)`]
     );
     if (item.ocrStatus === 'ai_verified') {
       await db.run(
-        `INSERT INTO async_jobs (document_id, job_type, status, attempts, result_summary, duration_ms, started_at, completed_at)
-         VALUES (?, 'ai_ocr_verify', 'completed', 1, ?, 640, datetime('now', '-2 hours'), datetime('now', '-2 hours'))`,
+        `INSERT INTO async_jobs (document_id, job_type, status, attempts, payload_json, result_summary, error_message, duration_ms, started_at, completed_at)
+         VALUES (?, 'ai_ocr_verify', 'completed', 1, '{}', ?, '', 640, datetime('now', '-2 hours'), datetime('now', '-2 hours'))`,
         [docId, item.ocrNotes]
       );
     }
