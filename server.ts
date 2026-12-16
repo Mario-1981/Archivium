@@ -400,6 +400,9 @@ async function enrichDocuments(
   );
   const userMap = new Map(users.map((u) => [u.id, u]));
 
+  const allGroups = await db.query<{ id: number; name: string }>('SELECT id, name FROM groups');
+  const groupMap = new Map(allGroups.map((g) => [g.id, g.name]));
+
   const corrs = await db.query<{ id: number; name: string }>('SELECT id, name FROM correspondents');
   const corrMap = new Map(corrs.map((c) => [c.id, c.name]));
 
@@ -443,6 +446,8 @@ async function enrichDocuments(
       document_id: number;
       principal_type: string;
       principal_id: number;
+      principal_name: string | null;
+      principal_username: string | null;
       access_level: string;
       can_read: boolean;
       can_write: boolean;
@@ -462,12 +467,21 @@ async function enrichDocuments(
       p.can_delete !== undefined && p.can_delete !== null
         ? Number(p.can_delete) === 1
         : p.access_level === 'admin';
+    const principalUser =
+      p.principal_type === 'user' ? userMap.get(Number(p.principal_id)) || null : null;
+    const principalName =
+      p.principal_type === 'group'
+        ? groupMap.get(Number(p.principal_id)) || null
+        : principalUser?.display_name || null;
+    const principalUsername = principalUser?.username || null;
     const list = permsByDoc.get(p.document_id) || [];
     list.push({
       id: p.id,
       document_id: p.document_id,
       principal_type: p.principal_type,
       principal_id: p.principal_id,
+      principal_name: principalName,
+      principal_username: principalUsername,
       access_level: p.access_level,
       can_read: canRead,
       can_write: canWrite,

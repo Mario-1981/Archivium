@@ -67,6 +67,8 @@ export interface DocumentPermission {
   id?: number;
   principal_type: 'user' | 'group';
   principal_id: number;
+  principal_name?: string | null;
+  principal_username?: string | null;
   access_level?: 'read' | 'write' | 'admin';
   can_read: boolean;
   can_write: boolean;

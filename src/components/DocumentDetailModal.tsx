@@ -1594,23 +1594,83 @@ export function DocumentDetailModal({
             </div>
           ) : tab === 'acl' ? (
             <div className="space-y-6">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Dokument-Eigentümer
-                </label>
-                <select
-                  disabled={!effectiveCanChangeOwner}
-                  value={ownerId}
-                  onChange={(e) => setOwnerId(e.target.value)}
-                  className="w-full max-w-md px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 disabled:opacity-65"
-                >
-                  <option value="">Kein Eigentümer zugewiesen</option>
-                  {users.map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.display_name} (@{u.username})
-                    </option>
-                  ))}
-                </select>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 max-w-md">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Dokument-Eigentümer
+                  </label>
+                  {!effectiveCanChangeOwner && (
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Nur lesbar
+                    </span>
+                  )}
+                </div>
+                {effectiveCanChangeOwner ? (
+                  <select
+                    value={ownerId}
+                    onChange={(e) => setOwnerId(e.target.value)}
+                    className="w-full max-w-md px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="">Kein Eigentümer zugewiesen</option>
+                    {ownerId && !users.some((u) => String(u.id) === ownerId) && (
+                      <option value={ownerId}>
+                        {doc.owner_name}
+                        {doc.owner_username ? ` (@${doc.owner_username})` : ''}
+                      </option>
+                    )}
+                    {users.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.display_name} (@{u.username})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="w-full max-w-md px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 flex items-center justify-between gap-2">
+                    <span className="font-medium truncate">
+                      {doc.owner_id ? (
+                        <>
+                          {doc.owner_name}
+                          {doc.owner_username ? (
+                            <span className="font-normal text-slate-500 dark:text-slate-400">
+                              {' '}
+                              (@{doc.owner_username})
+                            </span>
+                          ) : null}
+                        </>
+                      ) : (
+                        <span className="font-normal text-slate-500 dark:text-slate-400">
+                          Kein Eigentümer zugewiesen
+                        </span>
+                      )}
+                    </span>
+                    {doc.access?.isOwner && (
+                      <span className="text-[11px] font-medium text-teal-700 dark:text-teal-400 shrink-0">
+                        Sie
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {doc.access && (
+                  <div className="max-w-md px-3 py-2 rounded-lg bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800/80 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                    <span className="text-slate-500 dark:text-slate-400 font-medium">
+                      Ihre Rechte an diesem Dokument:
+                    </span>
+                    <span className="text-slate-800 dark:text-slate-200">
+                      {[
+                        doc.access.canRead ? 'Lesen' : null,
+                        doc.access.canDownload ? 'Herunterladen' : null,
+                        doc.access.canWrite ? 'Bearbeiten' : null,
+                        doc.access.canDelete ? 'Löschen' : null,
+                        doc.access.canShare ? 'Freigeben' : null,
+                        doc.access.canChangeOwner ? 'Eigentümer ändern' : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ') || 'Keine'}
+                    </span>
+                  </div>
+                )}
+
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   Standardmäßig sehen Benutzer nur ihre eigenen Dokumente. Konten oder Gruppen mit
                   dem Recht „Alle Dokumente im Archiv sehen“ (z.B. Administratoren, Buchhaltung)
@@ -1734,13 +1794,18 @@ export function DocumentDetailModal({
                         <th className="py-2.5 px-3 text-center font-medium">Lesen</th>
                         <th className="py-2.5 px-3 text-center font-medium">Bearbeiten</th>
                         <th className="py-2.5 px-3 text-center font-medium">Löschen</th>
-                        <th className="py-2.5 px-4 text-right font-medium">Aktion</th>
+                        {effectiveCanShare && (
+                          <th className="py-2.5 px-4 text-right font-medium">Aktion</th>
+                        )}
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                       {aclList.length === 0 ? (
                         <tr>
-                          <td colSpan={6} className="py-6 text-center text-xs text-slate-500">
+                          <td
+                            colSpan={effectiveCanShare ? 6 : 5}
+                            className="py-6 text-center text-xs text-slate-500"
+                          >
                             Keine expliziten Freigaben — Zugriff nur für Eigentümer sowie Konten
                             und Gruppen mit allgemeiner Archiv-Einsicht.
                           </td>
@@ -1753,11 +1818,16 @@ export function DocumentDetailModal({
                               : null;
                           const label =
                             rule.principal_type === 'group'
-                              ? groups.find((g) => g.id === rule.principal_id)?.name ||
+                              ? rule.principal_name ||
+                                groups.find((g) => g.id === rule.principal_id)?.name ||
                                 `Gruppe #${rule.principal_id}`
-                              : targetUser
-                                ? `${targetUser.display_name} (@${targetUser.username})`
-                                : `Benutzer #${rule.principal_id}`;
+                              : rule.principal_name
+                                ? rule.principal_username
+                                  ? `${rule.principal_name} (@${rule.principal_username})`
+                                  : rule.principal_name
+                                : targetUser
+                                  ? `${targetUser.display_name} (@${targetUser.username})`
+                                  : `Benutzer #${rule.principal_id}`;
                           return (
                             <tr key={`${rule.principal_type}-${rule.principal_id}-${idx}`}>
                               <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100">
@@ -1767,37 +1837,67 @@ export function DocumentDetailModal({
                                 {rule.principal_type === 'group' ? 'Gruppe' : 'Benutzer'}
                               </td>
                               <td className="py-2.5 px-3 text-center">
-                                <input
-                                  type="checkbox"
-                                  aria-label={`Lesen für ${label}`}
-                                  disabled={!effectiveCanShare}
-                                  checked={rule.can_read}
-                                  onChange={() => toggleAclRuleFlag(idx, 'can_read')}
-                                  className="rounded border-slate-300 text-teal-700 cursor-pointer disabled:cursor-default"
-                                />
+                                {effectiveCanShare ? (
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Lesen für ${label}`}
+                                    checked={rule.can_read}
+                                    onChange={() => toggleAclRuleFlag(idx, 'can_read')}
+                                    className="rounded border-slate-300 text-teal-700 cursor-pointer"
+                                  />
+                                ) : rule.can_read ? (
+                                  <Check
+                                    className="w-4 h-4 text-teal-700 dark:text-teal-400 mx-auto"
+                                    aria-label="Ja"
+                                  />
+                                ) : (
+                                  <span className="text-xs text-slate-400" aria-label="Nein">
+                                    —
+                                  </span>
+                                )}
                               </td>
                               <td className="py-2.5 px-3 text-center">
-                                <input
-                                  type="checkbox"
-                                  aria-label={`Bearbeiten für ${label}`}
-                                  disabled={!effectiveCanShare}
-                                  checked={rule.can_write}
-                                  onChange={() => toggleAclRuleFlag(idx, 'can_write')}
-                                  className="rounded border-slate-300 text-teal-700 cursor-pointer disabled:cursor-default"
-                                />
+                                {effectiveCanShare ? (
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Bearbeiten für ${label}`}
+                                    checked={rule.can_write}
+                                    onChange={() => toggleAclRuleFlag(idx, 'can_write')}
+                                    className="rounded border-slate-300 text-teal-700 cursor-pointer"
+                                  />
+                                ) : rule.can_write ? (
+                                  <Check
+                                    className="w-4 h-4 text-teal-700 dark:text-teal-400 mx-auto"
+                                    aria-label="Ja"
+                                  />
+                                ) : (
+                                  <span className="text-xs text-slate-400" aria-label="Nein">
+                                    —
+                                  </span>
+                                )}
                               </td>
                               <td className="py-2.5 px-3 text-center">
-                                <input
-                                  type="checkbox"
-                                  aria-label={`Löschen für ${label}`}
-                                  disabled={!effectiveCanShare}
-                                  checked={rule.can_delete}
-                                  onChange={() => toggleAclRuleFlag(idx, 'can_delete')}
-                                  className="rounded border-slate-300 text-teal-700 cursor-pointer disabled:cursor-default"
-                                />
+                                {effectiveCanShare ? (
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Löschen für ${label}`}
+                                    checked={rule.can_delete}
+                                    onChange={() => toggleAclRuleFlag(idx, 'can_delete')}
+                                    className="rounded border-slate-300 text-teal-700 cursor-pointer"
+                                  />
+                                ) : rule.can_delete ? (
+                                  <Check
+                                    className="w-4 h-4 text-teal-700 dark:text-teal-400 mx-auto"
+                                    aria-label="Ja"
+                                  />
+                                ) : (
+                                  <span className="text-xs text-slate-400" aria-label="Nein">
+                                    —
+                                  </span>
+                                )}
                               </td>
-                              <td className="py-2.5 px-4 text-right">
-                                {effectiveCanShare && (
+                              {effectiveCanShare && (
+                                <td className="py-2.5 px-4 text-right">
                                   <button
                                     type="button"
                                     onClick={() =>
@@ -1807,8 +1907,8 @@ export function DocumentDetailModal({
                                   >
                                     Entfernen
                                   </button>
-                                )}
-                              </td>
+                                </td>
+                              )}
                             </tr>
                           );
                         })
