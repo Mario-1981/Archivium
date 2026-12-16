@@ -156,6 +156,8 @@ export interface CalendarSyncSource {
   last_event_count: number;
   has_password: boolean;
   password_from_env: boolean;
+  password_stored_in_db?: boolean;
+  password_decryption_unavailable?: boolean;
   created_at: string;
 }
 
@@ -204,6 +206,8 @@ export interface EmailAccountRecord {
   processed_messages_count?: number;
   has_password: boolean;
   password_from_env: boolean;
+  password_stored_in_db?: boolean;
+  password_decryption_unavailable?: boolean;
   created_at: string;
 }
 
@@ -303,6 +307,12 @@ export interface UserPdfPasswordListResponse {
   keySource: 'pdf_env' | 'storage_env' | 'ephemeral';
 }
 
+export interface SecretVaultStatus {
+  keyPersistent: boolean;
+  keySource: 'secrets_env' | 'storage_env' | 'ephemeral';
+  keyFingerprint?: string;
+}
+
 export interface SsoProviderRecord {
   id: number;
   name: string;
@@ -314,6 +324,10 @@ export interface SsoProviderRecord {
   auto_provision: number;
   default_group_id: number | null;
   enabled: number;
+  has_client_secret?: boolean;
+  client_secret_from_env?: boolean;
+  client_secret_stored_in_db?: boolean;
+  client_secret_decryption_unavailable?: boolean;
 }
 
 export interface OidcProviderTestReport {
@@ -383,6 +397,7 @@ export interface SystemVariableEntry {
     | 'boolean'
     | 'select'
     | 'runtime_secret'
+    | 'encrypted_db_secret'
     | 'server_secret_only';
   options?: string[];
   value: string;
@@ -479,6 +494,8 @@ export interface StoragePublicStatus {
   };
   s3SecretSet: boolean;
   s3SecretFromEnv: boolean;
+  s3SecretStoredInDb?: boolean;
+  s3SecretDecryptionUnavailable?: boolean;
   webdav: {
     baseUrl: string;
     username: string;
@@ -486,6 +503,9 @@ export interface StoragePublicStatus {
   };
   webdavPasswordSet: boolean;
   webdavPasswordFromEnv: boolean;
+  webdavPasswordStoredInDb?: boolean;
+  webdavPasswordDecryptionUnavailable?: boolean;
+  secretVault?: SecretVaultStatus;
   localStats: {
     uploadsCount: number;
     archivesCount: number;
@@ -524,10 +544,20 @@ export interface AiProviderContextLimits {
   maxEmbeddingChars: number;
 }
 
+export interface LocalLoginPolicy {
+  enabled: boolean;
+  dbEnabled: boolean;
+  lockedByEnv: boolean;
+  source: 'env' | 'system' | 'default' | 'unset';
+  emergencyEnvOverride: boolean;
+}
+
 export interface SystemSettingsPayload {
   restricted?: boolean;
   db?: DatabasePublicStatus;
   storage?: StoragePublicStatus;
+  secretVault?: SecretVaultStatus;
+  localLogin?: LocalLoginPolicy;
   emailLedger?: EmailLedgerStats;
   envLocks?: Record<string, boolean>;
   ai: {
@@ -547,8 +577,12 @@ export interface SystemSettingsPayload {
     preferEmbeddingProvider?: 'auto' | 'openai-compatible' | 'ollama';
     openaiBaseUrlConfigured: boolean;
     openaiApiKeyConfigured?: boolean;
+    openaiApiKeySource?: 'env' | 'db' | 'unset';
+    openaiApiKeyDecryptionUnavailable?: boolean;
     ollamaBaseUrlConfigured?: boolean;
     ollamaApiKeyConfigured?: boolean;
+    ollamaApiKeySource?: 'env' | 'db' | 'unset';
+    ollamaApiKeyDecryptionUnavailable?: boolean;
     autoVerifyOcr: boolean;
     autoCategorize: boolean;
     autoCalendarExtract: boolean;
@@ -588,6 +622,7 @@ export interface SystemSettingsPayload {
     ai_embedding_max_tokens?: number;
     ai_truncate_strategy?: 'head_tail' | 'head';
     app_url?: string;
+    auth_local_login_enabled?: boolean;
     email_ledger_retention_days?: number;
   };
 }

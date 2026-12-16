@@ -111,8 +111,13 @@ export function SecuritySystemView({
   const [ssoType, setSsoType] = useState<'oidc' | 'saml'>('oidc');
   const [ssoIssuer, setSsoIssuer] = useState('');
   const [ssoClientId, setSsoClientId] = useState('');
+  const [ssoClientSecret, setSsoClientSecret] = useState('');
   const [ssoGroupClaim, setSsoGroupClaim] = useState('groups');
   const [ssoDefaultGroupId, setSsoDefaultGroupId] = useState<string>('');
+  const [editingSsoSecretId, setEditingSsoSecretId] = useState<number | null>(null);
+  const [editingSsoSecretValue, setEditingSsoSecretValue] = useState('');
+  const [savingSsoSecretId, setSavingSsoSecretId] = useState<number | null>(null);
+  const [savingLocalLogin, setSavingLocalLogin] = useState(false);
 
   // AI settings state
   const [aiEnabled, setAiEnabled] = useState(systemSettings?.settings?.ai_enabled ?? true);
@@ -146,6 +151,7 @@ export function SecuritySystemView({
   const [openaiApiBaseUrl, setOpenaiApiBaseUrl] = useState(
     systemSettings?.settings?.openai_api_base_url ?? ''
   );
+  const [openaiApiKeyInput, setOpenaiApiKeyInput] = useState('');
   const [openaiLlmModel, setOpenaiLlmModel] = useState(
     systemSettings?.settings?.openai_llm_model ?? 'gpt-4o-mini'
   );
@@ -164,6 +170,7 @@ export function SecuritySystemView({
   const [ollamaApiBaseUrl, setOllamaApiBaseUrl] = useState(
     systemSettings?.settings?.ollama_api_base_url ?? ''
   );
+  const [ollamaApiKeyInput, setOllamaApiKeyInput] = useState('');
   const [ollamaLlmModel, setOllamaLlmModel] = useState(
     systemSettings?.settings?.ollama_llm_model ?? 'llama3.2'
   );
@@ -424,6 +431,7 @@ export function SecuritySystemView({
           providerType: ssoType,
           issuerUrl: ssoIssuer,
           clientId: ssoClientId,
+          clientSecret: ssoClientSecret.trim() || undefined,
           groupClaim: ssoGroupClaim,
           defaultGroupId: ssoDefaultGroupId ? Number(ssoDefaultGroupId) : null,
         }),
@@ -431,6 +439,7 @@ export function SecuritySystemView({
       setSsoName('');
       setSsoIssuer('');
       setSsoClientId('');
+      setSsoClientSecret('');
       setSsoDefaultGroupId('');
       setFeedback('SSO-Identitätsanbieter gespeichert.');
       await loadSecurityData();
@@ -439,14 +448,75 @@ export function SecuritySystemView({
     }
   }
 
+  async function saveSsoProviderSecret(id: number, clear = false) {
+    if (!clear && !editingSsoSecretValue.trim()) return;
+    setError(null);
+    setFeedback(null);
+    setSavingSsoSecretId(id);
+    try {
+      await apiRequest(`/api/v1/auth/sso/providers/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(
+          clear
+            ? { clearClientSecret: true }
+            : { clientSecret: editingSsoSecretValue.trim() }
+        ),
+      });
+      setEditingSsoSecretId(null);
+      setEditingSsoSecretValue('');
+      setFeedback(
+        clear
+          ? 'Gespeichertes SSO-Client-Secret entfernt.'
+          : 'SSO-Client-Secret wurde AES-256-GCM verschlüsselt in der Datenbank gespeichert.'
+      );
+      await loadSecurityData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Client-Secret konnte nicht aktualisiert werden.');
+    } finally {
+      setSavingSsoSecretId(null);
+    }
+  }
+
+  async function toggleLocalLogin(nextEnabled: boolean) {
+    setError(null);
+    setFeedback(null);
+    setSavingLocalLogin(true);
+    try {
+      await apiRequest('/api/v1/system/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ auth_local_login_enabled: nextEnabled }),
+      });
+      setFeedback(
+        nextEnabled
+          ? 'Lokaler Login (Passwort & Passkeys) wurde wieder aktiviert.'
+          : 'Lokaler Login wurde deaktiviert — Anmeldung erfolgt jetzt ausschließlich über SSO. Im Notfall jederzeit über AUTH_LOCAL_LOGIN_ENABLED=true reaktivierbar.'
+      );
+      await Promise.all([loadSecurityData(), onRefreshAll()]);
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Status für den lokalen Login konnte nicht geändert werden.'
+      );
+    } finally {
+      setSavingLocalLogin(false);
+    }
+  }
+
   async function deleteSsoProvider(id: number) {
-    await apiRequest(`/api/v1/auth/sso/providers/${id}`, { method: 'DELETE' });
-    setSsoTestResults((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-    await loadSecurityData();
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/v1/auth/sso/providers/${id}`, { method: 'DELETE' });
+      setSsoTestResults((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      await loadSecurityData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'SSO-Anbieter konnte nicht gelöscht werden.');
+    }
   }
 
   async function testSsoProvider(id: number) {
@@ -505,6 +575,9 @@ export function SecuritySystemView({
         payload.ai_prefer_embedding_provider = preferEmbeddingProvider;
       if (!envLocks.AI_FALLBACK_ON_ERROR) payload.ai_fallback_on_error = aiFallbackOnError;
       if (!envLocks.OPENAI_API_BASE_URL) payload.openai_api_base_url = openaiApiBaseUrl.trim();
+      if (!envLocks.OPENAI_API_KEY && openaiApiKeyInput.trim()) {
+        payload.openai_api_key = openaiApiKeyInput.trim();
+      }
       if (!envLocks.OPENAI_LLM_MODEL) payload.openai_llm_model = openaiLlmModel.trim();
       if (!envLocks.OPENAI_EMBEDDING_MODEL)
         payload.openai_embedding_model = openaiEmbeddingModel.trim();
@@ -515,6 +588,9 @@ export function SecuritySystemView({
       if (!envLocks.OPENAI_EMBEDDING_MAX_TOKENS)
         payload.openai_embedding_max_tokens = Number(openaiEmbeddingMaxTokens);
       if (!envLocks.OLLAMA_API_BASE_URL) payload.ollama_api_base_url = ollamaApiBaseUrl.trim();
+      if (!envLocks.OLLAMA_API_KEY && ollamaApiKeyInput.trim()) {
+        payload.ollama_api_key = ollamaApiKeyInput.trim();
+      }
       if (!envLocks.OLLAMA_LLM_MODEL) payload.ollama_llm_model = ollamaLlmModel.trim();
       if (!envLocks.OLLAMA_EMBEDDING_MODEL)
         payload.ollama_embedding_model = ollamaEmbeddingModel.trim();
@@ -532,6 +608,8 @@ export function SecuritySystemView({
         method: 'PATCH',
         body: JSON.stringify(payload),
       });
+      setOpenaiApiKeyInput('');
+      setOllamaApiKeyInput('');
       setFeedback('KI- und OCR-Pipeline-Einstellungen gespeichert.');
       onRefreshAll();
     } catch (err: unknown) {
@@ -547,11 +625,14 @@ export function SecuritySystemView({
     try {
       const baseUrl =
         provider === 'ollama' ? ollamaApiBaseUrl.trim() : openaiApiBaseUrl.trim();
+      const apiKey =
+        provider === 'ollama' ? ollamaApiKeyInput.trim() : openaiApiKeyInput.trim();
       const res = await apiRequest<AiConnectionTestResult>('/api/v1/system/ai/test', {
         method: 'POST',
         body: JSON.stringify({
           provider,
           baseUrl: baseUrl || undefined,
+          apiKey: apiKey || undefined,
         }),
       });
       setAiTestResult(res);
@@ -579,7 +660,7 @@ export function SecuritySystemView({
           continue;
         }
         const draft = varDrafts[entry.key] ?? '';
-        if (entry.inputType === 'runtime_secret') {
+        if (entry.inputType === 'runtime_secret' || entry.inputType === 'encrypted_db_secret') {
           if (draft.length > 0) {
             values[entry.key] = draft;
           }
@@ -1108,6 +1189,101 @@ export function SecuritySystemView({
 
       {section === 'sso' && canManageSettings && (
         <div className="space-y-6">
+          {(() => {
+            const localLogin = systemSettings?.localLogin;
+            const localEnabled = localLogin ? localLogin.enabled : true;
+            const lockedByEnv = localLogin?.lockedByEnv ?? false;
+            const emergencyEnvOverride = localLogin?.emergencyEnvOverride ?? false;
+            const activeSsoCount = ssoProviders.filter((p) => p.enabled).length;
+            const disableBlockedByMissingSso = localEnabled && activeSsoCount === 0;
+
+            return (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="space-y-1 max-w-2xl">
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                      <Lock className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                      Lokale Anmeldung (Benutzername, Passwort &amp; Passkeys)
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Schalten Sie den lokalen Login ab, um die Anmeldung vollständig auf Ihre
+                      konfigurierten SSO-Anbieter zu beschränken. Persönliche API-Keys und bestehende
+                      Sitzungen bleiben unberührt.
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span
+                      className={`text-xs font-medium ${
+                        localEnabled
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-amber-700 dark:text-amber-400'
+                      }`}
+                    >
+                      {localEnabled ? 'Aktiv' : 'Deaktiviert (Nur SSO)'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={savingLocalLogin || lockedByEnv || disableBlockedByMissingSso}
+                      onClick={() => void toggleLocalLogin(!localEnabled)}
+                      className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                        localEnabled
+                          ? 'text-red-700 dark:text-red-300 border border-red-300 dark:border-red-800 hover:bg-red-50 dark:hover:bg-red-950/40'
+                          : 'text-white bg-teal-700 hover:bg-teal-800'
+                      }`}
+                    >
+                      {savingLocalLogin
+                        ? 'Speichere…'
+                        : localEnabled
+                          ? 'Lokalen Login ausschalten'
+                          : 'Lokalen Login wieder einschalten'}
+                    </button>
+                  </div>
+                </div>
+
+                {emergencyEnvOverride && (
+                  <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-300">
+                    <strong>Notfall-Override aktiv:</strong> In der Datenbank ist der lokale Login
+                    deaktiviert, wird aber aktuell durch{' '}
+                    <code className="font-mono">AUTH_LOCAL_LOGIN_ENABLED=true</code> in der
+                    Server-Umgebung erzwungen. Entfernen Sie die Variable aus der ENV nach der
+                    Notfallwartung, um wieder den DB-Status zu verwenden.
+                  </div>
+                )}
+
+                {lockedByEnv && !emergencyEnvOverride && (
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
+                    Gesperrt durch Server-Umgebungsvariable{' '}
+                    <code className="font-mono">
+                      AUTH_LOCAL_LOGIN_ENABLED={localEnabled ? 'true' : 'false'}
+                    </code>
+                    . Entfernen Sie die Variable aus <code className="font-mono">.env</code> / Docker,
+                    um den Schalter wieder über das Webinterface zu steuern.
+                  </div>
+                )}
+
+                {disableBlockedByMissingSso && !lockedByEnv && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Zum Deaktivieren des lokalen Logins muss mindestens ein aktiver SSO-Anbieter
+                    eingerichtet sein (Schutz vor Aussperrung).
+                  </p>
+                )}
+
+                <div className="rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 p-3 text-xs text-slate-600 dark:text-slate-400">
+                  <strong className="text-slate-800 dark:text-slate-200">Notfall-Wiederherstellung:</strong>{' '}
+                  Sollte Ihr SSO-Anbieter einmal nicht erreichbar sein, setzen Sie in Ihrer{' '}
+                  <code className="font-mono">.env</code> oder{' '}
+                  <code className="font-mono">docker-compose.yml</code> einfach{' '}
+                  <code className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                    AUTH_LOCAL_LOGIN_ENABLED=true
+                  </code>{' '}
+                  und starten den Container neu — die Umgebungsvariable übersteuert die
+                  Datenbankeinstellung immer.
+                </div>
+              </div>
+            );
+          })()}
+
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div>
@@ -1121,8 +1297,9 @@ export function SecuritySystemView({
                   und kryptografische ID-Token-Prüfung inklusive quantensicherer{' '}
                   <code className="font-mono">ML-DSA-65</code>- &amp;{' '}
                   <code className="font-mono">ML-DSA-87</code>-Signaturen (NIST FIPS 204 / RFC 9864).
-                  Das optionale Client-Secret wird über die Server-Umgebungsvariable{' '}
-                  <code className="font-mono">SSO_CLIENT_SECRET</code> eingebunden (bei Pocket ID
+                  Das optionale Client-Secret kann pro Anbieter AES-256-GCM verschlüsselt in der
+                  Datenbank gespeichert oder global über{' '}
+                  <code className="font-mono">SSO_CLIENT_SECRET</code> eingebunden werden (bei Pocket ID
                   Public-Clients mit PKCE nicht zwingend nötig).
                 </p>
               </div>
@@ -1132,8 +1309,8 @@ export function SecuritySystemView({
                 }`}
               >
                 {ssoSecretConfigured
-                  ? 'SSO_CLIENT_SECRET aktiv'
-                  : 'Kein SSO_CLIENT_SECRET (PKCE Public-Client)'}
+                  ? 'Globales SSO_CLIENT_SECRET aktiv'
+                  : 'Kein globales Secret (pro Anbieter oder PKCE)'}
               </span>
             </div>
 
@@ -1217,10 +1394,30 @@ export function SecuritySystemView({
                               )}
                             </button>
                           </div>
+                          <p
+                            className={`text-[11px] inline-flex items-center gap-1 ${
+                              p.client_secret_decryption_unavailable
+                                ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                : p.has_client_secret
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            <KeyRound className="w-3 h-3 shrink-0" />
+                            {p.client_secret_decryption_unavailable
+                              ? 'Gespeichertes Client-Secret nicht entschlüsselbar — bitte neu speichern'
+                              : p.client_secret_stored_in_db
+                                ? 'Client-Secret AES-256-GCM verschlüsselt in DB gespeichert'
+                                : p.client_secret_from_env
+                                  ? 'Nutzt globales SSO_CLIENT_SECRET (ENV)'
+                                  : p.has_client_secret
+                                    ? 'Nutzt globales Client-Secret (DB)'
+                                    : 'Kein Client-Secret (PKCE Public-Client)'}
+                          </p>
                         </div>
 
                         {canManageSettings && (
-                          <div className="flex items-center gap-3 shrink-0">
+                          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                             {p.provider_type === 'oidc' && (
                               <button
                                 type="button"
@@ -1234,6 +1431,17 @@ export function SecuritySystemView({
                             )}
                             <button
                               type="button"
+                              onClick={() => {
+                                setEditingSsoSecretId((cur) => (cur === p.id ? null : p.id));
+                                setEditingSsoSecretValue('');
+                              }}
+                              className="px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <KeyRound className="w-3.5 h-3.5" />
+                              Secret
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => void deleteSsoProvider(p.id)}
                               className="text-xs text-red-600 dark:text-red-400 hover:underline cursor-pointer"
                             >
@@ -1242,6 +1450,47 @@ export function SecuritySystemView({
                           </div>
                         )}
                       </div>
+
+                      {editingSsoSecretId === p.id && canManageSettings && (
+                        <div className="flex flex-wrap items-center gap-2 p-3 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                          <input
+                            type="password"
+                            autoComplete="new-password"
+                            value={editingSsoSecretValue}
+                            onChange={(e) => setEditingSsoSecretValue(e.target.value)}
+                            placeholder="Neues OIDC Client-Secret (AES-256 verschlüsselt)"
+                            className="flex-1 min-w-[200px] px-3 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                          />
+                          <button
+                            type="button"
+                            disabled={!editingSsoSecretValue.trim() || savingSsoSecretId === p.id}
+                            onClick={() => void saveSsoProviderSecret(p.id, false)}
+                            className="px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md cursor-pointer disabled:opacity-50"
+                          >
+                            {savingSsoSecretId === p.id ? 'Speichere…' : 'Verschlüsselt speichern'}
+                          </button>
+                          {p.client_secret_stored_in_db && (
+                            <button
+                              type="button"
+                              disabled={savingSsoSecretId === p.id}
+                              onClick={() => void saveSsoProviderSecret(p.id, true)}
+                              className="px-2.5 py-1.5 text-xs text-red-600 dark:text-red-400 border border-red-200 dark:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-md cursor-pointer disabled:opacity-50"
+                            >
+                              Secret entfernen
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingSsoSecretId(null);
+                              setEditingSsoSecretValue('');
+                            }}
+                            className="px-2 py-1.5 text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            Abbrechen
+                          </button>
+                        </div>
+                      )}
 
                       {report && (
                         <div className="rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 p-3.5 space-y-2.5 text-xs">
@@ -1371,35 +1620,46 @@ export function SecuritySystemView({
                     className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
                   />
                 </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
-                      Gruppen-Claim
-                    </label>
-                    <input
-                      type="text"
-                      value={ssoGroupClaim}
-                      onChange={(e) => setSsoGroupClaim(e.target.value)}
-                      className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
-                      Standardgruppe (optional)
-                    </label>
-                    <select
-                      value={ssoDefaultGroupId}
-                      onChange={(e) => setSsoDefaultGroupId(e.target.value)}
-                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                    >
-                      <option value="">Keine Standardgruppe</option>
-                      {groups.map((g) => (
-                        <option key={g.id} value={g.id}>
-                          {g.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                <div>
+                  <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    Client-Secret (optional, AES-256 verschlüsselt)
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={ssoClientSecret}
+                    onChange={(e) => setSsoClientSecret(e.target.value)}
+                    placeholder="Optional (bei PKCE Public-Client leer lassen)"
+                    className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    Gruppen-Claim
+                  </label>
+                  <input
+                    type="text"
+                    value={ssoGroupClaim}
+                    onChange={(e) => setSsoGroupClaim(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    Standardgruppe (optional)
+                  </label>
+                  <select
+                    value={ssoDefaultGroupId}
+                    onChange={(e) => setSsoDefaultGroupId(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  >
+                    <option value="">Keine Standardgruppe</option>
+                    {groups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
               <div className="flex justify-end">
@@ -1808,6 +2068,44 @@ export function SecuritySystemView({
                     }`}
                   />
                 </div>
+                <div className="sm:col-span-2">
+                  <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    <span>
+                      Ollama Bearer-Token / API-Key (optional, AES-256 verschlüsselt in DB)
+                      {!envLocks.OLLAMA_API_KEY && systemSettings?.ai.ollamaApiKeyConfigured && (
+                        <span className="text-emerald-700 dark:text-emerald-400 ml-1.5">
+                          · Verschlüsselt gespeichert (leer lassen zum Beibehalten)
+                        </span>
+                      )}
+                    </span>
+                    {envLocks.OLLAMA_API_KEY && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                        <Lock className="w-3 h-3" />
+                        ENV · Schreibgeschützt
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    disabled={!canEditAi || Boolean(envLocks.OLLAMA_API_KEY)}
+                    readOnly={Boolean(envLocks.OLLAMA_API_KEY)}
+                    value={ollamaApiKeyInput}
+                    onChange={(e) => setOllamaApiKeyInput(e.target.value)}
+                    placeholder={
+                      envLocks.OLLAMA_API_KEY
+                        ? 'Über OLLAMA_API_KEY (ENV) aktiv'
+                        : systemSettings?.ai.ollamaApiKeyConfigured
+                          ? '•••••••• (neuen Schlüssel eingeben zum Überschreiben)'
+                          : 'Optional — nur für geschützte Ollama-Reverse-Proxys'
+                    }
+                    className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                      envLocks.OLLAMA_API_KEY
+                        ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                        : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                    }`}
+                  />
+                </div>
                 <div>
                   <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
                     <span>Ollama LLM-Modell (OLLAMA_LLM_MODEL)</span>
@@ -2034,9 +2332,13 @@ export function SecuritySystemView({
                           : 'text-amber-700 dark:text-amber-400'
                       }
                     >
-                      {systemSettings?.ai.openaiApiKeyConfigured
+                      {systemSettings?.ai.openaiApiKeySource === 'env'
                         ? 'über Server-ENV gesetzt'
-                        : 'nicht in Server-ENV gesetzt'}
+                        : systemSettings?.ai.openaiApiKeySource === 'db'
+                          ? 'AES-256-GCM verschlüsselt in DB gespeichert'
+                          : systemSettings?.ai.openaiApiKeyDecryptionUnavailable
+                            ? 'nicht entschlüsselbar — bitte neu eingeben'
+                            : 'nicht gesetzt'}
                     </span>
                   </p>
                 </div>
@@ -2072,6 +2374,44 @@ export function SecuritySystemView({
                     placeholder="https://api.openai.com/v1"
                     className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
                       envLocks.OPENAI_API_BASE_URL
+                        ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                        : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                    }`}
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    <span>
+                      OpenAI-kompatibler API-Key (OPENAI_API_KEY · AES-256 verschlüsselt in DB)
+                      {!envLocks.OPENAI_API_KEY && systemSettings?.ai.openaiApiKeyConfigured && (
+                        <span className="text-emerald-700 dark:text-emerald-400 ml-1.5">
+                          · Verschlüsselt gespeichert (leer lassen zum Beibehalten)
+                        </span>
+                      )}
+                    </span>
+                    {envLocks.OPENAI_API_KEY && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                        <Lock className="w-3 h-3" />
+                        ENV · Schreibgeschützt
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    disabled={!canEditAi || Boolean(envLocks.OPENAI_API_KEY)}
+                    readOnly={Boolean(envLocks.OPENAI_API_KEY)}
+                    value={openaiApiKeyInput}
+                    onChange={(e) => setOpenaiApiKeyInput(e.target.value)}
+                    placeholder={
+                      envLocks.OPENAI_API_KEY
+                        ? 'Über OPENAI_API_KEY (ENV) aktiv'
+                        : systemSettings?.ai.openaiApiKeyConfigured
+                          ? '•••••••• (neuen API-Key eingeben zum Überschreiben)'
+                          : 'sk-… (wird AES-256-GCM verschlüsselt in der DB gespeichert)'
+                    }
+                    className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                      envLocks.OPENAI_API_KEY
                         ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed'
                         : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
                     }`}
@@ -2260,12 +2600,22 @@ export function SecuritySystemView({
                 </div>
               )}
 
-              <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2 pt-1">
-                <KeyRound className="w-3.5 h-3.5 shrink-0" />
-                API-Schlüssel (<code className="font-mono">OPENAI_API_KEY</code>, optional{' '}
-                <code className="font-mono">OLLAMA_API_KEY</code>) bleiben ausschließlich serverseitig
-                in den Umgebungsvariablen. Über ENV gesetzte Felder haben stets Priorität und sind
-                schreibgeschützt.
+              <p className="text-xs text-slate-500 dark:text-slate-400 flex items-start gap-2 pt-1">
+                <KeyRound className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>
+                  Über das Webinterface eingegebene API-Schlüssel (<code className="font-mono">OPENAI_API_KEY</code>,{' '}
+                  <code className="font-mono">OLLAMA_API_KEY</code>) werden{' '}
+                  <strong className="font-medium">AES-256-GCM verschlüsselt</strong> in der Datenbank gespeichert.
+                  Über Server-ENV gesetzte Werte haben stets Vorrang und sind schreibgeschützt.
+                  {systemSettings?.secretVault && !systemSettings.secretVault.keyPersistent && (
+                    <span className="text-amber-700 dark:text-amber-400">
+                      {' '}
+                      Für dauerhafte Entschlüsselung nach Neustarts bitte{' '}
+                      <code className="font-mono">SECRETS_ENCRYPTION_KEY</code> oder{' '}
+                      <code className="font-mono">STORAGE_ENCRYPTION_KEY</code> setzen.
+                    </span>
+                  )}
+                </span>
               </p>
 
               {canEditAi && (
@@ -3410,7 +3760,9 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
                       <span>
                         Secret Access Key{' '}
                         {!storageEnvLocks?.STORAGE_S3_SECRET_KEY && storageStatus?.s3SecretSet && (
-                          <span className="text-slate-400">(leer lassen zum Beibehalten)</span>
+                          <span className="text-emerald-700 dark:text-emerald-400">
+                            ({storageStatus.s3SecretStoredInDb ? 'verschlüsselt in DB · ' : ''}leer lassen zum Beibehalten)
+                          </span>
                         )}
                       </span>
                       {storageEnvLocks?.STORAGE_S3_SECRET_KEY && (
@@ -3428,7 +3780,9 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
                       placeholder={
                         storageEnvLocks?.STORAGE_S3_SECRET_KEY
                           ? 'Durch STORAGE_S3_SECRET_KEY (ENV) gesetzt'
-                          : '••••••••'
+                          : storageStatus?.s3SecretStoredInDb
+                            ? '•••••••• (AES-256 verschlüsselt in DB)'
+                            : '•••••••• (wird AES-256 verschlüsselt gespeichert)'
                       }
                       className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
                         storageEnvLocks?.STORAGE_S3_SECRET_KEY
@@ -3539,7 +3893,9 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
                         Passwort / App-Passwort{' '}
                         {!storageEnvLocks?.STORAGE_WEBDAV_PASSWORD &&
                           storageStatus?.webdavPasswordSet && (
-                            <span className="text-slate-400">(leer lassen zum Beibehalten)</span>
+                            <span className="text-emerald-700 dark:text-emerald-400">
+                              ({storageStatus.webdavPasswordStoredInDb ? 'verschlüsselt in DB · ' : ''}leer lassen zum Beibehalten)
+                            </span>
                           )}
                       </span>
                       {storageEnvLocks?.STORAGE_WEBDAV_PASSWORD && (
@@ -3557,7 +3913,9 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
                       placeholder={
                         storageEnvLocks?.STORAGE_WEBDAV_PASSWORD
                           ? 'Durch STORAGE_WEBDAV_PASSWORD (ENV) gesetzt'
-                          : '••••••••'
+                          : storageStatus?.webdavPasswordStoredInDb
+                            ? '•••••••• (AES-256 verschlüsselt in DB)'
+                            : '•••••••• (wird AES-256 verschlüsselt gespeichert)'
                       }
                       className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
                         storageEnvLocks?.STORAGE_WEBDAV_PASSWORD
@@ -3794,7 +4152,7 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
               ['app', 'Anwendung & Endpunkte'],
               ['database', 'Datenbank (SQLite & MariaDB)'],
               ['ai_ocr', 'KI & OCR-Konfiguration'],
-              ['secrets', 'API-Schlüssel & Server-Secrets (ausschließlich Server-ENV)'],
+              ['secrets', 'API-Schlüssel, Passwörter (AES-256 verschlüsselt) & Master-Keys (ENV)'],
             ] as const
           ).map(([catKey, catTitle]) => {
             const items = systemVariables.filter((v) => v.category === catKey);
@@ -3847,14 +4205,20 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
                               </span>
                             ) : item.source === 'system' ? (
                               <span className="font-medium text-teal-700 dark:text-teal-400">
-                                Quelle: Systemvariable (Admin)
+                                {item.inputType === 'encrypted_db_secret'
+                                  ? 'Quelle: Verschlüsselt in Datenbank (AES-256-GCM)'
+                                  : 'Quelle: Systemvariable (Admin)'}
                               </span>
                             ) : item.source === 'default' ? (
                               <span className="text-slate-500">
                                 Quelle: Standardwert ({item.defaultValue})
                               </span>
                             ) : (
-                              <span className="text-slate-400">Quelle: Nicht konfiguriert</span>
+                              <span className="text-slate-400">
+                                {item.inputType === 'encrypted_db_secret'
+                                  ? 'Nicht gesetzt — wird AES-256-GCM verschlüsselt in der DB gespeichert'
+                                  : 'Quelle: Nicht konfiguriert'}
+                              </span>
                             )}
                           </div>
                         </div>
@@ -3904,7 +4268,8 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
                               <option value="false">false (Deaktiviert)</option>
                               <option value="true">true (Aktiviert)</option>
                             </select>
-                          ) : item.inputType === 'runtime_secret' ? (
+                          ) : item.inputType === 'runtime_secret' ||
+                            item.inputType === 'encrypted_db_secret' ? (
                             <input
                               type="password"
                               disabled={isLocked}

@@ -1,4 +1,5 @@
 import type { DbAdapter } from '../db/adapter.ts';
+import { resolveAppSecretFromSettings } from './secretVault.ts';
 import { assertSafeExternalUrl } from './security.ts';
 import { resolveEffectiveAppSetting } from './systemVars.ts';
 
@@ -34,8 +35,12 @@ export interface AiRuntimeStatus {
   preferEmbeddingProvider: AiProviderPreference;
   openaiBaseUrlConfigured: boolean;
   openaiApiKeyConfigured: boolean;
+  openaiApiKeySource: 'env' | 'db' | 'unset';
+  openaiApiKeyDecryptionUnavailable: boolean;
   ollamaBaseUrlConfigured: boolean;
   ollamaApiKeyConfigured: boolean;
+  ollamaApiKeySource: 'env' | 'db' | 'unset';
+  ollamaApiKeyDecryptionUnavailable: boolean;
   autoVerifyOcr: boolean;
   autoCategorize: boolean;
   autoCalendarExtract: boolean;
@@ -215,22 +220,204 @@ export function truncateDocumentText(
   return `${text.slice(0, headChars)}\n\n[... ${omitted} Zeichen in der Dokumentmitte aufgrund der Kontextbegrenzung ausgelassen ...]\n\n${text.slice(text.length - tailChars)}`;
 }
 
-function parseJsonResponse<T>(rawContent: string): T {
-  const trimmed = rawContent.trim();
-  const unfenced = trimmed
+function repairJsonStringLiterals(input: string): string {
+  // Walk character-by-character to escape raw control chars & invalid backslashes inside JSON strings
+  // and strip trailing commas before } or ].
+  let out = '';
+  let inString = false;
+  let i = 0;
+  const len = input.length;
+
+  while (i < len) {
+    const ch = input[i];
+    if (inString) {
+      if (ch === '\\') {
+        const next = i + 1 < len ? input[i + 1] : '';
+        if (
+          next === '"' ||
+          next === '\\' ||
+          next === '/' ||
+          next === 'b' ||
+          next === 'f' ||
+          next === 'n' ||
+          next === 'r' ||
+          next === 't'
+        ) {
+          out += ch + next;
+          i += 2;
+          continue;
+        }
+        if (next === 'u' && i + 5 < len && /^[0-9a-fA-F]{4}$/.test(input.slice(i + 2, i + 6))) {
+          out += input.slice(i, i + 6);
+          i += 6;
+          continue;
+        }
+        // Invalid escape sequence (e.g. Windows path C:\Rechnung in OCR text) -> double-escape backslash
+        out += '\\\\';
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        out += ch;
+        i += 1;
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else if (code < 0x20) {
+        out += ' ';
+      } else {
+        out += ch;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  // Remove trailing commas before closing } or ] outside strings
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function extractBalancedJsonObject(input: string): string | null {
+  let start = -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start !== -1) {
+          return input.slice(start, i + 1);
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function tryParseJsonCandidate<T>(candidate: string): T | null {
+  const clean = candidate.trim();
+  if (!clean) return null;
+  try {
+    return JSON.parse(clean) as T;
+  } catch {
+    // Try repaired JSON (raw newlines/tabs/invalid backslashes inside strings, trailing commas)
+    try {
+      return JSON.parse(repairJsonStringLiterals(clean)) as T;
+    } catch {
+      return null;
+    }
+  }
+}
+
+export function parseJsonResponse<T>(
+  rawContent: string,
+  meta?: { finishReason?: string | null; provider?: string }
+): T {
+  // 1. Strip reasoning/thinking blocks emitted by reasoning models (DeepSeek-R1, Qwen3, QwQ, etc.)
+  let cleaned = rawContent
+    .replace(/^\uFEFF/, '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
+    .trim();
+
+  // If the response still begins with an unclosed <think> block, drop everything before the first '{'
+  if (/^<(?:think|thinking)\b/i.test(cleaned)) {
+    const braceIdx = cleaned.indexOf('{');
+    if (braceIdx !== -1) {
+      cleaned = cleaned.slice(braceIdx).trim();
+    }
+  }
+
+  // 2. Collect candidates in order of specificity: fenced JSON block -> full text -> balanced {...} -> outer {...}
+  const candidates: string[] = [];
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRegex.exec(cleaned)) !== null) {
+    if (match[1]?.trim()) {
+      candidates.push(match[1].trim());
+    }
+  }
+
+  const unfenced = cleaned
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
-  try {
-    return JSON.parse(unfenced) as T;
-  } catch {
-    const firstBrace = unfenced.indexOf('{');
-    const lastBrace = unfenced.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      return JSON.parse(unfenced.slice(firstBrace, lastBrace + 1)) as T;
-    }
-    throw new Error('KI-API hat kein gültiges JSON zurückgegeben.');
+  if (unfenced) {
+    candidates.push(unfenced);
   }
+
+  const balanced = extractBalancedJsonObject(unfenced);
+  if (balanced && balanced !== unfenced) {
+    candidates.push(balanced);
+  }
+
+  const firstBrace = unfenced.indexOf('{');
+  const lastBrace = unfenced.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    const sliced = unfenced.slice(firstBrace, lastBrace + 1);
+    if (!candidates.includes(sliced)) {
+      candidates.push(sliced);
+    }
+  }
+
+  for (const candidate of candidates) {
+    const parsed = tryParseJsonCandidate<T>(candidate);
+    if (parsed !== null && typeof parsed === 'object') {
+      return parsed;
+    }
+  }
+
+  const reason = (meta?.finishReason || '').toLowerCase();
+  if (reason === 'length' || reason === 'max_tokens') {
+    throw new Error(
+      'KI-Antwort wurde wegen der maximalen Antwortlänge (max_tokens / num_predict) abgeschnitten und enthält unvollständiges JSON. Bitte erhöhen Sie die max. Antwortlänge unter System & Verwaltung → KI.'
+    );
+  }
+
+  const preview = unfenced.replace(/\s+/g, ' ').slice(0, 120);
+  throw new Error(
+    preview
+      ? `KI-API hat kein gültiges JSON zurückgegeben (Vorschau: „${preview}“).`
+      : 'KI-API hat kein gültiges JSON zurückgegeben.'
+  );
 }
 
 function buildOpenAiEndpoint(baseUrlRaw: string, suffix: 'chat/completions' | 'embeddings' | 'models'): string {
@@ -248,11 +435,15 @@ function buildOllamaEndpoint(baseUrlRaw: string, suffix: 'api/chat' | 'api/embed
   return `${clean}/${suffix}`;
 }
 
-function buildOllamaHeaders(): Record<string, string> {
+function buildOllamaHeaders(
+  settings: Record<string, string>,
+  overrideApiKey?: string
+): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  const key = (process.env.OLLAMA_API_KEY || '').trim();
+  const key =
+    (overrideApiKey || '').trim() || resolveAppSecretFromSettings('OLLAMA_API_KEY', settings).value;
   if (key) {
     headers.Authorization = `Bearer ${key}`;
   }
@@ -293,7 +484,7 @@ export function resolveProviderExecutionOrderForCapability(
 } {
   const openAiBaseUrl = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value;
   const ollamaBaseUrl = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings).value;
-  const openAiApiKeyConfigured = Boolean((process.env.OPENAI_API_KEY || '').trim());
+  const openAiApiKeyConfigured = resolveAppSecretFromSettings('OPENAI_API_KEY', settings).isSet;
 
   const openAiModel =
     capability === 'llm'
@@ -368,8 +559,10 @@ export async function getAiRuntimeStatus(db: DbAdapter): Promise<AiRuntimeStatus
   const ollamaLlmModel = resolveEffectiveAppSetting('OLLAMA_LLM_MODEL', settings).value.trim();
   const ollamaEmbeddingModel = resolveEffectiveAppSetting('OLLAMA_EMBEDDING_MODEL', settings).value.trim();
 
-  const openAiApiKeyConfigured = Boolean((process.env.OPENAI_API_KEY || '').trim());
-  const ollamaApiKeyConfigured = Boolean((process.env.OLLAMA_API_KEY || '').trim());
+  const openAiKeyState = resolveAppSecretFromSettings('OPENAI_API_KEY', settings);
+  const ollamaKeyState = resolveAppSecretFromSettings('OLLAMA_API_KEY', settings);
+  const openAiApiKeyConfigured = openAiKeyState.isSet;
+  const ollamaApiKeyConfigured = ollamaKeyState.isSet;
 
   const llmRouting = resolveProviderExecutionOrderForCapability(settings, 'llm');
   const embeddingRouting = resolveProviderExecutionOrderForCapability(settings, 'embedding');
@@ -408,8 +601,12 @@ export async function getAiRuntimeStatus(db: DbAdapter): Promise<AiRuntimeStatus
     preferEmbeddingProvider: embeddingRouting.prefer,
     openaiBaseUrlConfigured: Boolean(openAiBaseUrl),
     openaiApiKeyConfigured: openAiApiKeyConfigured,
+    openaiApiKeySource: openAiKeyState.source,
+    openaiApiKeyDecryptionUnavailable: openAiKeyState.decryptionUnavailable,
     ollamaBaseUrlConfigured: Boolean(ollamaBaseUrl),
     ollamaApiKeyConfigured,
+    ollamaApiKeySource: ollamaKeyState.source,
+    ollamaApiKeyDecryptionUnavailable: ollamaKeyState.decryptionUnavailable,
     autoVerifyOcr: settings.ai_auto_verify_ocr !== 'false',
     autoCategorize: settings.ai_auto_categorize !== 'false',
     autoCalendarExtract: settings.ai_auto_calendar !== 'false',
@@ -426,7 +623,8 @@ export async function getAiRuntimeStatus(db: DbAdapter): Promise<AiRuntimeStatus
 export async function testAiApiConnection(
   db: DbAdapter,
   targetProvider: 'openai-compatible' | 'ollama',
-  overrideBaseUrl?: string
+  overrideBaseUrl?: string,
+  overrideApiKey?: string
 ): Promise<AiConnectionTestResult> {
   const settings = await getSettingMap(db);
   const started = Date.now();
@@ -439,10 +637,11 @@ export async function testAiApiConnection(
     if (!baseUrlRaw) {
       throw new Error('Bitte zuerst eine Ollama API Endpunkt-URL (OLLAMA_API_BASE_URL) angeben.');
     }
+    const ollamaKeyLocked = Boolean((process.env.OLLAMA_API_KEY || '').trim());
     const endpoint = buildOllamaEndpoint(baseUrlRaw, 'api/tags');
     const res = await fetch(endpoint, {
       method: 'GET',
-      headers: buildOllamaHeaders(),
+      headers: buildOllamaHeaders(settings, ollamaKeyLocked ? undefined : overrideApiKey),
       signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) {
@@ -467,12 +666,17 @@ export async function testAiApiConnection(
   const baseUrlRaw = effective.lockedByEnv
     ? effective.value
     : (overrideBaseUrl?.trim() || effective.value);
-  const apiKey = (process.env.OPENAI_API_KEY || '').trim();
+  const openAiKeyState = resolveAppSecretFromSettings('OPENAI_API_KEY', settings);
+  const apiKey = openAiKeyState.fromEnv
+    ? openAiKeyState.value
+    : (overrideApiKey?.trim() || openAiKeyState.value);
   if (!baseUrlRaw) {
     throw new Error('Bitte zuerst eine OpenAI-kompatible Endpunkt-URL (OPENAI_API_BASE_URL) angeben.');
   }
   if (!apiKey) {
-    throw new Error('OPENAI_API_KEY ist nicht in den Server-Umgebungsvariablen hinterlegt.');
+    throw new Error(
+      'OPENAI_API_KEY ist weder im Webinterface noch über Server-Umgebungsvariablen hinterlegt.'
+    );
   }
   const endpoint = buildOpenAiEndpoint(baseUrlRaw, 'models');
   const res = await fetch(endpoint, {
@@ -501,6 +705,22 @@ export async function testAiApiConnection(
   };
 }
 
+function extractOpenAiMessageText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && 'text' in part && typeof (part as { text?: unknown }).text === 'string') {
+          return (part as { text: string }).text;
+        }
+        return '';
+      })
+      .join('');
+  }
+  return '';
+}
+
 async function callOpenAiCompatibleJson<T>(
   settings: Record<string, string>,
   limits: AiContextLimits,
@@ -509,40 +729,75 @@ async function callOpenAiCompatibleJson<T>(
   model: string
 ): Promise<T> {
   const baseUrlRaw = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value;
-  const apiKey = (process.env.OPENAI_API_KEY || '').trim();
+  const apiKey = resolveAppSecretFromSettings('OPENAI_API_KEY', settings).value;
   if (!baseUrlRaw || !apiKey) {
     throw new Error('OpenAI-kompatible API ist nicht vollständig konfiguriert (OPENAI_API_BASE_URL & OPENAI_API_KEY).');
   }
   const finalUrl = buildOpenAiEndpoint(baseUrlRaw, 'chat/completions');
 
-  const res = await fetch(finalUrl, {
+  const requestBody: Record<string, unknown> = {
+    model,
+    temperature: 0.1,
+    max_tokens: limits.maxOutputTokens,
+    response_format: { type: 'json_object' },
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+  };
+
+  let res = await fetch(finalUrl, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`,
     },
-    signal: AbortSignal.timeout(60000),
-    body: JSON.stringify({
-      model,
-      max_tokens: limits.maxOutputTokens,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-    }),
+    signal: AbortSignal.timeout(90000),
+    body: JSON.stringify(requestBody),
   });
+
+  // Fallback for OpenAI-compatible gateways/models that reject response_format: json_object (HTTP 400/422)
+  if (!res.ok && (res.status === 400 || res.status === 422)) {
+    const errText = await res.text().catch(() => '');
+    if (/response_format|json_object/i.test(errText)) {
+      delete requestBody.response_format;
+      res = await fetch(finalUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        signal: AbortSignal.timeout(90000),
+        body: JSON.stringify(requestBody),
+      });
+    } else {
+      throw new Error(`OpenAI-kompatible API Fehler (${res.status}): ${errText.slice(0, 200)}`);
+    }
+  }
 
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw new Error(`OpenAI-kompatible API Fehler (${res.status}): ${body.slice(0, 200)}`);
   }
-  const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
-  const content = data.choices?.[0]?.message?.content;
-  if (!content) {
+  const data = (await res.json()) as {
+    choices?: Array<{
+      finish_reason?: string | null;
+      message?: { content?: unknown; refusal?: string | null };
+    }>;
+  };
+  const choice = data.choices?.[0];
+  const content = extractOpenAiMessageText(choice?.message?.content);
+  if (!content.trim()) {
+    const refusal = choice?.message?.refusal;
+    if (refusal) {
+      throw new Error(`OpenAI-kompatible API lehnte die Anfrage ab: ${refusal.slice(0, 160)}`);
+    }
     throw new Error('Leere Antwort vom OpenAI-kompatiblen Endpunkt.');
   }
-  return parseJsonResponse<T>(content);
+  return parseJsonResponse<T>(content, {
+    finishReason: choice?.finish_reason ?? null,
+    provider: 'openai-compatible',
+  });
 }
 
 async function callOllamaJson<T>(
@@ -560,8 +815,8 @@ async function callOllamaJson<T>(
 
   const res = await fetch(finalUrl, {
     method: 'POST',
-    headers: buildOllamaHeaders(),
-    signal: AbortSignal.timeout(60000),
+    headers: buildOllamaHeaders(settings),
+    signal: AbortSignal.timeout(120000),
     body: JSON.stringify({
       model,
       stream: false,
@@ -569,6 +824,7 @@ async function callOllamaJson<T>(
       options: {
         num_ctx: limits.contextMaxTokens,
         num_predict: limits.maxOutputTokens,
+        temperature: 0.1,
       },
       messages: [
         { role: 'system', content: systemPrompt },
@@ -581,12 +837,24 @@ async function callOllamaJson<T>(
     const body = await res.text().catch(() => '');
     throw new Error(`Ollama API Fehler (${res.status}): ${body.slice(0, 200)}`);
   }
-  const data = (await res.json()) as { message?: { content?: string }; response?: string };
-  const content = data.message?.content || data.response;
-  if (!content) {
+  const data = (await res.json()) as {
+    done_reason?: string | null;
+    message?: { content?: string; thinking?: string };
+    response?: string;
+  };
+  const content = data.message?.content || data.response || '';
+  if (!content.trim()) {
+    if (data.message?.thinking && data.done_reason === 'length') {
+      throw new Error(
+        'Ollama-Modell hat das Antwortlimit (num_predict) vollständig für Denkprozesse verbraucht, ohne JSON auszugeben. Bitte erhöhen Sie max. Antwortlänge (num_predict) oder nutzen Sie ein Nicht-Reasoning-Modell.'
+      );
+    }
     throw new Error('Leere Antwort vom Ollama-Endpunkt.');
   }
-  return parseJsonResponse<T>(content);
+  return parseJsonResponse<T>(content, {
+    finishReason: data.done_reason ?? null,
+    provider: 'ollama',
+  });
 }
 
 function getProviderModels(
@@ -680,32 +948,128 @@ async function callActiveLlmJsonWithLimits<T>(
   });
 }
 
+function splitTextIntoOcrChunks(text: string, maxChunkChars: number, maxChunks = 4): {
+  chunks: string[];
+  remainder: string;
+} {
+  const safeMax = Math.max(800, maxChunkChars);
+  if (text.length <= safeMax) {
+    return { chunks: [text], remainder: '' };
+  }
+
+  const chunks: string[] = [];
+  let offset = 0;
+  while (offset < text.length && chunks.length < maxChunks) {
+    const end = Math.min(text.length, offset + safeMax);
+    if (end >= text.length) {
+      chunks.push(text.slice(offset));
+      offset = text.length;
+      break;
+    }
+    // Prefer splitting cleanly at paragraph or line boundary in the last 30% of the chunk
+    const minBreak = offset + Math.floor(safeMax * 0.7);
+    let splitAt = text.lastIndexOf('\n\n', end);
+    if (splitAt < minBreak) splitAt = text.lastIndexOf('\n', end);
+    if (splitAt < minBreak) splitAt = text.lastIndexOf(' ', end);
+    if (splitAt < minBreak) splitAt = end;
+
+    chunks.push(text.slice(offset, splitAt).trimEnd());
+    offset = splitAt;
+    while (offset < text.length && (text[offset] === '\n' || text[offset] === '\r')) {
+      offset += 1;
+    }
+  }
+
+  const remainder = offset < text.length ? text.slice(offset) : '';
+  return { chunks, remainder };
+}
+
 export async function verifyOcrWithAi(
   db: DbAdapter,
   rawOcrText: string,
   title: string
 ): Promise<OcrVerificationResult> {
-  const parsed = await callActiveLlmJsonWithLimits<Partial<OcrVerificationResult>>(
-    db,
-    'Du bist ein präziser OCR-Prüfungsassistent für eine Dokumentenverwaltung. Antworte ausschließlich als JSON mit Feldern: verifiedText (string), correctionsSummary (string auf Deutsch), confidenceScore (0-100 integer), issuesFound (string[]).',
-    (limits) => {
-      const trimmed = truncateDocumentText(rawOcrText, limits.maxInputChars, limits.truncateStrategy);
-      return `Prüfe und korrigiere das folgende OCR-Ergebnis eines deutschsprachigen Dokuments (Titel: "${title}").
+  const systemPrompt =
+    'Du bist ein präziser OCR-Prüfungsassistent für eine Dokumentenverwaltung. Antworte ausschließlich mit einem einzelnen gültigen JSON-Objekt ohne Markdown-Codeblöcke und ohne zusätzlichen Text davor oder danach. Schema: { "verifiedText": string, "correctionsSummary": string, "confidenceScore": number, "issuesFound": string[] }. Maskiere Zeilenumbrüche innerhalb von Strings stets als \\n und Anführungszeichen als \\".';
+
+  return runWithProviderFailover(db, 'llm', async ({ provider, settings, limits, llmModel }) => {
+    // Since verifyOcrWithAi echoes the corrected text back in JSON, bound each chunk to ~60% of maxOutputTokens
+    // (approx. 2.0 chars/token conservatively for German text + JSON escaping + metadata) so output never truncates.
+    const outputSafeChunkChars = Math.max(800, Math.floor(limits.maxOutputTokens * 2.0));
+    const chunkBudget = Math.min(limits.maxInputChars, outputSafeChunkChars);
+    const { chunks, remainder } = splitTextIntoOcrChunks(rawOcrText, chunkBudget, 4);
+
+    const verifiedParts: string[] = [];
+    const summaries: string[] = [];
+    const allIssues: string[] = [];
+    const scores: number[] = [];
+
+    for (let idx = 0; idx < chunks.length; idx++) {
+      const partLabel =
+        chunks.length > 1 ? ` (Abschnitt ${idx + 1} von ${chunks.length})` : '';
+      const userPrompt = `Prüfe und korrigiere das folgende OCR-Ergebnis eines deutschsprachigen Dokuments (Titel: "${title}"${partLabel}).
 Korrigiere typische OCR-Fehler (z.B. verwechselte Zeichen wie 0/O, 1/l, defekte Umlaute, falsche Zeilenumbrüche, getrennte Wörter), ohne inhaltliche Fakten, Zahlen oder Datumsangaben zu erfinden.
 
 OCR-Rohtext:
 """
-${trimmed}
+${chunks[idx]}
 """`;
-    }
-  );
 
-  return {
-    verifiedText: parsed.verifiedText || rawOcrText,
-    correctionsSummary: parsed.correctionsSummary || 'OCR-Text erfolgreich geprüft.',
-    confidenceScore: Math.max(0, Math.min(100, Number(parsed.confidenceScore) || 92)),
-    issuesFound: Array.isArray(parsed.issuesFound) ? parsed.issuesFound : [],
-  };
+      const parsed =
+        provider === 'ollama'
+          ? await callOllamaJson<Partial<OcrVerificationResult>>(
+              settings,
+              limits,
+              systemPrompt,
+              userPrompt,
+              llmModel
+            )
+          : await callOpenAiCompatibleJson<Partial<OcrVerificationResult>>(
+              settings,
+              limits,
+              systemPrompt,
+              userPrompt,
+              llmModel
+            );
+
+      verifiedParts.push(
+        typeof parsed.verifiedText === 'string' && parsed.verifiedText.trim().length > 0
+          ? parsed.verifiedText
+          : chunks[idx]
+      );
+      if (typeof parsed.correctionsSummary === 'string' && parsed.correctionsSummary.trim()) {
+        summaries.push(parsed.correctionsSummary.trim());
+      }
+      scores.push(Math.max(0, Math.min(100, Number(parsed.confidenceScore) || 92)));
+      if (Array.isArray(parsed.issuesFound)) {
+        for (const issue of parsed.issuesFound) {
+          if (typeof issue === 'string' && issue.trim() && !allIssues.includes(issue.trim())) {
+            allIssues.push(issue.trim());
+          }
+        }
+      }
+    }
+
+    if (remainder.trim().length > 0) {
+      verifiedParts.push(remainder);
+      summaries.push(
+        `Weitere ${remainder.length} Zeichen wurden unverändert aus dem OCR-Rohtext übernommen.`
+      );
+    }
+
+    const avgScore =
+      scores.length > 0
+        ? Math.round(scores.reduce((acc, s) => acc + s, 0) / scores.length)
+        : 92;
+
+    return {
+      verifiedText: verifiedParts.join('\n\n') || rawOcrText,
+      correctionsSummary:
+        summaries.length > 0 ? summaries.join(' ') : 'OCR-Text erfolgreich geprüft.',
+      confidenceScore: Math.max(0, Math.min(100, avgScore)),
+      issuesFound: allIssues.slice(0, 20),
+    };
+  });
 }
 
 export async function categorizeDocumentWithAi(
@@ -799,7 +1163,7 @@ export async function generateEmbeddingWithAi(db: DbAdapter, text: string): Prom
       const embedUrl = buildOllamaEndpoint(baseUrlRaw, 'api/embed');
       const res = await fetch(embedUrl, {
         method: 'POST',
-        headers: buildOllamaHeaders(),
+        headers: buildOllamaHeaders(settings),
         signal: AbortSignal.timeout(45000),
         body: JSON.stringify({
           model: embeddingModel,
@@ -817,7 +1181,7 @@ export async function generateEmbeddingWithAi(db: DbAdapter, text: string): Prom
         const legacyUrl = buildOllamaEndpoint(baseUrlRaw, 'api/embeddings');
         const legacyRes = await fetch(legacyUrl, {
           method: 'POST',
-          headers: buildOllamaHeaders(),
+          headers: buildOllamaHeaders(settings),
           signal: AbortSignal.timeout(45000),
           body: JSON.stringify({
             model: embeddingModel,
@@ -837,7 +1201,7 @@ export async function generateEmbeddingWithAi(db: DbAdapter, text: string): Prom
     }
 
     const baseUrlRaw = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value;
-    const apiKey = (process.env.OPENAI_API_KEY || '').trim();
+    const apiKey = resolveAppSecretFromSettings('OPENAI_API_KEY', settings).value;
     const finalUrl = buildOpenAiEndpoint(baseUrlRaw, 'embeddings');
 
     const res = await fetch(finalUrl, {
@@ -1047,7 +1411,7 @@ Regeln:
 
     if (provider === 'openai-compatible') {
       const baseUrlRaw = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value;
-      const apiKey = (process.env.OPENAI_API_KEY || '').trim();
+      const apiKey = resolveAppSecretFromSettings('OPENAI_API_KEY', settings).value;
       if (!baseUrlRaw || !apiKey) {
         throw new Error('OpenAI-kompatible API ist nicht vollständig konfiguriert.');
       }
@@ -1102,7 +1466,7 @@ Regeln:
       const finalUrl = buildOllamaEndpoint(baseUrlRaw, 'api/chat');
       const res = await fetch(finalUrl, {
         method: 'POST',
-        headers: buildOllamaHeaders(),
+        headers: buildOllamaHeaders(settings),
         signal: AbortSignal.timeout(25000),
         body: JSON.stringify({
           model: llmModel,

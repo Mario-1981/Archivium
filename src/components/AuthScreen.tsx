@@ -16,6 +16,7 @@ interface AuthScreenProps {
   dbDriver: string;
   initialDbStatus?: DatabasePublicStatus;
   hasPasskeys: boolean;
+  localLoginEnabled: boolean;
   ssoProviders: SsoEntry[];
   initialSsoError?: string | null;
   onAuthenticated: (token: string, user: AuthUser) => void;
@@ -42,6 +43,7 @@ export function AuthScreen({
   dbDriver,
   initialDbStatus,
   hasPasskeys,
+  localLoginEnabled,
   ssoProviders,
   initialSsoError,
   onAuthenticated,
@@ -316,7 +318,9 @@ export function AuthScreen({
                     Anmelden
                   </h2>
                   <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                    Melden Sie sich mit Ihren Zugangsdaten, per Passkey oder SSO an.
+                    {localLoginEnabled
+                      ? 'Melden Sie sich mit Ihren Zugangsdaten, per Passkey oder SSO an.'
+                      : 'Die lokale Anmeldung ist deaktiviert. Bitte melden Sie sich über Ihren Single-Sign-On-Anbieter an.'}
                   </p>
                 </div>
 
@@ -332,78 +336,121 @@ export function AuthScreen({
                   </div>
                 )}
 
-                <form onSubmit={handleLoginSubmit} className="space-y-4">
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Benutzername
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      autoComplete="username"
-                      value={username}
-                      onChange={(e) => setUsername(e.target.value)}
-                      className="w-full px-3.5 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                      placeholder="z.B. admin"
-                    />
-                  </div>
+                {localLoginEnabled ? (
+                  <>
+                    <form onSubmit={handleLoginSubmit} className="space-y-4">
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          Benutzername
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          autoComplete="username"
+                          value={username}
+                          onChange={(e) => setUsername(e.target.value)}
+                          className="w-full px-3.5 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                          placeholder="z.B. admin"
+                        />
+                      </div>
 
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Passwort
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      className="w-full px-3.5 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          Passwort
+                        </label>
+                        <input
+                          type="password"
+                          required
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          className="w-full px-3.5 py-2.5 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                        />
+                      </div>
 
-                  <button
-                    type="submit"
-                    disabled={loading}
-                    className="w-full py-2.5 px-4 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    <Lock className="w-4 h-4" />
-                    {loading ? 'Anmeldung läuft…' : 'Mit Passwort anmelden'}
-                  </button>
-                </form>
-
-                {(hasPasskeys || ssoProviders.length > 0) && (
-                  <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
-                    {hasPasskeys && (
                       <button
-                        type="button"
-                        onClick={handlePasskeyLogin}
+                        type="submit"
                         disabled={loading}
-                        className="w-full py-2.5 px-4 text-sm font-medium text-slate-800 dark:text-slate-100 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                        className="w-full py-2.5 px-4 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
                       >
-                        <Fingerprint className="w-4 h-4" />
-                        Mit Passkey (WebAuthn) anmelden
+                        <Lock className="w-4 h-4" />
+                        {loading ? 'Anmeldung läuft…' : 'Mit Passwort anmelden'}
                       </button>
+                    </form>
+
+                    {(hasPasskeys || ssoProviders.length > 0) && (
+                      <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                        {hasPasskeys && (
+                          <button
+                            type="button"
+                            onClick={handlePasskeyLogin}
+                            disabled={loading}
+                            className="w-full py-2.5 px-4 text-sm font-medium text-slate-800 dark:text-slate-100 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                          >
+                            <Fingerprint className="w-4 h-4" />
+                            Mit Passkey (WebAuthn) anmelden
+                          </button>
+                        )}
+
+                        {ssoProviders.map((provider) => (
+                          <button
+                            key={provider.id}
+                            type="button"
+                            onClick={() => handleSsoTrigger(provider.id)}
+                            className="w-full py-2.5 px-4 text-sm font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                          >
+                            <Globe className="w-4 h-4" />
+                            SSO via {provider.name} ({provider.provider_type.toUpperCase()})
+                          </button>
+                        ))}
+                      </div>
                     )}
 
-                    {ssoProviders.map((provider) => (
-                      <button
-                        key={provider.id}
-                        type="button"
-                        onClick={() => handleSsoTrigger(provider.id)}
-                        className="w-full py-2.5 px-4 text-sm font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
-                      >
-                        <Globe className="w-4 h-4" />
-                        SSO via {provider.name} ({provider.provider_type.toUpperCase()})
-                      </button>
-                    ))}
-                  </div>
-                )}
+                    {!hasPasskeys && ssoProviders.length === 0 && (
+                      <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2 pt-2">
+                        <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                        2FA, Passkeys und OIDC-SSO können nach der Anmeldung unter Sicherheit aktiviert werden.
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <div className="space-y-4">
+                    {ssoProviders.length > 0 ? (
+                      <div className="space-y-2.5">
+                        {ssoProviders.map((provider) => (
+                          <button
+                            key={provider.id}
+                            type="button"
+                            disabled={loading}
+                            onClick={() => handleSsoTrigger(provider.id)}
+                            className="w-full py-3 px-4 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                          >
+                            <Globe className="w-4 h-4" />
+                            Mit {provider.name} anmelden ({provider.provider_type.toUpperCase()})
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="p-4 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-300 space-y-1.5">
+                        <p className="font-medium">
+                          Kein aktiver SSO-Anbieter verfügbar und lokaler Login ist ausgeschaltet.
+                        </p>
+                        <p>
+                          Setzen Sie im Notfall die Umgebungsvariable{' '}
+                          <code className="font-mono font-semibold">AUTH_LOCAL_LOGIN_ENABLED=true</code>{' '}
+                          und starten Sie den Server/Container neu, um den lokalen Login sofort wieder freizuschalten.
+                        </p>
+                      </div>
+                    )}
 
-                {!hasPasskeys && ssoProviders.length === 0 && (
-                  <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2 pt-2">
-                    <KeyRound className="w-3.5 h-3.5 shrink-0" />
-                    2FA, Passkeys und OIDC-SSO können nach der Anmeldung unter Sicherheit aktiviert werden.
-                  </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 flex items-start gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                      <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>
+                        Passwort- und Passkey-Anmeldung sind administrativ deaktiviert. Für den Notfallzugang
+                        kann der Administrator <code className="font-mono">AUTH_LOCAL_LOGIN_ENABLED=true</code>{' '}
+                        über die Server-Umgebung aktivieren.
+                      </span>
+                    </p>
+                  </div>
                 )}
               </div>
             )}

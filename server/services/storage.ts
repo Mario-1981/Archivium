@@ -4,6 +4,12 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import type { DbAdapter } from '../db/adapter.ts';
+import {
+  getDbEncryptedAppSecret,
+  getSecretVaultStatus,
+  setDbEncryptedAppSecret,
+  type SecretVaultStatus,
+} from './secretVault.ts';
 
 export type StorageDriver = 'local' | 's3' | 'webdav';
 export type StorageCategory = 'uploads' | 'archives';
@@ -55,9 +61,14 @@ export interface StoragePublicStatus {
   s3: S3StorageConfig;
   s3SecretSet: boolean;
   s3SecretFromEnv: boolean;
+  s3SecretStoredInDb: boolean;
+  s3SecretDecryptionUnavailable: boolean;
   webdav: WebDavStorageConfig;
   webdavPasswordSet: boolean;
   webdavPasswordFromEnv: boolean;
+  webdavPasswordStoredInDb: boolean;
+  webdavPasswordDecryptionUnavailable: boolean;
+  secretVault: SecretVaultStatus;
   localStats: {
     uploadsCount: number;
     archivesCount: number;
@@ -104,10 +115,14 @@ const HKDF_INFO = Buffer.from('archivium-storage-aes256gcm-v1', 'utf8');
 const HKDF_KEYNAME_INFO = Buffer.from('archivium-storage-keyname-v1', 'utf8');
 const SCRYPT_DOMAIN_SALT = Buffer.from('archivium-master-key-scrypt-v1', 'utf8');
 
-// Runtime-only connection secrets (NEVER persisted to disk or DB, NEVER returned to browser)
+// Runtime connection secrets hydrated from AES-256-GCM encrypted DB entries (app_settings) on startup.
 // Note: STORAGE_ENCRYPTION_KEY is strictly read from process.env.STORAGE_ENCRYPTION_KEY only.
 let runtimeS3SecretKey = '';
 let runtimeWebDavPassword = '';
+let s3SecretStoredInDb = false;
+let s3SecretDecryptionUnavailable = false;
+let webdavPasswordStoredInDb = false;
+let webdavPasswordDecryptionUnavailable = false;
 
 function isEnvSet(name: string): boolean {
   const val = process.env[name];
@@ -139,18 +154,74 @@ export function generateStorageEncryptionKeyHex(): string {
 export function setRuntimeS3SecretKey(secret: string): void {
   if (secret.length > 0) {
     runtimeS3SecretKey = secret;
+    s3SecretDecryptionUnavailable = false;
   }
 }
 
 export function setRuntimeWebDavPassword(password: string): void {
   if (password.length > 0) {
     runtimeWebDavPassword = password;
+    webdavPasswordDecryptionUnavailable = false;
   }
 }
 
 export function clearRuntimeStorageSecrets(): void {
   runtimeS3SecretKey = '';
   runtimeWebDavPassword = '';
+  s3SecretStoredInDb = false;
+  s3SecretDecryptionUnavailable = false;
+  webdavPasswordStoredInDb = false;
+  webdavPasswordDecryptionUnavailable = false;
+}
+
+export async function hydrateStorageSecretsFromDb(db: DbAdapter): Promise<void> {
+  try {
+    const [s3State, webdavState] = await Promise.all([
+      getDbEncryptedAppSecret(db, 'STORAGE_S3_SECRET_KEY'),
+      getDbEncryptedAppSecret(db, 'STORAGE_WEBDAV_PASSWORD'),
+    ]);
+    s3SecretStoredInDb = s3State.storedInDb;
+    s3SecretDecryptionUnavailable = !s3State.fromEnv && s3State.decryptionUnavailable;
+    runtimeS3SecretKey = !s3State.fromEnv && s3State.value ? s3State.value : '';
+
+    webdavPasswordStoredInDb = webdavState.storedInDb;
+    webdavPasswordDecryptionUnavailable = !webdavState.fromEnv && webdavState.decryptionUnavailable;
+    runtimeWebDavPassword = !webdavState.fromEnv && webdavState.value ? webdavState.value : '';
+  } catch (err) {
+    console.warn('Could not hydrate encrypted storage secrets from database:', err);
+  }
+}
+
+export async function saveStorageSecretsToDb(
+  db: DbAdapter,
+  secrets: { s3SecretKey?: string | null; webdavPassword?: string | null }
+): Promise<void> {
+  if (secrets.s3SecretKey !== undefined) {
+    if (secrets.s3SecretKey && secrets.s3SecretKey.length > 0) {
+      await setDbEncryptedAppSecret(db, 'STORAGE_S3_SECRET_KEY', secrets.s3SecretKey);
+      runtimeS3SecretKey = secrets.s3SecretKey;
+      s3SecretStoredInDb = true;
+      s3SecretDecryptionUnavailable = false;
+    } else if (secrets.s3SecretKey === null || secrets.s3SecretKey === '') {
+      await setDbEncryptedAppSecret(db, 'STORAGE_S3_SECRET_KEY', null);
+      runtimeS3SecretKey = '';
+      s3SecretStoredInDb = false;
+      s3SecretDecryptionUnavailable = false;
+    }
+  }
+  if (secrets.webdavPassword !== undefined) {
+    if (secrets.webdavPassword && secrets.webdavPassword.length > 0) {
+      await setDbEncryptedAppSecret(db, 'STORAGE_WEBDAV_PASSWORD', secrets.webdavPassword);
+      runtimeWebDavPassword = secrets.webdavPassword;
+      webdavPasswordStoredInDb = true;
+      webdavPasswordDecryptionUnavailable = false;
+    } else if (secrets.webdavPassword === null || secrets.webdavPassword === '') {
+      await setDbEncryptedAppSecret(db, 'STORAGE_WEBDAV_PASSWORD', null);
+      runtimeWebDavPassword = '';
+      webdavPasswordStoredInDb = false;
+      webdavPasswordDecryptionUnavailable = false;
+    }
+  }
 }
 
 function getEffectiveRawEncryptionKey(): string {
@@ -431,9 +502,15 @@ export function getStoragePublicStatus(): StoragePublicStatus {
     s3: cfg.s3,
     s3SecretSet,
     s3SecretFromEnv: envLocks.STORAGE_S3_SECRET_KEY,
+    s3SecretStoredInDb,
+    s3SecretDecryptionUnavailable: !envLocks.STORAGE_S3_SECRET_KEY && s3SecretDecryptionUnavailable,
     webdav: cfg.webdav,
     webdavPasswordSet,
     webdavPasswordFromEnv: envLocks.STORAGE_WEBDAV_PASSWORD,
+    webdavPasswordStoredInDb,
+    webdavPasswordDecryptionUnavailable:
+      !envLocks.STORAGE_WEBDAV_PASSWORD && webdavPasswordDecryptionUnavailable,
+    secretVault: getSecretVaultStatus(),
     localStats: getLocalStorageStats(),
     envLocks,
   };

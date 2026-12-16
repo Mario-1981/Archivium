@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS sso_providers (
   provider_type TEXT NOT NULL DEFAULT 'oidc',
   issuer_url TEXT NOT NULL,
   client_id TEXT NOT NULL,
+  client_secret_enc TEXT NOT NULL DEFAULT '',
   scopes TEXT NOT NULL DEFAULT 'openid profile email',
   group_claim TEXT NOT NULL DEFAULT 'groups',
   auto_provision INTEGER NOT NULL DEFAULT 1,
@@ -177,6 +178,7 @@ CREATE TABLE IF NOT EXISTS calendar_sync_sources (
   url TEXT NOT NULL,
   sync_direction TEXT NOT NULL DEFAULT 'pull',
   auth_username TEXT NOT NULL DEFAULT '',
+  auth_password_enc TEXT NOT NULL DEFAULT '',
   color TEXT NOT NULL DEFAULT '#4f46e5',
   auto_sync_minutes INTEGER NOT NULL DEFAULT 60,
   enabled INTEGER NOT NULL DEFAULT 1,
@@ -240,6 +242,7 @@ CREATE TABLE IF NOT EXISTS email_accounts (
   imap_port INTEGER NOT NULL DEFAULT 993,
   imap_security TEXT NOT NULL DEFAULT 'tls',
   imap_username TEXT NOT NULL,
+  imap_password_enc TEXT NOT NULL DEFAULT '',
   folder TEXT NOT NULL DEFAULT 'INBOX',
   only_unread INTEGER NOT NULL DEFAULT 1,
   sender_filter TEXT NOT NULL DEFAULT '',
@@ -395,6 +398,7 @@ CREATE TABLE IF NOT EXISTS sso_providers (
   provider_type VARCHAR(32) NOT NULL DEFAULT 'oidc',
   issuer_url VARCHAR(512) NOT NULL,
   client_id VARCHAR(255) NOT NULL,
+  client_secret_enc TEXT NOT NULL DEFAULT '',
   scopes VARCHAR(255) NOT NULL DEFAULT 'openid profile email',
   group_claim VARCHAR(128) NOT NULL DEFAULT 'groups',
   auto_provision TINYINT(1) NOT NULL DEFAULT 1,
@@ -505,6 +509,7 @@ CREATE TABLE IF NOT EXISTS calendar_sync_sources (
   url VARCHAR(1024) NOT NULL,
   sync_direction VARCHAR(32) NOT NULL DEFAULT 'pull',
   auth_username VARCHAR(255) NOT NULL DEFAULT '',
+  auth_password_enc TEXT NOT NULL DEFAULT '',
   color VARCHAR(32) NOT NULL DEFAULT '#4f46e5',
   auto_sync_minutes INT NOT NULL DEFAULT 60,
   enabled TINYINT(1) NOT NULL DEFAULT 1,
@@ -577,6 +582,7 @@ CREATE TABLE IF NOT EXISTS email_accounts (
   imap_port INT NOT NULL DEFAULT 993,
   imap_security VARCHAR(16) NOT NULL DEFAULT 'tls',
   imap_username VARCHAR(255) NOT NULL,
+  imap_password_enc TEXT NOT NULL DEFAULT '',
   folder VARCHAR(255) NOT NULL DEFAULT 'INBOX',
   only_unread TINYINT(1) NOT NULL DEFAULT 1,
   sender_filter TEXT NOT NULL DEFAULT '',
@@ -1204,6 +1210,20 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
           'ALTER TABLE sso_providers ADD COLUMN default_group_id INTEGER REFERENCES user_groups(id) ON DELETE SET NULL'
         );
       }
+      if (!ssoNames.has('client_secret_enc')) {
+        await adapter.exec("ALTER TABLE sso_providers ADD COLUMN client_secret_enc TEXT NOT NULL DEFAULT ''");
+      }
+    }
+
+    // 2b. Ensure calendar_sync_sources has encrypted password column
+    const calSyncCols = await adapter.query<{ name: string }>('PRAGMA table_info(calendar_sync_sources)');
+    if (calSyncCols.length > 0) {
+      const calSyncNames = new Set(calSyncCols.map((c) => c.name));
+      if (!calSyncNames.has('auth_password_enc')) {
+        await adapter.exec(
+          "ALTER TABLE calendar_sync_sources ADD COLUMN auth_password_enc TEXT NOT NULL DEFAULT ''"
+        );
+      }
     }
 
     // 3. Upgrade calendar_events for external sync columns
@@ -1356,6 +1376,9 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
           "ALTER TABLE email_accounts ADD COLUMN email_pdf_keywords TEXT NOT NULL DEFAULT 'Rechnung, Invoice, Beleg, Quittung, Gutschrift, Zahlungsbeleg, Bestellbestätigung, Abrechnung, Mahnung, Zahlungserinnerung'"
         );
       }
+      if (!mailNames.has('imap_password_enc')) {
+        await adapter.exec("ALTER TABLE email_accounts ADD COLUMN imap_password_enc TEXT NOT NULL DEFAULT ''");
+      }
     }
 
     // 10. Ensure permanent tamper-proof email_processed_messages ledger exists
@@ -1444,8 +1467,32 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sso_providers'`
   );
   const ssoNames = new Set(ssoCols.map((c) => String(c.COLUMN_NAME).toLowerCase()));
-  if (ssoNames.size > 0 && !ssoNames.has('default_group_id')) {
-    await adapter.exec('ALTER TABLE sso_providers ADD COLUMN default_group_id BIGINT NULL');
+  if (ssoNames.size > 0) {
+    if (!ssoNames.has('default_group_id')) {
+      await adapter.exec('ALTER TABLE sso_providers ADD COLUMN default_group_id BIGINT NULL');
+    }
+    if (!ssoNames.has('client_secret_enc')) {
+      try {
+        await adapter.exec("ALTER TABLE sso_providers ADD COLUMN client_secret_enc TEXT NOT NULL DEFAULT ''");
+      } catch {
+        await adapter.exec('ALTER TABLE sso_providers ADD COLUMN client_secret_enc TEXT NULL');
+      }
+    }
+  }
+
+  const calSyncColsMaria = await adapter.query<{ COLUMN_NAME: string }>(
+    `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'calendar_sync_sources'`
+  );
+  const calSyncNamesMaria = new Set(calSyncColsMaria.map((c) => String(c.COLUMN_NAME).toLowerCase()));
+  if (calSyncNamesMaria.size > 0 && !calSyncNamesMaria.has('auth_password_enc')) {
+    try {
+      await adapter.exec(
+        "ALTER TABLE calendar_sync_sources ADD COLUMN auth_password_enc TEXT NOT NULL DEFAULT ''"
+      );
+    } catch {
+      await adapter.exec('ALTER TABLE calendar_sync_sources ADD COLUMN auth_password_enc TEXT NULL');
+    }
   }
 
   const cols = await adapter.query<{ COLUMN_NAME: string }>(
@@ -1549,6 +1596,15 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
       );
       await adapter.exec('ALTER TABLE email_accounts MODIFY COLUMN email_pdf_keywords TEXT NOT NULL');
     }
+    if (!mailColNamesMaria.has('imap_password_enc')) {
+      try {
+        await adapter.exec(
+          "ALTER TABLE email_accounts ADD COLUMN imap_password_enc TEXT NOT NULL DEFAULT ''"
+        );
+      } catch {
+        await adapter.exec('ALTER TABLE email_accounts ADD COLUMN imap_password_enc TEXT NULL');
+      }
+    }
   }
 
   await adapter.exec(`
@@ -1605,11 +1661,14 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
     { table: 'documents', column: 'ocr_verified_text', sqlType: 'LONGTEXT', defaultValue: '' },
     { table: 'documents', column: 'ocr_verification_notes', sqlType: 'TEXT', defaultValue: '' },
     { table: 'documents', column: 'ai_summary', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'sso_providers', column: 'client_secret_enc', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'calendar_sync_sources', column: 'auth_password_enc', sqlType: 'TEXT', defaultValue: '' },
     { table: 'calendar_sync_sources', column: 'last_sync_message', sqlType: 'TEXT', defaultValue: '' },
     { table: 'calendar_events', column: 'description', sqlType: 'TEXT', defaultValue: '' },
     { table: 'async_jobs', column: 'payload_json', sqlType: 'LONGTEXT', defaultValue: '{}' },
     { table: 'async_jobs', column: 'result_summary', sqlType: 'TEXT', defaultValue: '' },
     { table: 'async_jobs', column: 'error_message', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'email_accounts', column: 'imap_password_enc', sqlType: 'TEXT', defaultValue: '' },
     { table: 'email_accounts', column: 'sender_filter', sqlType: 'TEXT', defaultValue: '' },
     { table: 'email_accounts', column: 'subject_filter', sqlType: 'TEXT', defaultValue: '' },
     { table: 'email_accounts', column: 'email_pdf_keywords', sqlType: 'TEXT', defaultValue: '' },
@@ -1727,6 +1786,7 @@ export async function createSqliteAdapterForFile(filename?: string): Promise<Sql
         url TEXT NOT NULL,
         sync_direction TEXT NOT NULL DEFAULT 'pull',
         auth_username TEXT NOT NULL DEFAULT '',
+        auth_password_enc TEXT NOT NULL DEFAULT '',
         color TEXT NOT NULL DEFAULT '#4f46e5',
         auto_sync_minutes INTEGER NOT NULL DEFAULT 60,
         enabled INTEGER NOT NULL DEFAULT 1,

@@ -9,6 +9,11 @@ import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import type { DbAdapter } from '../db/adapter.ts';
 import { generateSearchableArchivePdf } from './archivePdf.ts';
 import { isPdfBuffer, processIncomingPdfBuffer } from './pdfProtection.ts';
+import {
+  encryptSecret,
+  getDbEncryptedAppSecret,
+  inspectRowEncryptedSecret,
+} from './secretVault.ts';
 import { storeDocumentFile } from './storage.ts';
 import { resolveEffectiveAppSetting } from './systemVars.ts';
 import { enqueueDocumentPipeline } from './worker.ts';
@@ -47,6 +52,7 @@ export interface EmailAccountRow {
   imap_port: number;
   imap_security: ImapSecurityMode;
   imap_username: string;
+  imap_password_enc?: string | null;
   folder: string;
   only_unread: number;
   sender_filter: string;
@@ -141,9 +147,32 @@ const MIME_TO_EXTENSION: Record<string, string> = {
   'text/html': '.html',
 };
 
-// Runtime-only in-memory IMAP passwords (never persisted to DB/disk or sent to the browser)
+// Runtime in-memory cache paired with AES-256-GCM DB persistence in email_accounts.imap_password_enc
 const runtimeMailPasswords = new Map<number, string>();
 const activePollLocks = new Set<number>();
+
+export function getMailAccountPasswordScope(accountId: number): string {
+  return `imap:account:${accountId}`;
+}
+
+export function encryptMailAccountPassword(accountId: number, password: string): string {
+  return encryptSecret(getMailAccountPasswordScope(accountId), password);
+}
+
+export async function saveMailAccountPassword(
+  db: DbAdapter,
+  accountId: number,
+  password: string | null | undefined
+): Promise<void> {
+  if (typeof password === 'string' && password.length > 0) {
+    const encrypted = encryptMailAccountPassword(accountId, password);
+    await db.run('UPDATE email_accounts SET imap_password_enc = ? WHERE id = ?', [
+      encrypted,
+      accountId,
+    ]);
+    runtimeMailPasswords.set(accountId, password);
+  }
+}
 
 export function setRuntimeMailPassword(accountId: number, password?: string | null): void {
   if (typeof password === 'string' && password.length > 0) {
@@ -155,22 +184,58 @@ export function clearRuntimeMailPassword(accountId: number): void {
   runtimeMailPasswords.delete(accountId);
 }
 
-export function hasMailAccountPassword(accountId: number): {
+export function hasMailAccountPassword(
+  account: EmailAccountRow | number,
+  globalDbImapPasswordSet = false
+): {
   hasPassword: boolean;
   fromEnv: boolean;
+  storedInDb: boolean;
+  decryptionUnavailable: boolean;
 } {
+  const accountId = typeof account === 'number' ? account : account.id;
   const fromEnv = Boolean((process.env.IMAP_PASSWORD || '').trim());
   const inMemory = runtimeMailPasswords.has(accountId);
-  return { hasPassword: inMemory || fromEnv, fromEnv: !inMemory && fromEnv };
+  const inspected =
+    typeof account === 'number'
+      ? { value: null, storedInDb: false, decryptionUnavailable: false }
+      : inspectRowEncryptedSecret(getMailAccountPasswordScope(accountId), account.imap_password_enc);
+
+  const hasRowPassword = Boolean(inspected.value) || inMemory;
+  const hasPassword = hasRowPassword || fromEnv || globalDbImapPasswordSet;
+  return {
+    hasPassword,
+    fromEnv: !hasRowPassword && fromEnv,
+    storedInDb: inspected.storedInDb || (!hasRowPassword && !fromEnv && globalDbImapPasswordSet),
+    decryptionUnavailable: !inMemory && inspected.decryptionUnavailable,
+  };
 }
 
-function resolveMailPassword(accountId: number, overridePassword?: string): string {
+async function resolveMailPassword(
+  db: DbAdapter | null,
+  account: Pick<EmailAccountRow, 'id' | 'imap_password_enc'> | number,
+  overridePassword?: string
+): Promise<string> {
   if (typeof overridePassword === 'string' && overridePassword.length > 0) {
     return overridePassword;
   }
+  const accountId = typeof account === 'number' ? account : account.id;
+  if (typeof account !== 'number') {
+    const inspected = inspectRowEncryptedSecret(
+      getMailAccountPasswordScope(accountId),
+      account.imap_password_enc
+    );
+    if (inspected.value) return inspected.value;
+  }
   const inMemory = runtimeMailPasswords.get(accountId);
   if (inMemory) return inMemory;
-  return (process.env.IMAP_PASSWORD || '').trim();
+  const envPass = (process.env.IMAP_PASSWORD || '').trim();
+  if (envPass) return envPass;
+  if (db) {
+    const globalDbSecret = await getDbEncryptedAppSecret(db, 'IMAP_PASSWORD');
+    if (globalDbSecret.value) return globalDbSecret.value;
+  }
+  return '';
 }
 
 function isPrivateOrBlockedIp(ipRaw: string): boolean {
@@ -299,7 +364,9 @@ function formatImapError(err: unknown): string {
 }
 
 export async function testImapConnectionAndListFolders(params: {
+  db?: DbAdapter;
   accountId?: number;
+  account?: Pick<EmailAccountRow, 'id' | 'imap_password_enc'>;
   imap_host: string;
   imap_port: number;
   imap_security: ImapSecurityMode;
@@ -311,12 +378,21 @@ export async function testImapConnectionAndListFolders(params: {
   if (!params.imap_username.trim()) {
     throw new Error('Bitte einen IMAP-Benutzernamen angeben.');
   }
-  const effectivePassword =
-    params.password && params.password.length > 0
-      ? params.password
-      : params.accountId
-        ? resolveMailPassword(params.accountId)
-        : (process.env.IMAP_PASSWORD || '').trim();
+  let effectivePassword = '';
+  if (params.password && params.password.length > 0) {
+    effectivePassword = params.password;
+  } else if (params.account) {
+    effectivePassword = await resolveMailPassword(params.db ?? null, params.account);
+  } else if (params.accountId) {
+    effectivePassword = await resolveMailPassword(params.db ?? null, params.accountId);
+  } else {
+    const envPass = (process.env.IMAP_PASSWORD || '').trim();
+    if (envPass) {
+      effectivePassword = envPass;
+    } else if (params.db) {
+      effectivePassword = (await getDbEncryptedAppSecret(params.db, 'IMAP_PASSWORD')).value;
+    }
+  }
   if (!effectivePassword) {
     throw new Error('Bitte ein IMAP-Passwort bzw. App-Passwort angeben.');
   }
@@ -1335,10 +1411,19 @@ export async function pollEmailAccount(
     throw new Error('Für dieses Postfach läuft bereits ein aktiver Abruf.');
   }
 
-  const password = resolveMailPassword(account.id, options?.overridePassword);
+  const password = await resolveMailPassword(db, account, options?.overridePassword);
   if (!password) {
+    const inspected = inspectRowEncryptedSecret(
+      getMailAccountPasswordScope(account.id),
+      account.imap_password_enc
+    );
+    if (inspected.decryptionUnavailable) {
+      throw new Error(
+        'Das verschlüsselt gespeicherte IMAP-Passwort konnte nicht entschlüsselt werden (Master-Schlüssel geändert oder nicht dauerhaft per STORAGE_ENCRYPTION_KEY / SECRETS_ENCRYPTION_KEY gesetzt). Bitte Passwort neu speichern.'
+      );
+    }
     throw new Error(
-      'Kein IMAP-Passwort im Arbeitsspeicher hinterlegt. Bitte das Passwort in den Postfach-Einstellungen erneut speichern.'
+      'Kein IMAP-Passwort hinterlegt. Bitte das Passwort in den Postfach-Einstellungen speichern.'
     );
   }
 

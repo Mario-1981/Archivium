@@ -80,6 +80,7 @@ export default function App() {
     undefined
   );
   const [hasPasskeys, setHasPasskeys] = useState(false);
+  const [localLoginEnabled, setLocalLoginEnabled] = useState(true);
   const [ssoLoginProviders, setSsoLoginProviders] = useState<
     Array<{ id: number; name: string; provider_type: string; issuer_url: string }>
   >([]);
@@ -141,12 +142,14 @@ export default function App() {
           dbDriver: string;
           dbStatus?: DatabasePublicStatus;
           hasPasskeys: boolean;
+          localLoginEnabled?: boolean;
           ssoProviders: Array<{ id: number; name: string; provider_type: string; issuer_url: string }>;
         }>('/api/v1/auth/status');
         setNeedsSetup(status.needsSetup);
         setDbDriver(status.dbDriver);
         setInitialDbStatus(status.dbStatus);
         setHasPasskeys(status.hasPasskeys);
+        setLocalLoginEnabled(status.localLoginEnabled !== false);
         setSsoLoginProviders(status.ssoProviders);
         setBootLoading(false);
         return;
@@ -423,6 +426,7 @@ export default function App() {
           dbDriver={dbDriver}
           initialDbStatus={initialDbStatus}
           hasPasskeys={hasPasskeys}
+          localLoginEnabled={localLoginEnabled}
           ssoProviders={ssoLoginProviders}
           initialSsoError={ssoError}
           onAuthenticated={handleAuthenticated}

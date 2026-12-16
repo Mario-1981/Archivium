@@ -11,7 +11,17 @@ import {
   validateMariaDbConfig,
 } from '../db/adapter.ts';
 import { assertSafeExternalUrl } from './security.ts';
-import { getStorageEnvLocks, getStoragePublicStatus } from './storage.ts';
+import {
+  resolveAppSecretFromSettings,
+  setDbEncryptedAppSecret,
+  type AppSecretEnvKey,
+} from './secretVault.ts';
+import {
+  getStorageEnvLocks,
+  getStoragePublicStatus,
+  hydrateStorageSecretsFromDb,
+  saveStorageSecretsToDb,
+} from './storage.ts';
 
 export type SystemVarCategory = 'app' | 'database' | 'ai_ocr' | 'secrets';
 export type SystemVarInputType =
@@ -21,6 +31,7 @@ export type SystemVarInputType =
   | 'boolean'
   | 'select'
   | 'runtime_secret'
+  | 'encrypted_db_secret'
   | 'server_secret_only';
 
 export type SystemVarSource = 'env' | 'system' | 'default' | 'unset';
@@ -66,7 +77,8 @@ export type AppSettingEnvKey =
   | 'AI_EMBEDDING_MAX_TOKENS'
   | 'AI_TRUNCATE_STRATEGY'
   | 'OCR_LANGUAGE'
-  | 'EMAIL_LEDGER_RETENTION_DAYS';
+  | 'EMAIL_LEDGER_RETENTION_DAYS'
+  | 'AUTH_LOCAL_LOGIN_ENABLED';
 
 const APP_SETTING_KEY_MAP: Record<
   AppSettingEnvKey,
@@ -102,20 +114,26 @@ const APP_SETTING_KEY_MAP: Record<
   AI_TRUNCATE_STRATEGY: { dbKey: 'ai_truncate_strategy', defaultValue: 'head_tail' },
   OCR_LANGUAGE: { dbKey: 'ocr_language', defaultValue: 'deu+eng' },
   EMAIL_LEDGER_RETENTION_DAYS: { dbKey: 'email_ledger_retention_days', defaultValue: '0' },
+  AUTH_LOCAL_LOGIN_ENABLED: { dbKey: 'auth_local_login_enabled', defaultValue: 'true' },
 };
 
 const SERVER_SECRET_ONLY_KEYS = new Set([
+  'ADMIN_INITIAL_PASSWORD',
+  'SECRETS_ENCRYPTION_KEY',
+  'STORAGE_ENCRYPTION_KEY',
+  'PDF_PASSWORD_ENCRYPTION_KEY',
+]);
+
+const ENCRYPTED_DB_SECRET_KEYS: ReadonlyArray<AppSecretEnvKey> = [
   'OPENAI_API_KEY',
   'OLLAMA_API_KEY',
   'SSO_CLIENT_SECRET',
-  'ADMIN_INITIAL_PASSWORD',
   'CALDAV_PASSWORD',
   'IMAP_PASSWORD',
-  'STORAGE_ENCRYPTION_KEY',
   'STORAGE_S3_SECRET_KEY',
   'STORAGE_WEBDAV_PASSWORD',
-  'PDF_PASSWORD_ENCRYPTION_KEY',
-]);
+];
+const ENCRYPTED_DB_SECRET_SET = new Set<string>(ENCRYPTED_DB_SECRET_KEYS);
 
 export function resolveEffectiveAppSetting(
   envKey: AppSettingEnvKey,
@@ -152,11 +170,77 @@ export function resolveEffectiveAppSetting(
   };
 }
 
+export interface LocalLoginPolicy {
+  enabled: boolean;
+  dbEnabled: boolean;
+  lockedByEnv: boolean;
+  source: SystemVarSource;
+  emergencyEnvOverride: boolean;
+}
+
+export function parseLocalLoginEnabledFlag(
+  raw: string | boolean | number | null | undefined,
+  fallback = true
+): boolean {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'number') return raw !== 0;
+  const normalized = String(raw ?? '').trim().toLowerCase();
+  if (!normalized) return fallback;
+  if (normalized === 'false' || normalized === '0' || normalized === 'no' || normalized === 'off') {
+    return false;
+  }
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes' || normalized === 'on') {
+    return true;
+  }
+  return fallback;
+}
+
+export function resolveLocalLoginPolicyFromSettings(
+  settings: Record<string, string>
+): LocalLoginPolicy {
+  const hasDbEntry =
+    Object.prototype.hasOwnProperty.call(settings, 'auth_local_login_enabled') &&
+    (settings.auth_local_login_enabled || '').trim().length > 0;
+  const dbEnabled = parseLocalLoginEnabledFlag(settings.auth_local_login_enabled, true);
+
+  if (isEnvVarSet('AUTH_LOCAL_LOGIN_ENABLED')) {
+    const enabled = parseLocalLoginEnabledFlag(process.env.AUTH_LOCAL_LOGIN_ENABLED, true);
+    return {
+      enabled,
+      dbEnabled,
+      lockedByEnv: true,
+      source: 'env',
+      emergencyEnvOverride: enabled && !dbEnabled,
+    };
+  }
+
+  return {
+    enabled: dbEnabled,
+    dbEnabled,
+    lockedByEnv: false,
+    source: hasDbEntry ? 'system' : 'default',
+    emergencyEnvOverride: false,
+  };
+}
+
+export async function getLocalLoginPolicy(db: DbAdapter): Promise<LocalLoginPolicy> {
+  const row = await db.get<{ value: string }>(
+    'SELECT value FROM app_settings WHERE key = ?',
+    ['auth_local_login_enabled']
+  );
+  const settings: Record<string, string> = {};
+  if (row?.value !== undefined) {
+    settings.auth_local_login_enabled = row.value;
+  }
+  return resolveLocalLoginPolicyFromSettings(settings);
+}
+
 export function getAllEnvLocks(): Record<string, boolean> {
   const dbLocks = getDbEnvLocks();
   const storageLocks = getStorageEnvLocks();
   return {
     APP_URL: isEnvVarSet('APP_URL'),
+    AUTH_LOCAL_LOGIN_ENABLED: isEnvVarSet('AUTH_LOCAL_LOGIN_ENABLED'),
     TZ: isEnvVarSet('TZ'),
     PUID: isEnvVarSet('PUID'),
     PGID: isEnvVarSet('PGID'),
@@ -186,7 +270,10 @@ export function getAllEnvLocks(): Record<string, boolean> {
     OPENAI_API_KEY: isEnvVarSet('OPENAI_API_KEY'),
     OLLAMA_API_KEY: isEnvVarSet('OLLAMA_API_KEY'),
     SSO_CLIENT_SECRET: isEnvVarSet('SSO_CLIENT_SECRET'),
+    CALDAV_PASSWORD: isEnvVarSet('CALDAV_PASSWORD'),
+    IMAP_PASSWORD: isEnvVarSet('IMAP_PASSWORD'),
     ADMIN_INITIAL_PASSWORD: isEnvVarSet('ADMIN_INITIAL_PASSWORD'),
+    SECRETS_ENCRYPTION_KEY: isEnvVarSet('SECRETS_ENCRYPTION_KEY'),
     PDF_PASSWORD_ENCRYPTION_KEY: isEnvVarSet('PDF_PASSWORD_ENCRYPTION_KEY'),
   };
 }
@@ -237,7 +324,17 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
 
   const envLockReason = 'Über Server-Umgebungsvariable (ENV) vorgegeben — schreibgeschützt.';
   const secretOnlyReason =
-    'API-Schlüssel und Server-Secrets werden aus Sicherheitsgründen ausschließlich über Server-Umgebungsvariablen (Secrets / .env) verwaltet.';
+    'Master-Schlüssel und Boot-Secrets werden aus Sicherheitsgründen ausschließlich über Server-Umgebungsvariablen (.env / Docker) verwaltet und niemals in der Datenbank gespeichert.';
+
+  const openAiKeyState = resolveAppSecretFromSettings('OPENAI_API_KEY', settings);
+  const ollamaKeyState = resolveAppSecretFromSettings('OLLAMA_API_KEY', settings);
+  const ssoSecretState = resolveAppSecretFromSettings('SSO_CLIENT_SECRET', settings);
+  const caldavSecretState = resolveAppSecretFromSettings('CALDAV_PASSWORD', settings);
+  const imapSecretState = resolveAppSecretFromSettings('IMAP_PASSWORD', settings);
+  const s3SecretState = resolveAppSecretFromSettings('STORAGE_S3_SECRET_KEY', settings);
+  const webdavSecretState = resolveAppSecretFromSettings('STORAGE_WEBDAV_PASSWORD', settings);
+
+  const localLoginPolicy = resolveLocalLoginPolicyFromSettings(settings);
 
   const entries: SystemVariableEntry[] = [
     // --- Anwendung ---
@@ -255,6 +352,25 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
       readOnlyReason: appUrl.lockedByEnv ? envLockReason : null,
       defaultValue: '',
       placeholder: 'https://archiv.firma.de',
+    },
+    {
+      key: 'AUTH_LOCAL_LOGIN_ENABLED',
+      label: 'Lokaler Login (Passwort & Passkeys)',
+      description:
+        'Erlaubt die lokale Anmeldung per Benutzername/Passwort und Passkey. Kann bei aktivem SSO ausgeschaltet werden. Im Notfall über Server-ENV AUTH_LOCAL_LOGIN_ENABLED=true jederzeit wieder aktivierbar (ENV hat stets Vorrang vor der Datenbank).',
+      category: 'app',
+      inputType: 'boolean',
+      value: localLoginPolicy.enabled ? 'true' : 'false',
+      isSet: true,
+      source: localLoginPolicy.source,
+      lockedByEnv: localLoginPolicy.lockedByEnv,
+      readOnly: localLoginPolicy.lockedByEnv,
+      readOnlyReason: localLoginPolicy.lockedByEnv
+        ? localLoginPolicy.emergencyEnvOverride
+          ? 'Notfall-Override über Server-ENV (AUTH_LOCAL_LOGIN_ENABLED=true) aktiv — schreibgeschützt.'
+          : envLockReason
+        : null,
+      defaultValue: 'true',
     },
     {
       key: 'TZ',
@@ -730,140 +846,171 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
       placeholder: 'deu+eng',
     },
 
-    // --- API-Schlüssel & Server-Secrets (immer nur serverseitig via ENV) ---
+    // --- API-Schlüssel & Zugangsdaten (AES-256-GCM verschlüsselt in DB oder ENV-Override) ---
     {
       key: 'OPENAI_API_KEY',
       label: 'OpenAI-kompatibler API-Schlüssel',
-      description: 'Bearer-Schlüssel für den konfigurierten OpenAI-kompatiblen Endpunkt.',
+      description:
+        'Bearer-Schlüssel für den konfigurierten OpenAI-kompatiblen Endpunkt. Wird bei Eingabe im Webinterface AES-256-GCM-verschlüsselt in der Datenbank gespeichert.',
       category: 'secrets',
-      inputType: 'server_secret_only',
+      inputType: 'encrypted_db_secret',
       value: '',
-      isSet: isEnvVarSet('OPENAI_API_KEY'),
-      source: isEnvVarSet('OPENAI_API_KEY') ? 'env' : 'unset',
-      lockedByEnv: isEnvVarSet('OPENAI_API_KEY'),
-      readOnly: true,
-      readOnlyReason: secretOnlyReason,
+      isSet: openAiKeyState.isSet,
+      source: openAiKeyState.fromEnv ? 'env' : openAiKeyState.isSet ? 'system' : 'unset',
+      lockedByEnv: openAiKeyState.fromEnv,
+      readOnly: openAiKeyState.fromEnv,
+      readOnlyReason: openAiKeyState.fromEnv ? envLockReason : null,
       defaultValue: '',
+      placeholder: openAiKeyState.isSet
+        ? '•••••••• (verschlüsselt gespeichert — leer lassen zum Beibehalten)'
+        : 'API-Schlüssel verschlüsselt speichern',
     },
     {
       key: 'OLLAMA_API_KEY',
       label: 'Ollama API-Schlüssel (optional)',
-      description: 'Optionaler Bearer-Token, falls Ihr Ollama-Server über einen geschützten Reverse-Proxy erreichbar ist.',
+      description:
+        'Optionaler Bearer-Token, falls Ihr Ollama-Server über einen geschützten Reverse-Proxy erreichbar ist. Wird AES-256-GCM-verschlüsselt in der Datenbank gespeichert.',
       category: 'secrets',
-      inputType: 'server_secret_only',
+      inputType: 'encrypted_db_secret',
       value: '',
-      isSet: isEnvVarSet('OLLAMA_API_KEY'),
-      source: isEnvVarSet('OLLAMA_API_KEY') ? 'env' : 'unset',
-      lockedByEnv: isEnvVarSet('OLLAMA_API_KEY'),
-      readOnly: true,
-      readOnlyReason: secretOnlyReason,
+      isSet: ollamaKeyState.isSet,
+      source: ollamaKeyState.fromEnv ? 'env' : ollamaKeyState.isSet ? 'system' : 'unset',
+      lockedByEnv: ollamaKeyState.fromEnv,
+      readOnly: ollamaKeyState.fromEnv,
+      readOnlyReason: ollamaKeyState.fromEnv ? envLockReason : null,
       defaultValue: '',
+      placeholder: ollamaKeyState.isSet
+        ? '•••••••• (verschlüsselt gespeichert — leer lassen zum Beibehalten)'
+        : 'Optionales Bearer-Token speichern',
     },
     {
       key: 'SSO_CLIENT_SECRET',
-      label: 'OIDC / SSO Client-Secret',
-      description: 'Geheimer Client-Schlüssel für Single Sign-On (Keycloak, Authentik, Entra ID).',
+      label: 'OIDC / SSO Client-Secret (globaler Fallback)',
+      description:
+        'Geheimer Client-Schlüssel für Single Sign-On (Pocket ID, Keycloak, Authentik, Entra ID). Wird AES-256-GCM-verschlüsselt in der Datenbank gespeichert.',
       category: 'secrets',
-      inputType: 'server_secret_only',
+      inputType: 'encrypted_db_secret',
       value: '',
-      isSet: isEnvVarSet('SSO_CLIENT_SECRET'),
-      source: isEnvVarSet('SSO_CLIENT_SECRET') ? 'env' : 'unset',
-      lockedByEnv: isEnvVarSet('SSO_CLIENT_SECRET'),
-      readOnly: true,
-      readOnlyReason: secretOnlyReason,
+      isSet: ssoSecretState.isSet,
+      source: ssoSecretState.fromEnv ? 'env' : ssoSecretState.isSet ? 'system' : 'unset',
+      lockedByEnv: ssoSecretState.fromEnv,
+      readOnly: ssoSecretState.fromEnv,
+      readOnlyReason: ssoSecretState.fromEnv ? envLockReason : null,
       defaultValue: '',
-    },
-    {
-      key: 'ADMIN_INITIAL_PASSWORD',
-      label: 'Initiales Admin-Passwort (Ersteinrichtung)',
-      description: 'Optionaler Server-Override zum automatischen Anlegen des ersten Administrators bei leerer Datenbank.',
-      category: 'secrets',
-      inputType: 'server_secret_only',
-      value: '',
-      isSet: isEnvVarSet('ADMIN_INITIAL_PASSWORD'),
-      source: isEnvVarSet('ADMIN_INITIAL_PASSWORD') ? 'env' : 'unset',
-      lockedByEnv: isEnvVarSet('ADMIN_INITIAL_PASSWORD'),
-      readOnly: true,
-      readOnlyReason: secretOnlyReason,
-      defaultValue: '',
+      placeholder: ssoSecretState.isSet
+        ? '•••••••• (verschlüsselt gespeichert — leer lassen zum Beibehalten)'
+        : 'Client-Secret verschlüsselt speichern',
     },
     {
       key: 'CALDAV_PASSWORD',
-      label: 'CalDAV-Passwort / App-Passwort (Kalender-Sync)',
+      label: 'CalDAV-Passwort / App-Passwort (globaler Fallback)',
       description:
-        'Optionales globales Server-Passwort für CalDAV-Kalendersynchronisation (z. B. Nextcloud, Radicale, Baïkal).',
+        'Optionales globales Passwort für CalDAV-Kalendersynchronisation (einzelne Kalenderquellen speichern ihr Passwort ebenfalls verschlüsselt in der Datenbank).',
       category: 'secrets',
-      inputType: 'server_secret_only',
+      inputType: 'encrypted_db_secret',
       value: '',
-      isSet: isEnvVarSet('CALDAV_PASSWORD'),
-      source: isEnvVarSet('CALDAV_PASSWORD') ? 'env' : 'unset',
-      lockedByEnv: isEnvVarSet('CALDAV_PASSWORD'),
-      readOnly: true,
-      readOnlyReason: secretOnlyReason,
+      isSet: caldavSecretState.isSet,
+      source: caldavSecretState.fromEnv ? 'env' : caldavSecretState.isSet ? 'system' : 'unset',
+      lockedByEnv: caldavSecretState.fromEnv,
+      readOnly: caldavSecretState.fromEnv,
+      readOnlyReason: caldavSecretState.fromEnv ? envLockReason : null,
       defaultValue: '',
+      placeholder: caldavSecretState.isSet
+        ? '•••••••• (verschlüsselt gespeichert — leer lassen zum Beibehalten)'
+        : 'CalDAV-Passwort verschlüsselt speichern',
     },
     {
       key: 'IMAP_PASSWORD',
-      label: 'IMAP-Passwort / App-Passwort (E-Mail-Abruf)',
+      label: 'IMAP-Passwort / App-Passwort (globaler Fallback)',
       description:
-        'Optionales globales Fallback-Passwort für IMAP-Postfächer über Server-Umgebungsvariablen (benutzerspezifische Passwörter werden im Arbeitsspeicher gehalten).',
+        'Optionales globales Fallback-Passwort für IMAP-Postfächer (einzelne Postfächer speichern ihr Passwort ebenfalls verschlüsselt in der Datenbank).',
+      category: 'secrets',
+      inputType: 'encrypted_db_secret',
+      value: '',
+      isSet: imapSecretState.isSet,
+      source: imapSecretState.fromEnv ? 'env' : imapSecretState.isSet ? 'system' : 'unset',
+      lockedByEnv: imapSecretState.fromEnv,
+      readOnly: imapSecretState.fromEnv,
+      readOnlyReason: imapSecretState.fromEnv ? envLockReason : null,
+      defaultValue: '',
+      placeholder: imapSecretState.isSet
+        ? '•••••••• (verschlüsselt gespeichert — leer lassen zum Beibehalten)'
+        : 'IMAP-Passwort verschlüsselt speichern',
+    },
+    {
+      key: 'STORAGE_S3_SECRET_KEY',
+      label: 'S3 / Hetzner / MinIO Secret Access Key',
+      description:
+        'Geheimer S3-Zugriffsschlüssel für den externen Objektspeicher. Wird bei Eingabe im Webinterface AES-256-GCM-verschlüsselt in der Datenbank gespeichert.',
+      category: 'secrets',
+      inputType: 'encrypted_db_secret',
+      value: '',
+      isSet: storageStatus.s3SecretSet || s3SecretState.isSet,
+      source: storageStatus.s3SecretFromEnv
+        ? 'env'
+        : storageStatus.s3SecretSet || s3SecretState.isSet
+          ? 'system'
+          : 'unset',
+      lockedByEnv: storageStatus.s3SecretFromEnv,
+      readOnly: storageStatus.s3SecretFromEnv,
+      readOnlyReason: storageStatus.s3SecretFromEnv ? envLockReason : null,
+      defaultValue: '',
+      placeholder:
+        storageStatus.s3SecretSet || s3SecretState.isSet
+          ? '•••••••• (verschlüsselt gespeichert — leer lassen zum Beibehalten)'
+          : 'S3 Secret Access Key verschlüsselt speichern',
+    },
+    {
+      key: 'STORAGE_WEBDAV_PASSWORD',
+      label: 'WebDAV-Passwort / App-Passwort',
+      description:
+        'Geheimes Passwort für den externen WebDAV-Speicher (Nextcloud, Storage Box). Wird bei Eingabe im Webinterface AES-256-GCM-verschlüsselt in der Datenbank gespeichert.',
+      category: 'secrets',
+      inputType: 'encrypted_db_secret',
+      value: '',
+      isSet: storageStatus.webdavPasswordSet || webdavSecretState.isSet,
+      source: storageStatus.webdavPasswordFromEnv
+        ? 'env'
+        : storageStatus.webdavPasswordSet || webdavSecretState.isSet
+          ? 'system'
+          : 'unset',
+      lockedByEnv: storageStatus.webdavPasswordFromEnv,
+      readOnly: storageStatus.webdavPasswordFromEnv,
+      readOnlyReason: storageStatus.webdavPasswordFromEnv ? envLockReason : null,
+      defaultValue: '',
+      placeholder:
+        storageStatus.webdavPasswordSet || webdavSecretState.isSet
+          ? '•••••••• (verschlüsselt gespeichert — leer lassen zum Beibehalten)'
+          : 'WebDAV-Passwort verschlüsselt speichern',
+    },
+
+    // --- Master-Verschlüsselungsschlüssel & Boot-Secrets (streng nur Server-ENV) ---
+    {
+      key: 'SECRETS_ENCRYPTION_KEY',
+      label: 'AES-256 Master-Schlüssel (Datenbank-Secrets & Passwörter)',
+      description:
+        'Optionaler dedizierter 256-Bit-Schlüssel (64 Hex-Zeichen oder Passphrase) zur AES-256-GCM-Verschlüsselung aller im Webinterface gespeicherten Passwörter/Secrets (CalDAV, IMAP, S3, WebDAV, SSO, KI). Fällt ohne Angabe automatisch kryptografisch getrennt auf STORAGE_ENCRYPTION_KEY zurück.',
       category: 'secrets',
       inputType: 'server_secret_only',
       value: '',
-      isSet: isEnvVarSet('IMAP_PASSWORD'),
-      source: isEnvVarSet('IMAP_PASSWORD') ? 'env' : 'unset',
-      lockedByEnv: isEnvVarSet('IMAP_PASSWORD'),
+      isSet: isEnvVarSet('SECRETS_ENCRYPTION_KEY'),
+      source: isEnvVarSet('SECRETS_ENCRYPTION_KEY') ? 'env' : 'unset',
+      lockedByEnv: isEnvVarSet('SECRETS_ENCRYPTION_KEY'),
       readOnly: true,
       readOnlyReason: secretOnlyReason,
       defaultValue: '',
     },
     {
       key: 'STORAGE_ENCRYPTION_KEY',
-      label: 'AES-256 Master-Schlüssel (Externer Dateispeicher)',
+      label: 'AES-256 Master-Schlüssel (Externer Dateispeicher & Secret-Fallback)',
       description:
-        'Verpflichtender 256-Bit-Schlüssel (64 Hex-Zeichen oder Passphrase) für AES-256-GCM und anonymisierte Objektnamen auf S3/MinIO/Hetzner und WebDAV. Wird ausschließlich über .env / Docker-Umgebungsvariablen geladen.',
+        'Verpflichtender 256-Bit-Schlüssel (64 Hex-Zeichen oder Passphrase) für AES-256-GCM und anonymisierte Objektnamen auf S3/MinIO/Hetzner und WebDAV. Dient zugleich als dauerhafter Fallback-Master-Schlüssel für DB-Secrets und PDF-Passwortlisten.',
       category: 'secrets',
       inputType: 'server_secret_only',
       value: '',
       isSet: storageStatus.hasEncryptionKey,
       source: storageStatus.encryptionKeyFromEnv ? 'env' : 'unset',
       lockedByEnv: storageStatus.encryptionKeyFromEnv,
-      readOnly: true,
-      readOnlyReason: secretOnlyReason,
-      defaultValue: '',
-    },
-    {
-      key: 'STORAGE_S3_SECRET_KEY',
-      label: 'S3 / Hetzner / MinIO Secret Access Key',
-      description: 'Geheimer S3-Zugriffsschlüssel für den externen Objektspeicher.',
-      category: 'secrets',
-      inputType: 'server_secret_only',
-      value: '',
-      isSet: storageStatus.s3SecretSet,
-      source: storageStatus.s3SecretFromEnv
-        ? 'env'
-        : storageStatus.s3SecretSet
-          ? 'system'
-          : 'unset',
-      lockedByEnv: storageStatus.s3SecretFromEnv,
-      readOnly: true,
-      readOnlyReason: secretOnlyReason,
-      defaultValue: '',
-    },
-    {
-      key: 'STORAGE_WEBDAV_PASSWORD',
-      label: 'WebDAV-Passwort / App-Passwort',
-      description: 'Geheimes Passwort für den externen WebDAV-Speicher (Nextcloud, Storage Box).',
-      category: 'secrets',
-      inputType: 'server_secret_only',
-      value: '',
-      isSet: storageStatus.webdavPasswordSet,
-      source: storageStatus.webdavPasswordFromEnv
-        ? 'env'
-        : storageStatus.webdavPasswordSet
-          ? 'system'
-          : 'unset',
-      lockedByEnv: storageStatus.webdavPasswordFromEnv,
       readOnly: true,
       readOnlyReason: secretOnlyReason,
       defaultValue: '',
@@ -879,6 +1026,20 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
       isSet: isEnvVarSet('PDF_PASSWORD_ENCRYPTION_KEY'),
       source: isEnvVarSet('PDF_PASSWORD_ENCRYPTION_KEY') ? 'env' : 'unset',
       lockedByEnv: isEnvVarSet('PDF_PASSWORD_ENCRYPTION_KEY'),
+      readOnly: true,
+      readOnlyReason: secretOnlyReason,
+      defaultValue: '',
+    },
+    {
+      key: 'ADMIN_INITIAL_PASSWORD',
+      label: 'Initiales Admin-Passwort (Ersteinrichtung)',
+      description: 'Optionaler Server-Override zum automatischen Anlegen des ersten Administrators bei leerer Datenbank.',
+      category: 'secrets',
+      inputType: 'server_secret_only',
+      value: '',
+      isSet: isEnvVarSet('ADMIN_INITIAL_PASSWORD'),
+      source: isEnvVarSet('ADMIN_INITIAL_PASSWORD') ? 'env' : 'unset',
+      lockedByEnv: isEnvVarSet('ADMIN_INITIAL_PASSWORD'),
       readOnly: true,
       readOnlyReason: secretOnlyReason,
       defaultValue: '',
@@ -900,16 +1061,56 @@ export async function updateSystemVariables(
   const dbLocks = getDbEnvLocks();
   let dbSwitched = false;
 
-  // Reject any attempt to set server-secret-only API keys via HTTP
+  // Reject any attempt to set master encryption keys or boot secrets via HTTP
   const containerRuntimeKeys = new Set(['PUID', 'PGID', 'TZ']);
   for (const key of Object.keys(updates)) {
     if (SERVER_SECRET_ONLY_KEYS.has(key)) {
       throw new Error(
-        `${key} ist ein API-Schlüssel/Server-Secret und kann aus Sicherheitsgründen ausschließlich über Server-Umgebungsvariablen konfiguriert werden.`
+        `${key} ist ein Master-Schlüssel/Boot-Secret und kann aus Sicherheitsgründen ausschließlich über Server-Umgebungsvariablen konfiguriert werden.`
       );
     }
     if (containerRuntimeKeys.has(key)) {
       skippedEnvLocked.push(key);
+    }
+  }
+
+  // 0. Validate & persist AES-256-GCM encrypted DB-backed secrets
+  for (const secretKey of ENCRYPTED_DB_SECRET_KEYS) {
+    if (!(secretKey in updates)) continue;
+    const raw = updates[secretKey];
+    if (raw === undefined) continue;
+
+    if (isEnvVarSet(secretKey)) {
+      skippedEnvLocked.push(secretKey);
+      continue;
+    }
+
+    if (raw === null) {
+      if (secretKey === 'STORAGE_S3_SECRET_KEY') {
+        await saveStorageSecretsToDb(db, { s3SecretKey: null });
+      } else if (secretKey === 'STORAGE_WEBDAV_PASSWORD') {
+        await saveStorageSecretsToDb(db, { webdavPassword: null });
+      } else {
+        await setDbEncryptedAppSecret(db, secretKey, null);
+      }
+      continue;
+    }
+
+    const strVal = String(raw);
+    if (strVal.length === 0) {
+      // Empty draft string means "keep unchanged"
+      continue;
+    }
+    if (strVal.length > 1024) {
+      throw new Error(`${secretKey} darf maximal 1024 Zeichen lang sein.`);
+    }
+
+    if (secretKey === 'STORAGE_S3_SECRET_KEY') {
+      await saveStorageSecretsToDb(db, { s3SecretKey: strVal });
+    } else if (secretKey === 'STORAGE_WEBDAV_PASSWORD') {
+      await saveStorageSecretsToDb(db, { webdavPassword: strVal });
+    } else {
+      await setDbEncryptedAppSecret(db, secretKey, strVal);
     }
   }
 
@@ -919,15 +1120,25 @@ export async function updateSystemVariables(
     'OPENAI_API_BASE_URL',
     'OPENAI_LLM_MODEL',
     'OPENAI_EMBEDDING_MODEL',
+    'OPENAI_CONTEXT_MAX_TOKENS',
+    'OPENAI_MAX_OUTPUT_TOKENS',
+    'OPENAI_EMBEDDING_MAX_TOKENS',
     'OLLAMA_API_BASE_URL',
     'OLLAMA_LLM_MODEL',
     'OLLAMA_EMBEDDING_MODEL',
+    'OLLAMA_CONTEXT_MAX_TOKENS',
+    'OLLAMA_MAX_OUTPUT_TOKENS',
+    'OLLAMA_EMBEDDING_MAX_TOKENS',
+    'AI_PREFER_LLM_PROVIDER',
+    'AI_PREFER_EMBEDDING_PROVIDER',
+    'AI_FALLBACK_ON_ERROR',
     'AI_CONTEXT_MAX_TOKENS',
     'AI_MAX_OUTPUT_TOKENS',
     'AI_EMBEDDING_MAX_TOKENS',
     'AI_TRUNCATE_STRATEGY',
     'OCR_LANGUAGE',
     'EMAIL_LEDGER_RETENTION_DAYS',
+    'AUTH_LOCAL_LOGIN_ENABLED',
   ];
 
   for (const envKey of appSettingKeys) {
@@ -1039,6 +1250,22 @@ export async function updateSystemVariables(
     if (envKey === 'AI_FALLBACK_ON_ERROR') {
       const enabled = strVal === 'true' || strVal === '1';
       await upsertAppSetting(db, 'ai_fallback_on_error', enabled ? 'true' : 'false');
+      continue;
+    }
+
+    if (envKey === 'AUTH_LOCAL_LOGIN_ENABLED') {
+      const enabled = parseLocalLoginEnabledFlag(strVal, true);
+      if (!enabled) {
+        const activeSso = await db.get<{ count: number }>(
+          'SELECT COUNT(*) as count FROM sso_providers WHERE enabled = 1'
+        );
+        if ((activeSso?.count || 0) === 0) {
+          throw new Error(
+            'Der lokale Login kann erst deaktiviert werden, wenn mindestens ein aktiver SSO-Anbieter konfiguriert ist.'
+          );
+        }
+      }
+      await upsertAppSetting(db, 'auth_local_login_enabled', enabled ? 'true' : 'false');
       continue;
     }
 
@@ -1208,6 +1435,7 @@ export async function updateSystemVariables(
         });
       }
       dbSwitched = true;
+      await hydrateStorageSecretsFromDb(db);
     } else {
       savePersistedDbConfig(nextCfg);
     }

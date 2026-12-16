@@ -6,6 +6,11 @@ import {
   hasPermission,
   loadAuthUser,
 } from './security.ts';
+import {
+  encryptSecret,
+  getDbEncryptedAppSecret,
+  inspectRowEncryptedSecret,
+} from './secretVault.ts';
 
 export type CalendarSyncSourceType = 'ics_url' | 'caldav';
 export type CalendarSyncDirection = 'pull' | 'push' | 'bidirectional';
@@ -18,6 +23,7 @@ export interface CalendarSyncSourceRow {
   url: string;
   sync_direction: CalendarSyncDirection;
   auth_username: string;
+  auth_password_enc?: string | null;
   color: string;
   auto_sync_minutes: number;
   enabled: number;
@@ -69,8 +75,39 @@ export interface SyncRunResult {
   syncedAt: string;
 }
 
-// Runtime-only in-memory CalDAV passwords (never written to DB or disk)
+// Runtime in-memory cache paired with AES-256-GCM DB persistence in calendar_sync_sources.auth_password_enc
 const runtimeSyncPasswords = new Map<number, string>();
+
+export function getCalendarSyncPasswordScope(sourceId: number): string {
+  return `caldav:source:${sourceId}`;
+}
+
+export function encryptCalendarSyncPassword(sourceId: number, password: string): string {
+  return encryptSecret(getCalendarSyncPasswordScope(sourceId), password);
+}
+
+export async function saveCalendarSyncPassword(
+  db: DbAdapter,
+  sourceId: number,
+  password: string | null | undefined
+): Promise<void> {
+  if (typeof password === 'string' && password.length > 0) {
+    const encrypted = encryptCalendarSyncPassword(sourceId, password);
+    await db.run(
+      'UPDATE calendar_sync_sources SET auth_password_enc = ? WHERE id = ?',
+      [encrypted, sourceId]
+    );
+    runtimeSyncPasswords.set(sourceId, password);
+  }
+}
+
+export async function clearSavedCalendarSyncPassword(
+  db: DbAdapter,
+  sourceId: number
+): Promise<void> {
+  runtimeSyncPasswords.delete(sourceId);
+  await db.run("UPDATE calendar_sync_sources SET auth_password_enc = '' WHERE id = ?", [sourceId]);
+}
 
 export function setRuntimeCalendarSyncPassword(sourceId: number, password?: string | null): void {
   if (typeof password === 'string' && password.length > 0) {
@@ -82,24 +119,65 @@ export function clearRuntimeCalendarSyncPassword(sourceId: number): void {
   runtimeSyncPasswords.delete(sourceId);
 }
 
-export function hasCalendarSyncPassword(sourceId: number): {
+export function hasCalendarSyncPassword(
+  source: CalendarSyncSourceRow | number,
+  globalDbCaldavPasswordSet = false
+): {
   hasPassword: boolean;
   fromEnv: boolean;
+  storedInDb: boolean;
+  decryptionUnavailable: boolean;
 } {
+  const sourceId = typeof source === 'number' ? source : source.id;
   const fromEnv = Boolean((process.env.CALDAV_PASSWORD || '').trim());
   const inMemory = runtimeSyncPasswords.has(sourceId);
-  return { hasPassword: fromEnv || inMemory, fromEnv };
+  const inspected =
+    typeof source === 'number'
+      ? { value: null, storedInDb: false, decryptionUnavailable: false }
+      : inspectRowEncryptedSecret(getCalendarSyncPasswordScope(sourceId), source.auth_password_enc);
+
+  const hasRowPassword = Boolean(inspected.value) || inMemory;
+  const hasPassword = hasRowPassword || fromEnv || globalDbCaldavPasswordSet;
+  return {
+    hasPassword,
+    fromEnv: !hasRowPassword && fromEnv,
+    storedInDb: inspected.storedInDb || (!hasRowPassword && !fromEnv && globalDbCaldavPasswordSet),
+    decryptionUnavailable: !inMemory && inspected.decryptionUnavailable,
+  };
 }
 
-function resolveCalendarSyncCredentials(
+async function resolveCalendarSyncCredentials(
+  db: DbAdapter,
   source: CalendarSyncSourceRow,
   overridePassword?: string
-): { username: string; password: string } {
+): Promise<{ username: string; password: string }> {
   const envUser = (process.env.CALDAV_USERNAME || '').trim();
   const envPass = (process.env.CALDAV_PASSWORD || '').trim();
-  const username = envUser || (source.auth_username || '').trim();
-  const password = envPass || overridePassword || runtimeSyncPasswords.get(source.id) || '';
-  return { username, password };
+  const username = (source.auth_username || '').trim() || envUser;
+
+  if (typeof overridePassword === 'string' && overridePassword.length > 0) {
+    return { username, password: overridePassword };
+  }
+
+  const inspected = inspectRowEncryptedSecret(
+    getCalendarSyncPasswordScope(source.id),
+    source.auth_password_enc
+  );
+  if (inspected.value) {
+    return { username, password: inspected.value };
+  }
+
+  const inMemory = runtimeSyncPasswords.get(source.id);
+  if (inMemory) {
+    return { username, password: inMemory };
+  }
+
+  if (envPass) {
+    return { username, password: envPass };
+  }
+
+  const globalDbSecret = await getDbEncryptedAppSecret(db, 'CALDAV_PASSWORD');
+  return { username, password: globalDbSecret.value || '' };
 }
 
 // --- RFC 5545 URL Normalization & SSRF-Safe Fetch ---
@@ -586,10 +664,11 @@ function buildBasicAuthHeader(username: string, password: string): string | null
 }
 
 async function fetchRemoteEventsForSource(
+  db: DbAdapter,
   source: CalendarSyncSourceRow,
   overridePassword?: string
 ): Promise<ParsedIcsEvent[]> {
-  const creds = resolveCalendarSyncCredentials(source, overridePassword);
+  const creds = await resolveCalendarSyncCredentials(db, source, overridePassword);
   const authHeader = buildBasicAuthHeader(creds.username, creds.password);
 
   if (source.source_type === 'caldav') {
@@ -692,7 +771,7 @@ async function pushLocalEventsToCalDav(
   source: CalendarSyncSourceRow,
   overridePassword?: string
 ): Promise<number> {
-  const creds = resolveCalendarSyncCredentials(source, overridePassword);
+  const creds = await resolveCalendarSyncCredentials(db, source, overridePassword);
   const authHeader = buildBasicAuthHeader(creds.username, creds.password);
 
   const ownerUser = await loadAuthUser(db, source.owner_id);
@@ -775,7 +854,7 @@ export async function syncExternalCalendarSource(
       (source.sync_direction === 'push' || source.sync_direction === 'bidirectional');
 
     if (shouldPull) {
-      const remoteEvents = await fetchRemoteEventsForSource(source, overridePassword);
+      const remoteEvents = await fetchRemoteEventsForSource(db, source, overridePassword);
       totalRemoteEvents = remoteEvents.length;
 
       // Avoid echoing back our own pushed Archivium events during bidirectional CalDAV sync

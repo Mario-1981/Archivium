@@ -31,6 +31,7 @@ import type {
   ImapTestResult,
   MailPollResult,
   MailPostAction,
+  SecretVaultStatus,
   TagItem,
 } from '../types';
 
@@ -205,6 +206,7 @@ export function MailAccountsView({
 }: MailAccountsViewProps) {
   const [accounts, setAccounts] = useState<EmailAccountRecord[]>([]);
   const [logs, setLogs] = useState<EmailImportLogRecord[]>([]);
+  const [secretVault, setSecretVault] = useState<SecretVaultStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -263,9 +265,13 @@ export function MailAccountsView({
       const data = await apiRequest<{
         accounts: EmailAccountRecord[];
         logs: EmailImportLogRecord[];
+        secretVault?: SecretVaultStatus;
       }>('/api/v1/mail-accounts');
       setAccounts(data.accounts);
       setLogs(data.logs);
+      if (data.secretVault) {
+        setSecretVault(data.secretVault);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'E-Mail-Postfächer konnten nicht geladen werden.');
     } finally {
@@ -606,7 +612,11 @@ export function MailAccountsView({
         </div>
         <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
           <ShieldCheck className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-          <span>IMAP-Passwörter bleiben nur im Server-RAM</span>
+          <span>
+            {secretVault && !secretVault.keyPersistent
+              ? 'AES-256-GCM aktiv (für Neustarts SECRETS_ENCRYPTION_KEY setzen)'
+              : 'IMAP-Passwörter AES-256-GCM verschlüsselt in DB'}
+          </span>
         </div>
       </div>
 
@@ -802,17 +812,23 @@ export function MailAccountsView({
                     )}
                     <span
                       className={`inline-flex items-center gap-1 ${
-                        acc.has_password
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-amber-700 dark:text-amber-400 font-medium'
+                        acc.password_decryption_unavailable
+                          ? 'text-amber-700 dark:text-amber-400 font-medium'
+                          : acc.has_password
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-amber-700 dark:text-amber-400 font-medium'
                       }`}
                     >
                       <KeyRound className="w-3 h-3" />
-                      {acc.has_password
-                        ? acc.password_from_env
-                          ? 'Passwort via ENV'
-                          : 'Passwort im RAM aktiv'
-                        : 'Passwort erneut eingeben'}
+                      {acc.password_decryption_unavailable
+                        ? 'Passwort nicht entschlüsselbar — neu eingeben'
+                        : acc.has_password
+                          ? acc.password_from_env
+                            ? 'Passwort via ENV'
+                            : acc.password_stored_in_db
+                              ? 'Verschlüsselt in DB'
+                              : 'Passwort aktiv'
+                          : 'Passwort eingeben'}
                     </span>
                   </div>
 
@@ -865,7 +881,7 @@ export function MailAccountsView({
                   {quickPwAccountId === acc.id && (
                     <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-lg p-3 space-y-2">
                       <p className="text-xs text-amber-800 dark:text-amber-300">
-                        Bitte IMAP-Passwort eingeben, um dieses Postfach jetzt abzurufen (wird im Server-Arbeitsspeicher für automatische Abrufe hinterlegt):
+                        Bitte IMAP-Passwort eingeben, um dieses Postfach jetzt abzurufen (wird AES-256-GCM verschlüsselt in der Datenbank gespeichert):
                       </p>
                       <div className="flex items-center gap-2">
                         <input

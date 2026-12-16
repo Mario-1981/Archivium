@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   Globe,
+  KeyRound,
   Link2,
   Pencil,
   Plus,
@@ -29,6 +30,7 @@ import type {
   CalendarFeedSettings,
   CalendarSyncSource,
   DocumentRecord,
+  SecretVaultStatus,
 } from '../types';
 
 interface CalendarViewProps {
@@ -178,6 +180,11 @@ export function CalendarView({
   // External Sync Sources state
   const [syncSources, setSyncSources] = useState<CalendarSyncSource[]>([]);
   const [envCaldavConfigured, setEnvCaldavConfigured] = useState(false);
+  const [globalCaldavConfigured, setGlobalCaldavConfigured] = useState(false);
+  const [secretVault, setSecretVault] = useState<SecretVaultStatus | null>(null);
+  const [editingPwSourceId, setEditingPwSourceId] = useState<number | null>(null);
+  const [editingPwValue, setEditingPwValue] = useState('');
+  const [savingPwSourceId, setSavingPwSourceId] = useState<number | null>(null);
   const [syncLoading, setSyncLoading] = useState(false);
   const [runningSourceId, setRunningSourceId] = useState<number | 'all' | null>(null);
 
@@ -196,13 +203,22 @@ export function CalendarView({
     setSyncLoading(true);
     try {
       const [sourcesRes, feedRes] = await Promise.all([
-        apiRequest<{ sources: CalendarSyncSource[]; envCaldavConfigured: boolean }>(
-          '/api/v1/calendar/sync/sources'
-        ),
+        apiRequest<{
+          sources: CalendarSyncSource[];
+          envCaldavConfigured: boolean;
+          globalCaldavConfigured?: boolean;
+          secretVault?: SecretVaultStatus;
+        }>('/api/v1/calendar/sync/sources'),
         apiRequest<CalendarFeedSettings>('/api/v1/calendar/feed-settings'),
       ]);
       setSyncSources(sourcesRes.sources);
       setEnvCaldavConfigured(Boolean(sourcesRes.envCaldavConfigured));
+      setGlobalCaldavConfigured(
+        Boolean(sourcesRes.globalCaldavConfigured ?? sourcesRes.envCaldavConfigured)
+      );
+      if (sourcesRes.secretVault) {
+        setSecretVault(sourcesRes.secretVault);
+      }
       setFeedSettings(feedRes);
     } catch (err: unknown) {
       setError(
@@ -732,6 +748,32 @@ export function CalendarView({
     }
   }
 
+  async function handleSaveSourcePassword(src: CalendarSyncSource) {
+    if (!editingPwValue.trim()) return;
+    setError(null);
+    setNotice(null);
+    setSavingPwSourceId(src.id);
+    try {
+      const res = await apiRequest<{ source: CalendarSyncSource | null }>(
+        `/api/v1/calendar/sync/sources/${src.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ authPassword: editingPwValue }),
+        }
+      );
+      if (res.source) {
+        setSyncSources((prev) => prev.map((s) => (s.id === src.id ? res.source! : s)));
+      }
+      setEditingPwSourceId(null);
+      setEditingPwValue('');
+      setNotice(`Passwort für „${src.name}“ wurde AES-256-GCM verschlüsselt gespeichert.`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Passwort konnte nicht gespeichert werden.');
+    } finally {
+      setSavingPwSourceId(null);
+    }
+  }
+
   async function handleDeleteSource(src: CalendarSyncSource) {
     setError(null);
     setNotice(null);
@@ -911,6 +953,28 @@ export function CalendarView({
                               <p className="text-[11px] font-mono text-slate-400 dark:text-slate-500 truncate">
                                 {src.url}
                               </p>
+                              {(src.source_type === 'caldav' || src.auth_username || src.has_password) && (
+                                <p
+                                  className={`text-[11px] inline-flex items-center gap-1 ${
+                                    src.password_decryption_unavailable
+                                      ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                      : src.has_password
+                                        ? 'text-emerald-700 dark:text-emerald-400'
+                                        : 'text-slate-500 dark:text-slate-400'
+                                  }`}
+                                >
+                                  <KeyRound className="w-3 h-3 shrink-0" />
+                                  {src.password_decryption_unavailable
+                                    ? 'Gespeichertes Passwort nicht entschlüsselbar — bitte neu eingeben'
+                                    : src.password_stored_in_db
+                                      ? 'Passwort verschlüsselt in DB gespeichert'
+                                      : src.password_from_env
+                                        ? 'Passwort via Server-ENV aktiv'
+                                        : src.has_password
+                                          ? 'Passwort aktiv'
+                                          : 'Kein Passwort hinterlegt'}
+                                </p>
+                              )}
                             </div>
 
                             {canWrite && (
@@ -926,6 +990,20 @@ export function CalendarView({
                                   />
                                   Sync
                                 </button>
+                                {(src.source_type === 'caldav' || src.auth_username) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingPwSourceId((cur) => (cur === src.id ? null : src.id));
+                                      setEditingPwValue('');
+                                    }}
+                                    title="Passwort verschlüsselt speichern oder ändern"
+                                    className="px-2 py-1 text-xs text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <KeyRound className="w-3 h-3" />
+                                    Passwort
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => void handleToggleSourceEnabled(src)}
@@ -944,6 +1022,37 @@ export function CalendarView({
                               </div>
                             )}
                           </div>
+
+                          {editingPwSourceId === src.id && canWrite && (
+                            <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+                              <input
+                                type="password"
+                                autoComplete="new-password"
+                                value={editingPwValue}
+                                onChange={(e) => setEditingPwValue(e.target.value)}
+                                placeholder="Neues CalDAV-/App-Passwort (AES-256 verschlüsselt)"
+                                className="flex-1 min-w-[180px] px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                              />
+                              <button
+                                type="button"
+                                disabled={!editingPwValue.trim() || savingPwSourceId === src.id}
+                                onClick={() => void handleSaveSourcePassword(src)}
+                                className="px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md cursor-pointer disabled:opacity-50"
+                              >
+                                {savingPwSourceId === src.id ? 'Speichere…' : 'Verschlüsselt speichern'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingPwSourceId(null);
+                                  setEditingPwValue('');
+                                }}
+                                className="px-2 py-1.5 text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                              >
+                                Abbrechen
+                              </button>
+                            </div>
+                          )}
 
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] pt-1 border-t border-slate-100 dark:border-slate-800/80">
                             <span
@@ -1080,22 +1189,37 @@ export function CalendarView({
                       </div>
                       <div>
                         <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
-                          App-Passwort (Laufzeit)
+                          App-Passwort (verschlüsselt)
                         </label>
                         <input
                           type="password"
+                          autoComplete="new-password"
                           value={srcPassword}
                           onChange={(e) => setSrcPassword(e.target.value)}
                           placeholder={
-                            envCaldavConfigured ? 'Über CALDAV_PASSWORD aktiv' : 'Optional (nur RAM)'
+                            envCaldavConfigured
+                              ? 'Fallback über CALDAV_PASSWORD (ENV)'
+                              : globalCaldavConfigured
+                                ? 'Globaler Fallback aktiv (oder eigenes setzen)'
+                                : 'Optional (AES-256 verschlüsselt)'
                           }
                           className="w-full px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
                         />
                       </div>
                     </div>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Passwörter werden niemals in der Datenbank gespeichert (nur im Arbeitsspeicher
-                      oder serverseitig via <span className="font-mono">CALDAV_PASSWORD</span>).
+                      CalDAV-Passwörter werden <strong className="font-medium">AES-256-GCM verschlüsselt</strong> in der Datenbank gespeichert (alternativ global über{' '}
+                      <span className="font-mono">CALDAV_PASSWORD</span>).
+                      {secretVault && !secretVault.keyPersistent && (
+                        <>
+                          {' '}
+                          <span className="text-amber-700 dark:text-amber-400">
+                            Für dauerhafte Entschlüsselung nach Container-Neustarts bitte{' '}
+                            <span className="font-mono">SECRETS_ENCRYPTION_KEY</span> oder{' '}
+                            <span className="font-mono">STORAGE_ENCRYPTION_KEY</span> in der Server-Umgebung setzen.
+                          </span>
+                        </>
+                      )}
                     </p>
 
                     <div className="flex items-center justify-between pt-1">

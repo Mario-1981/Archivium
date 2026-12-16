@@ -199,7 +199,9 @@ Alle Einstellungen sind in `.env.example` dokumentiert. Variablen, die über die
 | Variable | Standard | Beschreibung |
 | --- | --- | --- |
 | `ADMIN_INITIAL_PASSWORD` | `""` | Optionales initiales Admin-Passwort (sonst Erst-Setup im Browser) |
+| `AUTH_LOCAL_LOGIN_ENABLED` | `""` | Leer = Steuerung über Webinterface (**System → SSO**). Im Notfall auf `true` setzen, um den lokalen Login trotz DB-Deaktivierung sofort wieder freizuschalten (ENV übersteuert DB immer). |
 | `SSO_CLIENT_SECRET` | `""` | Optionales OIDC Client Secret für vertrauliche SSO-Clients (für Pocket ID Public-Clients mit PKCE nicht erforderlich) |
+| `SECRETS_ENCRYPTION_KEY` | `""` | Optionaler 256-Bit-Schlüssel zur AES-256-GCM-Verschlüsselung von im Webinterface gespeicherten Passwörtern/Secrets in der DB (fällt sonst auf `STORAGE_ENCRYPTION_KEY` zurück) |
 | `PDF_PASSWORD_ENCRYPTION_KEY` | `""` | Optionaler 256-Bit-Schlüssel für persönliche PDF-Passwortlisten (fällt ohne Angabe kryptografisch getrennt auf `STORAGE_ENCRYPTION_KEY` zurück) |
 | `CALDAV_USERNAME` / `CALDAV_PASSWORD` | `""` | Zugangsdaten für externe CalDAV-Synchronisation |
 | `IMAP_PASSWORD` | `""` | Globaler Fallback für automatischen IMAP-E-Mail-Abruf |

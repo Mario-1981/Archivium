@@ -51,12 +51,12 @@ import {
   generateStorageEncryptionKeyHex,
   getStorageEnvLocks,
   getStoragePublicStatus,
+  hydrateStorageSecretsFromDb,
   loadPersistedStorageConfig,
   migrateStorageFiles,
   readDocumentFile,
   savePersistedStorageConfig,
-  setRuntimeS3SecretKey,
-  setRuntimeWebDavPassword,
+  saveStorageSecretsToDb,
   storeDocumentFile,
   testStorageConnection,
   type StorageDriver,
@@ -103,18 +103,21 @@ import { seedInitialWorkspaceData } from './server/seed.ts';
 import { getRustBackendStarterBundle } from './server/rustTemplate.ts';
 import {
   getAllEnvLocks,
+  getLocalLoginPolicy,
   getSystemVariablesSnapshot,
   resolveEffectiveAppSetting,
+  resolveLocalLoginPolicyFromSettings,
   updateSystemVariables,
 } from './server/services/systemVars.ts';
 import {
   clearRuntimeCalendarSyncPassword,
+  clearSavedCalendarSyncPassword,
   generateIcsCalendar,
   hasCalendarSyncPassword,
   normalizeExternalCalendarUrl,
   parseIcsEvents,
   runDueCalendarSyncs,
-  setRuntimeCalendarSyncPassword,
+  saveCalendarSyncPassword,
   syncExternalCalendarSource,
   type CalendarSyncSourceRow,
   type ExportableCalendarEvent,
@@ -130,13 +133,20 @@ import {
   purgeExpiredEmailLedgerEntries,
   runDueEmailPolls,
   runPeriodicEmailLedgerPurge,
-  setRuntimeMailPassword,
+  saveMailAccountPassword,
   testImapConnectionAndListFolders,
   type EmailAccountRow,
   type EmailImportLogRow,
   type ImapSecurityMode,
   type MailPostAction,
 } from './server/services/mail.ts';
+import {
+  encryptSecret,
+  getDbEncryptedAppSecret,
+  getSecretVaultStatus,
+  inspectRowEncryptedSecret,
+  setDbEncryptedAppSecret,
+} from './server/services/secretVault.ts';
 
 interface AuthedRequest extends Request {
   user?: AuthUser;
@@ -528,6 +538,7 @@ async function enrichDocuments(
 
 async function startServer(): Promise<void> {
   const db = await initDatabase();
+  await hydrateStorageSecretsFromDb(db);
   await recoverStuckJobs(db);
 
   // Optional env-based initial admin bootstrap
@@ -593,11 +604,13 @@ async function startServer(): Promise<void> {
         'SELECT id, name, provider_type, issuer_url FROM sso_providers WHERE enabled = 1 ORDER BY name ASC'
       );
       const passkeyCount = await db.get<{ count: number }>('SELECT COUNT(*) as count FROM passkeys');
+      const localLoginPolicy = await getLocalLoginPolicy(db);
       res.json({
         needsSetup: (count?.count || 0) === 0,
         dbDriver: db.driver,
         dbStatus: (count?.count || 0) === 0 ? getDatabasePublicStatus() : undefined,
         hasPasskeys: (passkeyCount?.count || 0) > 0,
+        localLoginEnabled: localLoginPolicy.enabled,
         ssoProviders,
       });
     } catch (err) {
@@ -709,11 +722,13 @@ async function startServer(): Promise<void> {
           mariadb: d.mariadb,
           mariadbPassword: d.mariadbPassword,
         });
+        await hydrateStorageSecretsFromDb(db);
       } else if (d.sqliteFilename) {
         await switchActiveDatabase({
           driver: 'sqlite',
           sqliteFilename: d.sqliteFilename,
         });
+        await hydrateStorageSecretsFromDb(db);
       }
 
       // Re-verify target database does not already have users
@@ -792,6 +807,15 @@ async function startServer(): Promise<void> {
 
   // Password Login (Username-based)
   app.post('/api/v1/auth/login', async (req, res) => {
+    const localLoginPolicy = await getLocalLoginPolicy(db);
+    if (!localLoginPolicy.enabled) {
+      res.status(403).json({
+        error:
+          'Lokale Anmeldung ist deaktiviert. Bitte melden Sie sich per SSO an (Notfall-Reaktivierung über AUTH_LOCAL_LOGIN_ENABLED=true).',
+      });
+      return;
+    }
+
     const schema = z.object({
       username: z.string().trim().min(1),
       password: z.string().min(1),
@@ -830,6 +854,15 @@ async function startServer(): Promise<void> {
 
   // 2FA Verification Step
   app.post('/api/v1/auth/login/2fa', async (req, res) => {
+    const localLoginPolicy = await getLocalLoginPolicy(db);
+    if (!localLoginPolicy.enabled) {
+      res.status(403).json({
+        error:
+          'Lokale Anmeldung ist deaktiviert. Bitte melden Sie sich per SSO an (Notfall-Reaktivierung über AUTH_LOCAL_LOGIN_ENABLED=true).',
+      });
+      return;
+    }
+
     const schema = z.object({
       challengeToken: z.string().min(10),
       code: z.string().min(6).max(20),
@@ -1314,6 +1347,15 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/v1/auth/passkeys/login/options', async (req, res) => {
+    const localLoginPolicy = await getLocalLoginPolicy(db);
+    if (!localLoginPolicy.enabled) {
+      res.status(403).json({
+        error:
+          'Lokale Anmeldung (inkl. Passkeys) ist deaktiviert. Bitte melden Sie sich per SSO an (Notfall-Reaktivierung über AUTH_LOCAL_LOGIN_ENABLED=true).',
+      });
+      return;
+    }
+
     const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
     const challenge = crypto.randomBytes(32).toString('base64url');
     const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
@@ -1343,6 +1385,15 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/v1/auth/passkeys/login/verify', async (req, res) => {
+    const localLoginPolicy = await getLocalLoginPolicy(db);
+    if (!localLoginPolicy.enabled) {
+      res.status(403).json({
+        error:
+          'Lokale Anmeldung (inkl. Passkeys) ist deaktiviert. Bitte melden Sie sich per SSO an (Notfall-Reaktivierung über AUTH_LOCAL_LOGIN_ENABLED=true).',
+      });
+      return;
+    }
+
     const schema = z.object({
       challenge: z.string().min(10),
       credentialId: z.string().min(6),
@@ -1445,15 +1496,83 @@ async function startServer(): Promise<void> {
     return `${base.slice(0, 38)}.${crypto.randomBytes(3).toString('hex')}`;
   }
 
+  interface SsoProviderRow {
+    id: number;
+    name: string;
+    provider_type: string;
+    issuer_url: string;
+    client_id: string;
+    client_secret_enc?: string | null;
+    scopes: string;
+    group_claim: string;
+    auto_provision: number;
+    default_group_id: number | null;
+    enabled: number;
+    created_at?: string;
+  }
+
+  function formatSsoProviderForClient(
+    provider: SsoProviderRow,
+    globalSecretConfigured: boolean,
+    globalSecretFromEnv: boolean
+  ) {
+    const { client_secret_enc, ...safeProvider } = provider;
+    const rowSecret = inspectRowEncryptedSecret(`sso:provider:${provider.id}`, client_secret_enc);
+    const storedInDb = Boolean(rowSecret.storedInDb);
+    const hasRowSecret = Boolean(rowSecret.value);
+    const fromEnv = !storedInDb && globalSecretFromEnv;
+    return {
+      ...safeProvider,
+      has_client_secret: hasRowSecret || globalSecretConfigured,
+      client_secret_from_env: fromEnv,
+      client_secret_stored_in_db: storedInDb,
+      client_secret_decryption_unavailable: rowSecret.decryptionUnavailable,
+    };
+  }
+
+  async function resolveSsoClientSecretForProvider(
+    provider: Pick<SsoProviderRow, 'id' | 'client_secret_enc'>
+  ): Promise<{
+    secret: string | null;
+    decryptionUnavailable: boolean;
+  }> {
+    const rowSecret = inspectRowEncryptedSecret(
+      `sso:provider:${provider.id}`,
+      provider.client_secret_enc
+    );
+    if (rowSecret.value) {
+      return { secret: rowSecret.value, decryptionUnavailable: false };
+    }
+    const envSecret = (process.env.SSO_CLIENT_SECRET || '').trim();
+    if (envSecret) {
+      return { secret: envSecret, decryptionUnavailable: false };
+    }
+    const globalDb = await getDbEncryptedAppSecret(db, 'SSO_CLIENT_SECRET');
+    if (globalDb.value) {
+      return { secret: globalDb.value, decryptionUnavailable: false };
+    }
+    return {
+      secret: null,
+      decryptionUnavailable: rowSecret.decryptionUnavailable || globalDb.decryptionUnavailable,
+    };
+  }
+
   app.get(
     '/api/v1/auth/sso/providers',
     requireAuth,
     requirePermission('settings.manage'),
     async (_req, res) => {
-      const providers = await db.query('SELECT * FROM sso_providers ORDER BY id DESC');
+      const providers = await db.query<SsoProviderRow>('SELECT * FROM sso_providers ORDER BY id DESC');
+      const envSecretSet = Boolean((process.env.SSO_CLIENT_SECRET || '').trim());
+      const globalDbSecret = await getDbEncryptedAppSecret(db, 'SSO_CLIENT_SECRET');
+      const globalConfigured = envSecretSet || Boolean(globalDbSecret.value);
       res.json({
-        providers,
-        clientSecretConfigured: Boolean(process.env.SSO_CLIENT_SECRET),
+        providers: providers.map((p) =>
+          formatSsoProviderForClient(p, globalConfigured, envSecretSet)
+        ),
+        clientSecretConfigured: globalConfigured,
+        clientSecretFromEnv: envSecretSet,
+        secretVault: getSecretVaultStatus(),
         supportedAlgorithms: SUPPORTED_OIDC_ALGORITHMS,
         postQuantumAlgorithms: POST_QUANTUM_OIDC_ALGORITHMS,
       });
@@ -1470,6 +1589,7 @@ async function startServer(): Promise<void> {
         providerType: z.enum(['oidc', 'saml']).default('oidc'),
         issuerUrl: z.string().url(),
         clientId: z.string().min(2).max(200),
+        clientSecret: z.string().max(1024).optional(),
         scopes: z.string().default('openid profile email'),
         groupClaim: z.string().default('groups'),
         autoProvision: z.boolean().default(true),
@@ -1491,8 +1611,8 @@ async function startServer(): Promise<void> {
       const d = parsed.data;
       const inserted = await db.run(
         `INSERT INTO sso_providers
-          (name, provider_type, issuer_url, client_id, scopes, group_claim, auto_provision, default_group_id, enabled)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (name, provider_type, issuer_url, client_id, client_secret_enc, scopes, group_claim, auto_provision, default_group_id, enabled)
+         VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?)`,
         [
           d.name.trim(),
           d.providerType,
@@ -1505,10 +1625,130 @@ async function startServer(): Promise<void> {
           d.enabled ? 1 : 0,
         ]
       );
-      const provider = await db.get('SELECT * FROM sso_providers WHERE id = ?', [
+      if (d.clientSecret && d.clientSecret.trim().length > 0) {
+        const encrypted = encryptSecret(
+          `sso:provider:${inserted.lastInsertRowid}`,
+          d.clientSecret.trim()
+        );
+        await db.run('UPDATE sso_providers SET client_secret_enc = ? WHERE id = ?', [
+          encrypted,
+          inserted.lastInsertRowid,
+        ]);
+      }
+      const provider = await db.get<SsoProviderRow>('SELECT * FROM sso_providers WHERE id = ?', [
         inserted.lastInsertRowid,
       ]);
-      res.status(201).json({ provider });
+      const envSecretSet = Boolean((process.env.SSO_CLIENT_SECRET || '').trim());
+      const globalDbSecret = await getDbEncryptedAppSecret(db, 'SSO_CLIENT_SECRET');
+      const globalConfigured = envSecretSet || Boolean(globalDbSecret.value);
+      res.status(201).json({
+        provider: provider
+          ? formatSsoProviderForClient(provider, globalConfigured, envSecretSet)
+          : null,
+      });
+    }
+  );
+
+  app.patch(
+    '/api/v1/auth/sso/providers/:id',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (req: AuthedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Ungültige Provider-ID.' });
+        return;
+      }
+      const existing = await db.get<SsoProviderRow>('SELECT * FROM sso_providers WHERE id = ?', [id]);
+      if (!existing) {
+        res.status(404).json({ error: 'SSO-Anbieter nicht gefunden.' });
+        return;
+      }
+
+      const schema = z.object({
+        name: z.string().min(2).max(120).optional(),
+        issuerUrl: z.string().url().optional(),
+        clientId: z.string().min(2).max(200).optional(),
+        clientSecret: z.string().max(1024).optional(),
+        clearClientSecret: z.boolean().optional(),
+        scopes: z.string().max(500).optional(),
+        groupClaim: z.string().max(120).optional(),
+        autoProvision: z.boolean().optional(),
+        defaultGroupId: z.number().int().nullable().optional(),
+        enabled: z.boolean().optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige SSO-Anbieter-Einstellungen.' });
+        return;
+      }
+
+      const d = parsed.data;
+      if (d.enabled === false && existing.enabled === 1) {
+        const localLoginPolicy = await getLocalLoginPolicy(db);
+        if (!localLoginPolicy.enabled) {
+          const otherActive = await db.get<{ count: number }>(
+            'SELECT COUNT(*) as count FROM sso_providers WHERE enabled = 1 AND id <> ?',
+            [id]
+          );
+          if ((otherActive?.count || 0) === 0) {
+            res.status(400).json({
+              error:
+                'Der letzte aktive SSO-Anbieter kann nicht deaktiviert werden, solange der lokale Login ausgeschaltet ist.',
+            });
+            return;
+          }
+        }
+      }
+
+      let nextIssuer = existing.issuer_url;
+      if (d.issuerUrl !== undefined) {
+        try {
+          assertSafeExternalUrl(d.issuerUrl);
+          nextIssuer = d.issuerUrl.trim().replace(/\/+$/, '');
+        } catch (err: unknown) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Ungültige Issuer-URL.',
+          });
+          return;
+        }
+      }
+
+      let nextEnc = existing.client_secret_enc || '';
+      if (d.clearClientSecret) {
+        nextEnc = '';
+      } else if (d.clientSecret && d.clientSecret.trim().length > 0) {
+        nextEnc = encryptSecret(`sso:provider:${id}`, d.clientSecret.trim());
+      }
+
+      await db.run(
+        `UPDATE sso_providers
+         SET name = ?, issuer_url = ?, client_id = ?, client_secret_enc = ?, scopes = ?,
+             group_claim = ?, auto_provision = ?, default_group_id = ?, enabled = ?
+         WHERE id = ?`,
+        [
+          d.name?.trim() ?? existing.name,
+          nextIssuer,
+          d.clientId?.trim() ?? existing.client_id,
+          nextEnc,
+          d.scopes?.trim() ?? existing.scopes,
+          d.groupClaim?.trim() ?? existing.group_claim,
+          d.autoProvision !== undefined ? (d.autoProvision ? 1 : 0) : existing.auto_provision,
+          d.defaultGroupId !== undefined ? d.defaultGroupId : existing.default_group_id,
+          d.enabled !== undefined ? (d.enabled ? 1 : 0) : existing.enabled,
+          id,
+        ]
+      );
+
+      const updated = await db.get<SsoProviderRow>('SELECT * FROM sso_providers WHERE id = ?', [id]);
+      const envSecretSet = Boolean((process.env.SSO_CLIENT_SECRET || '').trim());
+      const globalDbSecret = await getDbEncryptedAppSecret(db, 'SSO_CLIENT_SECRET');
+      const globalConfigured = envSecretSet || Boolean(globalDbSecret.value);
+      res.json({
+        provider: updated
+          ? formatSsoProviderForClient(updated, globalConfigured, envSecretSet)
+          : null,
+      });
     }
   );
 
@@ -1562,6 +1802,20 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: 'Ungültige Provider-ID.' });
         return;
       }
+      const localLoginPolicy = await getLocalLoginPolicy(db);
+      if (!localLoginPolicy.enabled) {
+        const otherActive = await db.get<{ count: number }>(
+          'SELECT COUNT(*) as count FROM sso_providers WHERE enabled = 1 AND id <> ?',
+          [id]
+        );
+        if ((otherActive?.count || 0) === 0) {
+          res.status(400).json({
+            error:
+              'Der letzte aktive SSO-Anbieter kann nicht gelöscht werden, solange der lokale Login ausgeschaltet ist. Bitte aktivieren Sie zuerst wieder den lokalen Login.',
+          });
+          return;
+        }
+      }
       await db.run('DELETE FROM sso_providers WHERE id = ?', [id]);
       res.json({ ok: true });
     }
@@ -1573,15 +1827,10 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Ungültige SSO-ID.' });
       return;
     }
-    const provider = await db.get<{
-      id: number;
-      name: string;
-      provider_type: string;
-      issuer_url: string;
-      client_id: string;
-      scopes: string;
-      enabled: number;
-    }>('SELECT * FROM sso_providers WHERE id = ? AND enabled = 1', [id]);
+    const provider = await db.get<SsoProviderRow>(
+      'SELECT * FROM sso_providers WHERE id = ? AND enabled = 1',
+      [id]
+    );
     if (!provider) {
       res.status(404).json({ error: 'SSO-Anbieter nicht gefunden oder deaktiviert.' });
       return;
@@ -1637,12 +1886,13 @@ async function startServer(): Promise<void> {
     authUrl.searchParams.set('code_challenge', codeChallenge);
     authUrl.searchParams.set('code_challenge_method', 'S256');
 
+    const resolvedSecret = await resolveSsoClientSecretForProvider(provider);
     const advertisedAlgorithms = discovery.id_token_signing_alg_values_supported || [];
     res.json({
       providerName: provider.name,
       authorizationUrl: authUrl.toString(),
       callbackUrl,
-      secretConfigured: Boolean(process.env.SSO_CLIENT_SECRET),
+      secretConfigured: Boolean(resolvedSecret.secret),
       advertisedAlgorithms,
       postQuantumSupported: advertisedAlgorithms.some((a) => isPostQuantumOidcAlgorithm(a)),
     });
@@ -1699,20 +1949,20 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const provider = await db.get<{
-      id: number;
-      name: string;
-      provider_type: string;
-      issuer_url: string;
-      client_id: string;
-      scopes: string;
-      group_claim: string;
-      auto_provision: number;
-      default_group_id: number | null;
-      enabled: number;
-    }>('SELECT * FROM sso_providers WHERE id = ? AND enabled = 1', [id]);
+    const provider = await db.get<SsoProviderRow>(
+      'SELECT * FROM sso_providers WHERE id = ? AND enabled = 1',
+      [id]
+    );
     if (!provider || provider.provider_type !== 'oidc') {
       redirectWithSsoError('Der konfigurierte SSO-Anbieter ist nicht verfügbar.');
+      return;
+    }
+
+    const resolvedSecret = await resolveSsoClientSecretForProvider(provider);
+    if (!resolvedSecret.secret && resolvedSecret.decryptionUnavailable) {
+      redirectWithSsoError(
+        'Das gespeicherte SSO-Client-Secret konnte nicht entschlüsselt werden. Bitte SECRETS_ENCRYPTION_KEY/STORAGE_ENCRYPTION_KEY prüfen oder neu speichern.'
+      );
       return;
     }
 
@@ -1721,7 +1971,7 @@ async function startServer(): Promise<void> {
       const tokenRes = await exchangeOidcAuthorizationCode({
         tokenEndpoint: discovery.token_endpoint,
         clientId: provider.client_id,
-        clientSecret: process.env.SSO_CLIENT_SECRET || null,
+        clientSecret: resolvedSecret.secret,
         code,
         redirectUri: pending.redirectUri,
         codeVerifier: pending.codeVerifier,
@@ -3186,13 +3436,19 @@ async function startServer(): Promise<void> {
     return visible;
   }
 
-  function formatSyncSourceForClient(src: CalendarSyncSourceRow) {
-    const pw = hasCalendarSyncPassword(src.id);
+  function formatSyncSourceForClient(
+    src: CalendarSyncSourceRow,
+    globalDbCaldavPasswordSet = false
+  ) {
+    const { auth_password_enc: _enc, ...safeSrc } = src;
+    const pw = hasCalendarSyncPassword(src, globalDbCaldavPasswordSet);
     return {
-      ...src,
+      ...safeSrc,
       enabled: Boolean(src.enabled),
       has_password: pw.hasPassword,
       password_from_env: pw.fromEnv,
+      password_stored_in_db: pw.storedInDb,
+      password_decryption_unavailable: pw.decryptionUnavailable,
     };
   }
 
@@ -3528,9 +3784,14 @@ async function startServer(): Promise<void> {
         'SELECT * FROM calendar_sync_sources WHERE owner_id = ? ORDER BY id DESC',
         [req.user!.id]
       );
+      const envCaldavConfigured = Boolean((process.env.CALDAV_PASSWORD || '').trim());
+      const globalDbCaldav = await getDbEncryptedAppSecret(db, 'CALDAV_PASSWORD');
+      const globalDbSet = Boolean(globalDbCaldav.value);
       res.json({
-        sources: rows.map(formatSyncSourceForClient),
-        envCaldavConfigured: Boolean((process.env.CALDAV_PASSWORD || '').trim()),
+        sources: rows.map((r) => formatSyncSourceForClient(r, globalDbSet)),
+        envCaldavConfigured,
+        globalCaldavConfigured: envCaldavConfigured || globalDbSet,
+        secretVault: getSecretVaultStatus(),
       });
     }
   );
@@ -3573,8 +3834,8 @@ async function startServer(): Promise<void> {
 
       const inserted = await db.run(
         `INSERT INTO calendar_sync_sources
-          (owner_id, name, source_type, url, sync_direction, auth_username, color, auto_sync_minutes, enabled, last_sync_status, last_sync_message)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', '')`,
+          (owner_id, name, source_type, url, sync_direction, auth_username, auth_password_enc, color, auto_sync_minutes, enabled, last_sync_status, last_sync_message)
+         VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, 'idle', '')`,
         [
           req.user!.id,
           d.name.trim(),
@@ -3589,8 +3850,8 @@ async function startServer(): Promise<void> {
       );
 
       const sourceId = inserted.lastInsertRowid;
-      if (d.authPassword) {
-        setRuntimeCalendarSyncPassword(sourceId, d.authPassword);
+      if (d.authPassword && d.authPassword.length > 0) {
+        await saveCalendarSyncPassword(db, sourceId, d.authPassword);
       }
 
       let source = await db.get<CalendarSyncSourceRow>(
@@ -3616,8 +3877,9 @@ async function startServer(): Promise<void> {
         )) || source;
       }
 
+      const globalDbCaldav = await getDbEncryptedAppSecret(db, 'CALDAV_PASSWORD');
       res.status(201).json({
-        source: formatSyncSourceForClient(source),
+        source: formatSyncSourceForClient(source, Boolean(globalDbCaldav.value)),
         syncResult,
         syncError,
       });
@@ -3649,6 +3911,7 @@ async function startServer(): Promise<void> {
         syncDirection: z.enum(['pull', 'push', 'bidirectional']).optional(),
         authUsername: z.string().max(180).optional(),
         authPassword: z.string().max(256).optional(),
+        clearPassword: z.boolean().optional(),
         color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
         autoSyncMinutes: z.number().int().min(0).max(10080).optional(),
         enabled: z.boolean().optional(),
@@ -3692,15 +3955,20 @@ async function startServer(): Promise<void> {
         ]
       );
 
-      if (d.authPassword) {
-        setRuntimeCalendarSyncPassword(id, d.authPassword);
+      if (d.clearPassword) {
+        await clearSavedCalendarSyncPassword(db, id);
+      } else if (d.authPassword && d.authPassword.length > 0) {
+        await saveCalendarSyncPassword(db, id, d.authPassword);
       }
 
       const updated = await db.get<CalendarSyncSourceRow>(
         'SELECT * FROM calendar_sync_sources WHERE id = ?',
         [id]
       );
-      res.json({ source: updated ? formatSyncSourceForClient(updated) : null });
+      const globalDbCaldav = await getDbEncryptedAppSecret(db, 'CALDAV_PASSWORD');
+      res.json({
+        source: updated ? formatSyncSourceForClient(updated, Boolean(globalDbCaldav.value)) : null,
+      });
     }
   );
 
@@ -3742,7 +4010,7 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: 'Ungültige Quellen-ID.' });
         return;
       }
-      const source = await db.get<CalendarSyncSourceRow>(
+      let source = await db.get<CalendarSyncSourceRow>(
         'SELECT * FROM calendar_sync_sources WHERE id = ? AND owner_id = ?',
         [id, req.user!.id]
       );
@@ -3756,10 +4024,16 @@ async function startServer(): Promise<void> {
       });
       const parsedBody = bodySchema.safeParse(req.body || {});
       const runtimePw = parsedBody.success ? parsedBody.data.authPassword : undefined;
-      if (runtimePw) {
-        setRuntimeCalendarSyncPassword(id, runtimePw);
+      if (runtimePw && runtimePw.length > 0) {
+        await saveCalendarSyncPassword(db, id, runtimePw);
+        source =
+          (await db.get<CalendarSyncSourceRow>('SELECT * FROM calendar_sync_sources WHERE id = ?', [
+            id,
+          ])) || source;
       }
 
+      const globalDbCaldav = await getDbEncryptedAppSecret(db, 'CALDAV_PASSWORD');
+      const globalDbSet = Boolean(globalDbCaldav.value);
       try {
         const result = await syncExternalCalendarSource(db, source, runtimePw);
         const refreshed = await db.get<CalendarSyncSourceRow>(
@@ -3769,7 +4043,7 @@ async function startServer(): Promise<void> {
         res.json({
           ok: true,
           result,
-          source: refreshed ? formatSyncSourceForClient(refreshed) : null,
+          source: refreshed ? formatSyncSourceForClient(refreshed, globalDbSet) : null,
         });
       } catch (err: unknown) {
         const refreshed = await db.get<CalendarSyncSourceRow>(
@@ -3778,7 +4052,7 @@ async function startServer(): Promise<void> {
         );
         res.status(502).json({
           error: err instanceof Error ? err.message : 'Synchronisation fehlgeschlagen.',
-          source: refreshed ? formatSyncSourceForClient(refreshed) : null,
+          source: refreshed ? formatSyncSourceForClient(refreshed, globalDbSet) : null,
         });
       }
     }
@@ -3811,11 +4085,13 @@ async function startServer(): Promise<void> {
         'SELECT * FROM calendar_sync_sources WHERE owner_id = ? ORDER BY id DESC',
         [req.user!.id]
       );
+      const globalDbCaldav = await getDbEncryptedAppSecret(db, 'CALDAV_PASSWORD');
+      const globalDbSet = Boolean(globalDbCaldav.value);
       res.json({
         ok: errors.length === 0,
         results,
         errors,
-        sources: updatedSources.map(formatSyncSourceForClient),
+        sources: updatedSources.map((s) => formatSyncSourceForClient(s, globalDbSet)),
       });
     }
   );
@@ -5114,9 +5390,13 @@ async function startServer(): Promise<void> {
     const envLocks = getAllEnvLocks();
     const emailLedger = canManageSettings ? await getEmailLedgerStats(db) : undefined;
     const storage = canManageSettings ? getStoragePublicStatus() : undefined;
+    const secretVault = getSecretVaultStatus();
+    const localLogin = canManageSettings ? resolveLocalLoginPolicyFromSettings(settings) : undefined;
     res.json({
       db: canManageSettings ? getDatabasePublicStatus() : undefined,
       storage,
+      secretVault,
+      localLogin,
       emailLedger,
       ai,
       envLocks,
@@ -5152,6 +5432,7 @@ async function startServer(): Promise<void> {
         ai_embedding_max_tokens: ai.embeddingMaxTokens,
         ai_truncate_strategy: ai.truncateStrategy,
         app_url: canManageSettings ? resolveEffectiveAppSetting('APP_URL', settings).value : '',
+        auth_local_login_enabled: localLogin?.enabled,
         email_ledger_retention_days: canManageSettings
           ? parseEmailLedgerRetentionDays(
               resolveEffectiveAppSetting('EMAIL_LEDGER_RETENTION_DAYS', settings).value
@@ -5169,6 +5450,7 @@ async function startServer(): Promise<void> {
       const schema = z.object({
         provider: z.enum(['openai-compatible', 'ollama']),
         baseUrl: z.string().max(500).optional(),
+        apiKey: z.string().max(1024).optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
@@ -5176,7 +5458,12 @@ async function startServer(): Promise<void> {
         return;
       }
       try {
-        const result = await testAiApiConnection(db, parsed.data.provider, parsed.data.baseUrl);
+        const result = await testAiApiConnection(
+          db,
+          parsed.data.provider,
+          parsed.data.baseUrl,
+          parsed.data.apiKey
+        );
         res.json(result);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Verbindungstest fehlgeschlagen.';
@@ -5191,7 +5478,7 @@ async function startServer(): Promise<void> {
     requirePermission('settings.manage'),
     async (_req, res) => {
       const variables = await getSystemVariablesSnapshot(db);
-      res.json({ variables });
+      res.json({ variables, secretVault: getSecretVaultStatus() });
     }
   );
 
@@ -5217,6 +5504,8 @@ async function startServer(): Promise<void> {
           skippedEnvLocked: result.skippedEnvLocked,
           dbSwitched: result.dbSwitched,
           db: getDatabasePublicStatus(),
+          storage: getStoragePublicStatus(),
+          secretVault: getSecretVaultStatus(),
           ai,
         });
       } catch (err: unknown) {
@@ -5297,6 +5586,9 @@ async function startServer(): Promise<void> {
               mariadbPassword: parsed.data.password,
             })
           : saveMariaDbProfileOnly(mariaCfg, parsed.data.password);
+        if (parsed.data.switchNow) {
+          await hydrateStorageSecretsFromDb(db);
+        }
         res.json({ ok: true, db: status });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Speichern fehlgeschlagen.';
@@ -5326,6 +5618,7 @@ async function startServer(): Promise<void> {
           sqliteFilename: parsed.data.sqliteFilename,
           mariadbPassword: parsed.data.mariadbPassword,
         });
+        await hydrateStorageSecretsFromDb(db);
         res.json({ ok: true, db: status });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Umschalten fehlgeschlagen.';
@@ -5362,6 +5655,9 @@ async function startServer(): Promise<void> {
       }
       try {
         const report = await convertDatabase(parsed.data);
+        if (parsed.data.switchAfterConvert) {
+          await hydrateStorageSecretsFromDb(db);
+        }
         res.json({ ok: true, report });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Konvertierung fehlgeschlagen.';
@@ -5527,13 +5823,19 @@ async function startServer(): Promise<void> {
           }
         }
 
-        // Apply runtime-only connection secrets in memory (never written to disk)
-        if (data.s3SecretKey && data.s3SecretKey.length > 0 && !locks.STORAGE_S3_SECRET_KEY) {
-          setRuntimeS3SecretKey(data.s3SecretKey);
-        }
-        if (data.webdavPassword && data.webdavPassword.length > 0 && !locks.STORAGE_WEBDAV_PASSWORD) {
-          setRuntimeWebDavPassword(data.webdavPassword);
-        }
+        // Persist connection secrets AES-256-GCM encrypted in the database (and load into runtime memory)
+        await saveStorageSecretsToDb(db, {
+          s3SecretKey:
+            data.s3SecretKey && data.s3SecretKey.length > 0 && !locks.STORAGE_S3_SECRET_KEY
+              ? data.s3SecretKey
+              : undefined,
+          webdavPassword:
+            data.webdavPassword &&
+            data.webdavPassword.length > 0 &&
+            !locks.STORAGE_WEBDAV_PASSWORD
+              ? data.webdavPassword
+              : undefined,
+        });
 
         savePersistedStorageConfig(nextCfg);
         res.json({ ok: true, storage: getStoragePublicStatus() });
@@ -5587,12 +5889,14 @@ async function startServer(): Promise<void> {
         ai_fallback_on_error: z.boolean().optional(),
         ocr_language: z.string().min(2).max(32).optional(),
         openai_api_base_url: z.string().max(500).optional(),
+        openai_api_key: z.string().max(1024).nullable().optional(),
         openai_llm_model: z.string().max(120).optional(),
         openai_embedding_model: z.string().max(120).optional(),
         openai_context_max_tokens: z.coerce.number().int().min(512).max(262144).optional(),
         openai_max_output_tokens: z.coerce.number().int().min(128).max(32768).optional(),
         openai_embedding_max_tokens: z.coerce.number().int().min(128).max(32768).optional(),
         ollama_api_base_url: z.string().max(500).optional(),
+        ollama_api_key: z.string().max(1024).nullable().optional(),
         ollama_llm_model: z.string().max(120).optional(),
         ollama_embedding_model: z.string().max(120).optional(),
         ollama_context_max_tokens: z.coerce.number().int().min(512).max(262144).optional(),
@@ -5609,6 +5913,7 @@ async function startServer(): Promise<void> {
             message: 'Speicherfrist muss 0 (für immer) oder zwischen 7 und 36500 Tagen liegen.',
           })
           .optional(),
+        auth_local_login_enabled: z.boolean().optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
@@ -5626,6 +5931,16 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (
+        parsed.data.auth_local_login_enabled !== undefined &&
+        !hasPermission(req.user!, 'settings.manage')
+      ) {
+        res.status(403).json({
+          error: 'Nur Administratoren (settings.manage) dürfen den lokalen Login steuern.',
+        });
+        return;
+      }
+
       const envLocks = getAllEnvLocks();
       const envKeyForSetting: Record<string, string> = {
         ocr_language: 'OCR_LANGUAGE',
@@ -5633,12 +5948,14 @@ async function startServer(): Promise<void> {
         ai_prefer_embedding_provider: 'AI_PREFER_EMBEDDING_PROVIDER',
         ai_fallback_on_error: 'AI_FALLBACK_ON_ERROR',
         openai_api_base_url: 'OPENAI_API_BASE_URL',
+        openai_api_key: 'OPENAI_API_KEY',
         openai_llm_model: 'OPENAI_LLM_MODEL',
         openai_embedding_model: 'OPENAI_EMBEDDING_MODEL',
         openai_context_max_tokens: 'OPENAI_CONTEXT_MAX_TOKENS',
         openai_max_output_tokens: 'OPENAI_MAX_OUTPUT_TOKENS',
         openai_embedding_max_tokens: 'OPENAI_EMBEDDING_MAX_TOKENS',
         ollama_api_base_url: 'OLLAMA_API_BASE_URL',
+        ollama_api_key: 'OLLAMA_API_KEY',
         ollama_llm_model: 'OLLAMA_LLM_MODEL',
         ollama_embedding_model: 'OLLAMA_EMBEDDING_MODEL',
         ollama_context_max_tokens: 'OLLAMA_CONTEXT_MAX_TOKENS',
@@ -5649,6 +5966,7 @@ async function startServer(): Promise<void> {
         ai_embedding_max_tokens: 'AI_EMBEDDING_MAX_TOKENS',
         ai_truncate_strategy: 'AI_TRUNCATE_STRATEGY',
         email_ledger_retention_days: 'EMAIL_LEDGER_RETENTION_DAYS',
+        auth_local_login_enabled: 'AUTH_LOCAL_LOGIN_ENABLED',
       };
       const skippedEnvLocked: string[] = [];
 
@@ -5658,6 +5976,30 @@ async function startServer(): Promise<void> {
           const mappedEnv = envKeyForSetting[k];
           if (mappedEnv && envLocks[mappedEnv]) {
             skippedEnvLocked.push(mappedEnv);
+            continue;
+          }
+          if (k === 'auth_local_login_enabled' && v === false) {
+            const activeSso = await db.get<{ count: number }>(
+              'SELECT COUNT(*) as count FROM sso_providers WHERE enabled = 1'
+            );
+            if ((activeSso?.count || 0) === 0) {
+              res.status(400).json({
+                error:
+                  'Der lokale Login kann erst deaktiviert werden, wenn mindestens ein aktiver SSO-Anbieter konfiguriert ist.',
+              });
+              return;
+            }
+          }
+          if (k === 'openai_api_key' || k === 'ollama_api_key') {
+            const secretEnvKey = k === 'openai_api_key' ? 'OPENAI_API_KEY' : 'OLLAMA_API_KEY';
+            if (v === null) {
+              await setDbEncryptedAppSecret(db, secretEnvKey, null);
+            } else {
+              const trimmed = String(v).trim();
+              if (trimmed.length > 0) {
+                await setDbEncryptedAppSecret(db, secretEnvKey, trimmed);
+              }
+            }
             continue;
           }
           let strVal = String(v).trim();
@@ -5689,7 +6031,17 @@ async function startServer(): Promise<void> {
       const emailLedger = hasPermission(req.user!, 'settings.manage')
         ? await getEmailLedgerStats(db)
         : undefined;
-      res.json({ ok: true, ai, emailLedger, skippedEnvLocked });
+      const localLogin = hasPermission(req.user!, 'settings.manage')
+        ? await getLocalLoginPolicy(db)
+        : undefined;
+      res.json({
+        ok: true,
+        ai,
+        emailLedger,
+        localLogin,
+        secretVault: getSecretVaultStatus(),
+        skippedEnvLocked,
+      });
     }
   );
 
@@ -5809,9 +6161,11 @@ async function startServer(): Promise<void> {
       'SELECT account_id, COUNT(*) as cnt FROM email_processed_messages GROUP BY account_id'
     );
     const processedCountMap = new Map(processedRows.map((r) => [Number(r.account_id), Number(r.cnt || 0)]));
+    const globalDbImap = await getDbEncryptedAppSecret(db, 'IMAP_PASSWORD');
+    const globalDbImapSet = Boolean(globalDbImap.value);
 
     return accounts.map((acc) => {
-      const pwState = hasMailAccountPassword(acc.id);
+      const pwState = hasMailAccountPassword(acc, globalDbImapSet);
       const owner = ownerMap.get(acc.owner_id);
       const tag = acc.default_tag_id ? tagMap.get(acc.default_tag_id) : null;
       return {
@@ -5847,6 +6201,8 @@ async function startServer(): Promise<void> {
         processed_messages_count: processedCountMap.get(acc.id) || 0,
         has_password: pwState.hasPassword,
         password_from_env: pwState.fromEnv,
+        password_stored_in_db: pwState.storedInDb,
+        password_decryption_unavailable: pwState.decryptionUnavailable,
         created_at: acc.created_at,
       };
     });
@@ -5915,7 +6271,7 @@ async function startServer(): Promise<void> {
       };
     });
 
-    res.json({ accounts, logs });
+    res.json({ accounts, logs, secretVault: getSecretVaultStatus() });
   });
 
   app.post(
@@ -5938,7 +6294,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      let verifiedAccountId: number | undefined;
+      let verifiedAccount: EmailAccountRow | undefined;
       if (parsed.data.account_id) {
         const existing = await db.get<EmailAccountRow>(
           'SELECT * FROM email_accounts WHERE id = ?',
@@ -5948,12 +6304,14 @@ async function startServer(): Promise<void> {
           res.status(404).json({ error: 'E-Mail-Postfach nicht gefunden.' });
           return;
         }
-        verifiedAccountId = existing.id;
+        verifiedAccount = existing;
       }
 
       try {
         const result = await testImapConnectionAndListFolders({
-          accountId: verifiedAccountId,
+          db,
+          account: verifiedAccount,
+          accountId: verifiedAccount?.id,
           imap_host: parsed.data.imap_host,
           imap_port: parsed.data.imap_port,
           imap_security: parsed.data.imap_security as ImapSecurityMode,
@@ -6052,7 +6410,7 @@ async function startServer(): Promise<void> {
 
         const accountId = inserted.lastInsertRowid;
         if (d.password && d.password.length > 0) {
-          setRuntimeMailPassword(accountId, d.password);
+          await saveMailAccountPassword(db, accountId, d.password);
         }
 
         const createdRow = await db.get<EmailAccountRow>(
@@ -6166,7 +6524,7 @@ async function startServer(): Promise<void> {
         );
 
         if (d.password && d.password.length > 0) {
-          setRuntimeMailPassword(id, d.password);
+          await saveMailAccountPassword(db, id, d.password);
         }
 
         const updatedRow = await db.get<EmailAccountRow>(
@@ -6231,12 +6589,16 @@ async function startServer(): Promise<void> {
         typeof req.body?.password === 'string' && req.body.password.length > 0
           ? req.body.password
           : undefined;
+      let pollAccountRow = existing;
       if (overridePassword) {
-        setRuntimeMailPassword(id, overridePassword);
+        await saveMailAccountPassword(db, id, overridePassword);
+        pollAccountRow =
+          (await db.get<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = ?', [id])) ||
+          existing;
       }
 
       try {
-        const result = await pollEmailAccount(db, existing, { overridePassword });
+        const result = await pollEmailAccount(db, pollAccountRow, { overridePassword });
         const refreshed = await db.get<EmailAccountRow>(
           'SELECT * FROM email_accounts WHERE id = ?',
           [id]
