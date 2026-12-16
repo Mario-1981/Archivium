@@ -776,11 +776,16 @@ export function SecuritySystemView({
     setFeedback(null);
     setDbBusy('switch');
     try {
+      const mariaPayload =
+        driver === 'mariadb' && mariaHost.trim() && mariaUser.trim()
+          ? buildMariaDbPayload()
+          : undefined;
       await apiRequest<{ ok: true; db: DatabasePublicStatus }>('/api/v1/system/database/switch', {
         method: 'POST',
         body: JSON.stringify({
           driver,
           sqliteFilename: targetSqliteFilename.trim() || undefined,
+          ...(mariaPayload ? { mariadb: mariaPayload } : {}),
           ...(driver === 'mariadb' && mariaPassword ? { mariadbPassword: mariaPassword } : {}),
         }),
       });
@@ -2695,6 +2700,18 @@ export function SecuritySystemView({
               </div>
             </dl>
 
+            {systemSettings?.db?.lastStartupError && (
+              <div className="p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+                <p className="font-semibold">
+                  MariaDB war beim Serverstart nicht erreichbar — vorübergehend auf SQLite
+                  zurückgefallen
+                </p>
+                <p className="font-mono text-[11px] break-all">
+                  {systemSettings.db.lastStartupError}
+                </p>
+              </div>
+            )}
+
             {canManageSettings && (
               <div className="flex flex-wrap items-center gap-3 pt-4 border-t border-slate-200 dark:border-slate-800">
                 <button
@@ -2702,7 +2719,9 @@ export function SecuritySystemView({
                   disabled={
                     dbBusy !== null ||
                     systemSettings?.db?.activeDriver === 'sqlite' ||
-                    Boolean(dbEnvLocks?.DB_DRIVER)
+                    (Boolean(dbEnvLocks?.DB_DRIVER) &&
+                      (systemSettings?.db?.configuredDriver || systemSettings?.db?.activeDriver) !==
+                        'sqlite')
                   }
                   onClick={() => void handleSwitchDriver('sqlite')}
                   className="px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
@@ -2715,7 +2734,9 @@ export function SecuritySystemView({
                   disabled={
                     dbBusy !== null ||
                     systemSettings?.db?.activeDriver === 'mariadb' ||
-                    Boolean(dbEnvLocks?.DB_DRIVER)
+                    (Boolean(dbEnvLocks?.DB_DRIVER) &&
+                      (systemSettings?.db?.configuredDriver || systemSettings?.db?.activeDriver) !==
+                        'mariadb')
                   }
                   onClick={() => void handleSwitchDriver('mariadb')}
                   className="px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
@@ -2726,7 +2747,11 @@ export function SecuritySystemView({
                 {dbEnvLocks?.DB_DRIVER ? (
                   <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
                     <Lock className="w-3 h-3" />
-                    DB_DRIVER ist durch Server-ENV vorgegeben (Schreibgeschützt)
+                    DB_DRIVER ist durch Server-ENV vorgegeben
+                    {systemSettings?.db?.configuredDriver &&
+                    systemSettings.db.configuredDriver !== systemSettings.db.activeDriver
+                      ? ` (${systemSettings.db.configuredDriver} — Wiederverbindung möglich)`
+                      : ' (Schreibgeschützt)'}
                   </span>
                 ) : (
                   <span className="text-[11px] text-slate-500">

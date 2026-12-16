@@ -400,7 +400,7 @@ async function enrichDocuments(
   );
   const userMap = new Map(users.map((u) => [u.id, u]));
 
-  const allGroups = await db.query<{ id: number; name: string }>('SELECT id, name FROM groups');
+  const allGroups = await db.query<{ id: number; name: string }>('SELECT id, name FROM user_groups');
   const groupMap = new Map(allGroups.map((g) => [g.id, g.name]));
 
   const corrs = await db.query<{ id: number; name: string }>('SELECT id, name FROM correspondents');
@@ -5792,11 +5792,33 @@ async function startServer(): Promise<void> {
     }
   );
 
+  async function preserveSessionAfterDbSwitch(req: AuthedRequest, targetDb: DbAdapter): Promise<void> {
+    try {
+      const authHeader = req.headers.authorization;
+      if (!authHeader || !authHeader.startsWith('Bearer ') || !req.user?.username) return;
+      const rawToken = authHeader.slice('Bearer '.length).trim();
+      if (!rawToken) return;
+      const tokenHash = hashToken(rawToken);
+      const targetUser = await targetDb.get<{ id: number }>(
+        'SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND is_active = 1',
+        [req.user.username]
+      );
+      if (!targetUser) return;
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      await targetDb.run(
+        `INSERT OR IGNORE INTO sessions (user_id, token_hash, pending_2fa, expires_at) VALUES (?, ?, 0, ?)`,
+        [Number(targetUser.id), tokenHash, expiresAt]
+      );
+    } catch (err) {
+      console.warn('Could not mirror active session into switched database:', err);
+    }
+  }
+
   app.post(
     '/api/v1/system/database/configure',
     requireAuth,
     requirePermission('settings.manage'),
-    async (req, res) => {
+    async (req: AuthedRequest, res) => {
       const schema = z.object({
         host: z.string().min(1),
         port: z.coerce.number().int().min(1).max(65535).default(3306),
@@ -5828,6 +5850,7 @@ async function startServer(): Promise<void> {
           : saveMariaDbProfileOnly(mariaCfg, parsed.data.password);
         if (parsed.data.switchNow) {
           await hydrateStorageSecretsFromDb(db);
+          await preserveSessionAfterDbSwitch(req, db);
         }
         res.json({ ok: true, db: status });
       } catch (err: unknown) {
@@ -5841,10 +5864,19 @@ async function startServer(): Promise<void> {
     '/api/v1/system/database/switch',
     requireAuth,
     requirePermission('settings.manage'),
-    async (req, res) => {
+    async (req: AuthedRequest, res) => {
       const schema = z.object({
         driver: z.enum(['sqlite', 'mariadb']),
         sqliteFilename: z.string().max(120).optional(),
+        mariadb: z
+          .object({
+            host: z.string().min(1),
+            port: z.coerce.number().int().min(1).max(65535).default(3306),
+            user: z.string().min(1),
+            database: z.string().min(1).default('archivium'),
+            ssl: z.boolean().optional().default(false),
+          })
+          .optional(),
         mariadbPassword: z.string().optional(),
       });
       const parsed = schema.safeParse(req.body);
@@ -5856,9 +5888,11 @@ async function startServer(): Promise<void> {
         const status = await switchActiveDatabase({
           driver: parsed.data.driver,
           sqliteFilename: parsed.data.sqliteFilename,
+          mariadb: parsed.data.mariadb,
           mariadbPassword: parsed.data.mariadbPassword,
         });
         await hydrateStorageSecretsFromDb(db);
+        await preserveSessionAfterDbSwitch(req, db);
         res.json({ ok: true, db: status });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Umschalten fehlgeschlagen.';
@@ -5871,7 +5905,7 @@ async function startServer(): Promise<void> {
     '/api/v1/system/database/convert',
     requireAuth,
     requirePermission('settings.manage'),
-    async (req, res) => {
+    async (req: AuthedRequest, res) => {
       const schema = z.object({
         direction: z.enum(['sqlite_to_mariadb', 'mariadb_to_sqlite']),
         mariadb: z
@@ -5897,6 +5931,7 @@ async function startServer(): Promise<void> {
         const report = await convertDatabase(parsed.data);
         if (parsed.data.switchAfterConvert) {
           await hydrateStorageSecretsFromDb(db);
+          await preserveSessionAfterDbSwitch(req, db);
         }
         res.json({ ok: true, report });
       } catch (err: unknown) {

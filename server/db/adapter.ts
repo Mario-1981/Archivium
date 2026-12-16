@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import mysql from 'mysql2/promise';
 import fs from 'node:fs';
 import path from 'node:path';
+import { decryptSecret, encryptSecret, getSecretVaultStatus } from '../services/secretVault.ts';
 
 export type DbDriver = 'sqlite' | 'mariadb';
 
@@ -760,10 +761,13 @@ export interface PersistedDbConfig {
   activeDriver: DbDriver;
   sqliteFilename: string;
   mariadb: MariaDbConfig;
+  mariadbPasswordEnc?: string;
 }
 
 export interface DatabasePublicStatus {
   activeDriver: DbDriver;
+  configuredDriver: DbDriver;
+  lastStartupError: string | null;
   sqliteFilename: string;
   sqlitePath: string;
   sqliteExists: boolean;
@@ -786,8 +790,10 @@ export interface DatabasePublicStatus {
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_CONFIG_FILE = path.join(DATA_DIR, 'db-config.json');
+const MARIADB_PASSWORD_SECRET_SCOPE = 'db:mariadb_password';
 
 let runtimeMariaDbPassword: string | null = null;
+let lastMariaDbStartupError: string | null = null;
 
 export function isEnvVarSet(name: string): boolean {
   const val = process.env[name];
@@ -890,12 +896,35 @@ export function loadPersistedDbConfig(): PersistedDbConfig {
         : fileCfg.mariadb?.database || envMariaDatabase,
       ssl: locks.MARIADB_SSL ? envMariaSsl : Boolean(fileCfg.mariadb?.ssl ?? envMariaSsl),
     },
+    ...(typeof fileCfg.mariadbPasswordEnc === 'string' && fileCfg.mariadbPasswordEnc.trim()
+      ? { mariadbPasswordEnc: fileCfg.mariadbPasswordEnc.trim() }
+      : {}),
   };
 }
 
 export function savePersistedDbConfig(cfg: PersistedDbConfig): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  let existingEnc: string | undefined = cfg.mariadbPasswordEnc;
+  if (!existingEnc) {
+    try {
+      if (fs.existsSync(DB_CONFIG_FILE)) {
+        const prev = JSON.parse(fs.readFileSync(DB_CONFIG_FILE, 'utf-8')) as Partial<PersistedDbConfig>;
+        if (typeof prev.mariadbPasswordEnc === 'string' && prev.mariadbPasswordEnc.trim()) {
+          existingEnc = prev.mariadbPasswordEnc.trim();
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (!isEnvVarSet('MARIADB_PASSWORD') && runtimeMariaDbPassword && getSecretVaultStatus().keyPersistent) {
+    try {
+      existingEnc = encryptSecret(MARIADB_PASSWORD_SECRET_SCOPE, runtimeMariaDbPassword);
+    } catch {
+      // keep existing or RAM-only if encryption fails
+    }
   }
   // Never store plaintext passwords on disk
   const sanitized: PersistedDbConfig = {
@@ -908,6 +937,7 @@ export function savePersistedDbConfig(cfg: PersistedDbConfig): void {
       database: cfg.mariadb.database,
       ssl: Boolean(cfg.mariadb.ssl),
     },
+    ...(existingEnc ? { mariadbPasswordEnc: existingEnc } : {}),
   };
   fs.writeFileSync(DB_CONFIG_FILE, JSON.stringify(sanitized, null, 2), 'utf-8');
 }
@@ -935,6 +965,18 @@ export function resolveMariaDbPassword(overridePassword?: string | null): string
   }
   if (runtimeMariaDbPassword !== null) {
     return runtimeMariaDbPassword;
+  }
+  try {
+    const persisted = loadPersistedDbConfig();
+    if (persisted.mariadbPasswordEnc) {
+      const decrypted = decryptSecret(MARIADB_PASSWORD_SECRET_SCOPE, persisted.mariadbPasswordEnc);
+      if (decrypted) {
+        runtimeMariaDbPassword = decrypted;
+        return decrypted;
+      }
+    }
+  } catch {
+    // ignore decrypt error and fall back to empty
   }
   return '';
 }
@@ -1044,6 +1086,46 @@ export class MariaDbAdapter implements DbAdapter {
   }
 }
 
+async function execMariaDbDdlSafe(adapter: MariaDbAdapter, stmt: string): Promise<void> {
+  const tryExec = async (sql: string) => {
+    try {
+      await adapter.exec(sql);
+    } catch (err: unknown) {
+      const mysqlErr = err as { errno?: number; code?: string };
+      // MySQL 8.0 compatibility fallback when TEXT/LONGTEXT literal DEFAULT is disallowed (errno 1101)
+      if (mysqlErr?.errno === 1101 || mysqlErr?.code === 'ER_BLOB_CANT_HAVE_DEFAULT') {
+        const compatStmt = sql.replace(
+          /\b(LONGTEXT|TEXT)\s+NOT\s+NULL\s+DEFAULT\s+'([^']*)'/gi,
+          '$1 NULL'
+        );
+        await adapter.exec(compatStmt);
+        return;
+      }
+      // Existing databases may have legacy INT/UNSIGNED/MyISAM PKs causing FK errno 1005/150/3780
+      if (
+        /CREATE\s+TABLE/i.test(sql) &&
+        /FOREIGN\s+KEY/i.test(sql) &&
+        (mysqlErr?.errno === 1005 ||
+          mysqlErr?.errno === 150 ||
+          mysqlErr?.errno === 3780 ||
+          mysqlErr?.code === 'ER_CANT_CREATE_TABLE' ||
+          mysqlErr?.code === 'ER_FK_INCOMPATIBLE_COLUMNS')
+      ) {
+        const withoutFk = sql
+          .replace(
+            /,?\s*CONSTRAINT\s+`?[a-zA-Z0-9_]+`?\s+FOREIGN\s+KEY\s*\([^)]+\)\s*REFERENCES\s+`?[a-zA-Z0-9_]+`?\s*\([^)]+\)(?:\s+ON\s+(?:DELETE|UPDATE)\s+(?:CASCADE|SET\s+NULL|RESTRICT|NO\s+ACTION))*/gi,
+            ''
+          )
+          .replace(/,\s*\)/g, '\n)');
+        await adapter.exec(withoutFk);
+        return;
+      }
+      throw err;
+    }
+  };
+  await tryExec(stmt);
+}
+
 export async function ensureMariaDbDatabaseAndSchema(
   cfg: MariaDbConfig,
   password: string
@@ -1069,35 +1151,27 @@ export async function ensureMariaDbDatabaseAndSchema(
   }
 
   const adapter = new MariaDbAdapter(cfg, password);
-  const statements = getMariaDbSchemaSql()
-    .split(';')
-    .map((s) => s.trim())
-    .filter(
-      (s) =>
-        s.length > 0 &&
-        !s.startsWith('--') &&
-        !s.toUpperCase().startsWith('CREATE DATABASE') &&
-        !s.toUpperCase().startsWith('USE ')
-    );
-  for (const stmt of statements) {
-    try {
-      await adapter.exec(stmt);
-    } catch (err: unknown) {
-      const mysqlErr = err as { errno?: number; code?: string };
-      // MySQL 8.0 compatibility fallback when TEXT/LONGTEXT literal DEFAULT is disallowed (errno 1101)
-      if (mysqlErr?.errno === 1101 || mysqlErr?.code === 'ER_BLOB_CANT_HAVE_DEFAULT') {
-        const compatStmt = stmt.replace(
-          /\b(LONGTEXT|TEXT)\s+NOT\s+NULL\s+DEFAULT\s+'([^']*)'/gi,
-          '$1 NULL'
-        );
-        await adapter.exec(compatStmt);
-      } else {
-        throw err;
-      }
+  try {
+    const statements = getMariaDbSchemaSql()
+      .split(';')
+      .map((s) => s.trim())
+      .filter(
+        (s) =>
+          s.length > 0 &&
+          !s.startsWith('--') &&
+          !s.toUpperCase().startsWith('CREATE DATABASE') &&
+          !s.toUpperCase().startsWith('USE ')
+      );
+    for (const stmt of statements) {
+      await execMariaDbDdlSafe(adapter, stmt);
     }
+    await ensureSchemaUpgrades(adapter);
+    lastMariaDbStartupError = null;
+    return adapter;
+  } catch (err) {
+    await adapter.close().catch(() => {});
+    throw err;
   }
-  await ensureSchemaUpgrades(adapter);
-  return adapter;
 }
 
 const LEGACY_ROLE_PERMS: Record<string, string[]> = {
@@ -1642,7 +1716,9 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
           'Rechnung, Invoice, Beleg, Quittung, Gutschrift, Zahlungsbeleg, Bestellbestätigung, Abrechnung, Mahnung, Zahlungserinnerung',
         ]
       );
-      await adapter.exec('ALTER TABLE email_accounts MODIFY COLUMN email_pdf_keywords TEXT NOT NULL');
+      await adapter
+        .exec('ALTER TABLE email_accounts MODIFY COLUMN email_pdf_keywords TEXT NOT NULL')
+        .catch(() => {});
     }
     if (!mailColNamesMaria.has('imap_password_enc')) {
       try {
@@ -1655,7 +1731,11 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
     }
   }
 
-  await adapter.exec(`
+  const mariaAdapter = adapter instanceof MariaDbAdapter ? adapter : null;
+  const runMariaDdl = (sql: string) =>
+    mariaAdapter ? execMariaDbDdlSafe(mariaAdapter, sql) : adapter.exec(sql);
+
+  await runMariaDdl(`
     CREATE TABLE IF NOT EXISTS email_processed_messages (
       id BIGINT AUTO_INCREMENT PRIMARY KEY,
       account_id BIGINT NOT NULL,
@@ -1675,7 +1755,7 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
 
-  await adapter.exec(`
+  await runMariaDdl(`
     CREATE TABLE IF NOT EXISTS user_pdf_passwords (
       id BIGINT AUTO_INCREMENT PRIMARY KEY,
       user_id BIGINT NOT NULL,
@@ -1703,7 +1783,7 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
     }
   }
 
-  await adapter.exec(`
+  await runMariaDdl(`
     CREATE TABLE IF NOT EXISTS user_taxonomy_items (
       user_id BIGINT NOT NULL,
       kind VARCHAR(32) NOT NULL,
@@ -1970,6 +2050,19 @@ const liveDbProxy: DbAdapter = {
   },
 };
 
+function isTransientMariaDbError(err: unknown): boolean {
+  const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+  return (
+    code === 'ECONNREFUSED' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'ENOTFOUND' ||
+    code === 'ECONNRESET' ||
+    code === 'PROTOCOL_CONNECTION_LOST' ||
+    code === 'ER_CON_COUNT_ERROR'
+  );
+}
+
 export async function initDatabase(): Promise<DbAdapter> {
   if (activeAdapter) return liveDbProxy;
 
@@ -1977,12 +2070,26 @@ export async function initDatabase(): Promise<DbAdapter> {
   const hasMariaDb = Boolean(persisted.mariadb.host && persisted.mariadb.user);
 
   if (persisted.activeDriver === 'mariadb' && hasMariaDb) {
-    try {
-      const password = resolveMariaDbPassword();
-      activeAdapter = await ensureMariaDbDatabaseAndSchema(persisted.mariadb, password);
-      return liveDbProxy;
-    } catch (err) {
-      console.error('MariaDB startup connection failed, falling back to SQLite:', err);
+    const maxAttempts = 4;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const password = resolveMariaDbPassword();
+        activeAdapter = await ensureMariaDbDatabaseAndSchema(persisted.mariadb, password);
+        lastMariaDbStartupError = null;
+        return liveDbProxy;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        lastMariaDbStartupError = msg;
+        if (attempt < maxAttempts && isTransientMariaDbError(err)) {
+          console.warn(
+            `MariaDB startup attempt ${attempt}/${maxAttempts} failed (${msg}), retrying in 2s...`
+          );
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+          continue;
+        }
+        console.error('MariaDB startup connection failed, falling back to SQLite:', err);
+        break;
+      }
     }
   }
 
@@ -2088,10 +2195,13 @@ export function getDatabasePublicStatus(): DatabasePublicStatus {
   const sqliteExists = fs.existsSync(safeSqlite.fullPath);
   const sqliteSizeBytes = sqliteExists ? fs.statSync(safeSqlite.fullPath).size : 0;
   const mariadbPasswordFromEnv = locks.MARIADB_PASSWORD;
-  const mariadbPasswordSet = Boolean(process.env.MARIADB_PASSWORD || runtimeMariaDbPassword);
+  const mariadbPasswordSet = Boolean(resolveMariaDbPassword());
 
   return {
     activeDriver: activeAdapter?.driver || persisted.activeDriver,
+    configuredDriver: persisted.activeDriver,
+    lastStartupError:
+      activeAdapter?.driver !== persisted.activeDriver ? lastMariaDbStartupError : null,
     sqliteFilename: safeSqlite.filename,
     sqlitePath: `./data/${safeSqlite.filename}`,
     sqliteExists,

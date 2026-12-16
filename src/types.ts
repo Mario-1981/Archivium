@@ -367,6 +367,8 @@ export interface MariaDbConfig {
 
 export interface DatabasePublicStatus {
   activeDriver: 'sqlite' | 'mariadb';
+  configuredDriver?: 'sqlite' | 'mariadb';
+  lastStartupError?: string | null;
   sqliteFilename: string;
   sqlitePath: string;
   sqliteExists: boolean;
