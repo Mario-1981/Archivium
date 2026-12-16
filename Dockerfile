@@ -1,13 +1,14 @@
 # syntax=docker/dockerfile:1.7
 
 # -----------------------------------------------------------------------------
-# Stage 1: Build frontend assets & compile native Node modules on Alpine
+# Stage 1: Build platform-independent frontend bundle natively on BUILDPLATFORM
+# Avoids running Vite/Rolldown/Tailwind Oxide/Workbox under QEMU arm64 emulation
+# (which triggers SIGILL / "Illegal instruction" in multi-arch builds).
 # -----------------------------------------------------------------------------
-FROM node:22-alpine AS builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend-builder
 
 WORKDIR /app
 
-# Build toolchain required to compile native addons (e.g. better-sqlite3) on musl
 RUN apk add --no-cache python3 make g++
 
 COPY package.json package-lock.json* ./
@@ -19,11 +20,28 @@ RUN if [ -f package-lock.json ]; then \
 
 COPY . .
 
-# Build production Vite frontend bundle and prune dev-only packages
-RUN npm run build && npm prune --omit=dev
+RUN npm run build
 
 # -----------------------------------------------------------------------------
-# Stage 2: Minimal Alpine production runtime (non-root)
+# Stage 2: Install production Node dependencies & compile native addons
+# (e.g. better-sqlite3) for the target architecture (linux/amd64, linux/arm64)
+# -----------------------------------------------------------------------------
+FROM node:22-alpine AS deps
+
+WORKDIR /app
+
+# Build toolchain required to compile native addons (e.g. better-sqlite3) on musl
+RUN apk add --no-cache python3 make g++
+
+COPY package.json package-lock.json* ./
+RUN if [ -f package-lock.json ]; then \
+      npm ci --omit=dev --no-audit --no-fund; \
+    else \
+      npm install --omit=dev --no-audit --no-fund; \
+    fi
+
+# -----------------------------------------------------------------------------
+# Stage 3: Minimal Alpine production runtime (non-root)
 # -----------------------------------------------------------------------------
 FROM node:22-alpine AS runner
 
@@ -42,14 +60,14 @@ ENV NODE_ENV=production \
     TZ=Europe/Berlin \
     SQLITE_PATH=/app/data/archivium.db
 
-# Copy runtime dependencies, compiled frontend, and server code
-COPY --from=builder --chown=node:node /app/node_modules ./node_modules
-COPY --from=builder --chown=node:node /app/dist ./dist
-COPY --from=builder --chown=node:node /app/server ./server
-COPY --from=builder --chown=node:node /app/server.ts ./server.ts
-COPY --from=builder --chown=node:node /app/package.json ./package.json
-COPY --from=builder --chown=node:node /app/tsconfig.json ./tsconfig.json
-COPY --from=builder --chown=node:node /app/metadata.json ./metadata.json
+# Copy target-arch production dependencies, natively built frontend, and server code
+COPY --from=deps --chown=node:node /app/node_modules ./node_modules
+COPY --from=frontend-builder --chown=node:node /app/dist ./dist
+COPY --chown=node:node server ./server
+COPY --chown=node:node server.ts ./server.ts
+COPY --chown=node:node package.json ./package.json
+COPY --chown=node:node tsconfig.json ./tsconfig.json
+COPY --chown=node:node metadata.json ./metadata.json
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 # Prepare writable persistent data directories and executable entrypoint
