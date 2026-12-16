@@ -564,13 +564,21 @@ async function startServer(): Promise<void> {
   // =========================================================================
 
   app.get('/api/v1/health', async (_req, res) => {
-    const ai = await getAiRuntimeStatus(db);
-    res.json({
-      status: 'ok',
-      dbDriver: db.driver,
-      aiEnabled: ai.enabled,
-      aiProvider: ai.provider,
-    });
+    try {
+      await db.get<{ ok: number }>('SELECT 1 as ok');
+      const ai = await getAiRuntimeStatus(db);
+      res.status(200).json({
+        status: 'ok',
+        dbDriver: db.driver,
+        aiEnabled: ai.enabled,
+        aiProvider: ai.provider,
+      });
+    } catch {
+      res.status(503).json({
+        status: 'unhealthy',
+        dbDriver: db.driver,
+      });
+    }
   });
 
   app.get('/api/v1/auth/status', async (_req, res) => {
