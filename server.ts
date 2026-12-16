@@ -6880,6 +6880,38 @@ async function startServer(): Promise<void> {
   // Frontend Serving (Vite Dev Middleware or Static Production Build)
   // =========================================================================
 
+  // Serve PDF.js static runtime assets (CMaps, Standard Fonts, WASM decoders, CMYK ICC profiles)
+  // in both dev and production so complex corporate PDFs render completely without any CDN.
+  const pdfjsSubdirs = ['cmaps', 'standard_fonts', 'wasm', 'iccs'] as const;
+  for (const subDir of pdfjsSubdirs) {
+    const distSubDir = path.resolve(process.cwd(), 'dist', 'pdfjs', subDir);
+    const nodeModulesSubDir = path.resolve(process.cwd(), 'node_modules', 'pdfjs-dist', subDir);
+    const resolvedDir = fs.existsSync(distSubDir) ? distSubDir : nodeModulesSubDir;
+    if (fs.existsSync(resolvedDir)) {
+      app.use(
+        `/pdfjs/${subDir}`,
+        express.static(resolvedDir, {
+          maxAge: '7d',
+          setHeaders(res, filePath) {
+            if (filePath.endsWith('.wasm')) {
+              res.setHeader('Content-Type', 'application/wasm');
+            } else if (filePath.endsWith('.js') || filePath.endsWith('.mjs')) {
+              res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+            } else if (filePath.endsWith('.ttf')) {
+              res.setHeader('Content-Type', 'font/ttf');
+            } else if (
+              filePath.endsWith('.bcmap') ||
+              filePath.endsWith('.icc') ||
+              filePath.endsWith('.pfb')
+            ) {
+              res.setHeader('Content-Type', 'application/octet-stream');
+            }
+          },
+        })
+      );
+    }
+  }
+
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {

@@ -58,8 +58,22 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/pdfjs\//],
           runtimeCaching: [
+            {
+              urlPattern: /^\/pdfjs\//i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'pdfjs-assets-cache',
+                expiration: {
+                  maxEntries: 250,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -110,6 +124,30 @@ export default defineConfig(() => {
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          }
+        },
+      },
+      // Copies PDF.js CMap, Standard Font, WASM (JBIG2/OpenJPEG/QCMS), and ICC assets
+      // into dist/pdfjs/ so complex corporate PDFs render completely without any CDN.
+      {
+        name: 'copy-pdfjs-assets',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const distDir = path.resolve(__dirname, 'dist');
+          const pdfjsRoot = path.resolve(__dirname, 'node_modules/pdfjs-dist');
+          const targetRoot = path.resolve(distDir, 'pdfjs');
+          if (!fs.existsSync(distDir) || !fs.existsSync(pdfjsRoot)) {
+            return;
+          }
+          for (const subDir of ['cmaps', 'standard_fonts', 'wasm', 'iccs']) {
+            const src = path.join(pdfjsRoot, subDir);
+            const dest = path.join(targetRoot, subDir);
+            if (fs.existsSync(src)) {
+              fs.cpSync(src, dest, {recursive: true, force: true});
+            }
           }
         },
       },
