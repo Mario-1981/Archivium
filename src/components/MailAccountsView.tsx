@@ -1517,7 +1517,7 @@ export function MailAccountsView({
                     </span>
                     <span className="text-[11px] text-slate-500">
                       {aiEnabled
-                        ? 'OCR-Prüfung, Kategorisierung & Kalender-Erkennung.'
+                        ? 'Kategorisierung, Vektor-Suche & Kalender-Erkennung.'
                         : 'Wird aktiv, sobald eine KI-API konfiguriert ist.'}
                     </span>
                   </span>

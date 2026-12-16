@@ -8,7 +8,6 @@ export async function seedInitialWorkspaceData(db: DbAdapter, adminUserId: numbe
   // Default App Settings
   const defaultSettings: Array<[string, string]> = [
     ['ai_enabled', 'true'],
-    ['ai_auto_verify_ocr', 'true'],
     ['ai_auto_categorize', 'true'],
     ['ai_auto_calendar', 'true'],
     ['ai_auto_embed', 'true'],
@@ -183,8 +182,8 @@ export async function seedInitialWorkspaceData(db: DbAdapter, adminUserId: numbe
         'Hetzner Online GmbH · Industriestr. 25 · 91710 Gunzenhausen\nRechnungsnummer: R-2026-884120\nLeistungszeitraum: 01.11.2026 – 30.11.2026\nPosition 1: Dedicated Root Server AX102 (NVMe RAID) — 114,00 EUR\nPosition 2: Storage Box BX31 (5 TB Backup) — 11,90 EUR\nGesamtbetrag inkl. 19 % MwSt.: 149,82 EUR\nBitte überweisen Sie den Betrag bis zum ' +
         plusDays(8) +
         ' auf unser Geschäftskonto.',
-      ocrStatus: 'ai_verified',
-      ocrNotes: 'OCR-Zeichenfehler korrigiert ("0nline" -> "Online", Gedankenstrich normalisiert). Beträge und Rechnungsnummer verifiziert.',
+      ocrStatus: 'extracted',
+      ocrNotes: 'OCR-Text extrahiert (manuell bearbeitbar).',
       confidence: 98,
       summary: 'Monatliche Hosting-Rechnung über 149,82 EUR brutto für Root Server AX102 und Storage Box BX31 mit Zahlungsziel in 8 Tagen.',
       groupShare: 'Buchhaltung',
@@ -213,8 +212,8 @@ export async function seedInitialWorkspaceData(db: DbAdapter, adminUserId: numbe
         'Kanzlei Weber & Partner · Vertragsmanagement\nNachtrag Nr. 2 zum Gewerbemietvertrag Maximilianstraße 18\nDie ordentliche Kündigungsfrist beträgt 3 Monate zum Quartalsende.\nSpätester Eingang einer Kündigung für das erste Halbjahr ist der ' +
         plusDays(19) +
         '.\nDie angepasste Betriebskostenvorauszahlung gilt ab 01.01.2027 in Höhe von 420,00 EUR monatlich.',
-      ocrStatus: 'ai_verified',
-      ocrNotes: 'Vollständige Texterkennung bestätigt, keine fehlerhaften Zeichen gefunden.',
+      ocrStatus: 'extracted',
+      ocrNotes: 'Vollständige OCR-Texterkennung abgeschlossen.',
       confidence: 99,
       summary: 'Vertragsnachtrag zum Gewerbemietvertrag mit neuer Betriebskostenvorauszahlung (420 EUR/Monat) und Kündigungsstichtag.',
       groupShare: 'Geschäftsführung',
@@ -243,8 +242,8 @@ export async function seedInitialWorkspaceData(db: DbAdapter, adminUserId: numbe
         'Finanzamt München · Steuernummer 143/215/80412\nBescheid über die Umsatzsteuer-Vorauszahlung\nFestgesetzte Vorauszahlung: 2.840,00 EUR\nFälligkeitstermin: ' +
         plusDays(11) +
         '\nRechtsbehelfsbelehrung: Einspruch ist innerhalb eines Monats nach Bekanntgabe einzulegen.',
-      ocrStatus: 'ai_verified',
-      ocrNotes: 'Steuernummer und Betrag (2.840,00 EUR) konsistent geprüft.',
+      ocrStatus: 'extracted',
+      ocrNotes: 'Vollständige OCR-Texterkennung abgeschlossen.',
       confidence: 97,
       summary: 'Umsatzsteuer-Vorauszahlungsbescheid über 2.840,00 EUR vom Finanzamt München mit einmonatiger Einspruchsfrist.',
       groupShare: 'Buchhaltung',
@@ -271,7 +270,7 @@ export async function seedInitialWorkspaceData(db: DbAdapter, adminUserId: numbe
         ' um 14:30 Uhr.',
       ocrVerified: '',
       ocrStatus: 'extracted',
-      ocrNotes: 'Noch nicht durch KI-OCR-Prüfung verifiziert.',
+      ocrNotes: 'Vollständige OCR-Texterkennung abgeschlossen.',
       confidence: 91,
       summary: 'Versicherungsschein für Betriebshaftpflicht (5 Mio. EUR) und Cyber-Baustein inkl. geplanter Risiko-Überprüfung.',
       groupShare: 'Verwaltung & Archiv',
@@ -358,12 +357,5 @@ export async function seedInitialWorkspaceData(db: DbAdapter, adminUserId: numbe
        VALUES (?, 'ocr_extract', 'completed', 1, '{}', ?, '', 380, datetime('now', '-2 hours'), datetime('now', '-2 hours'))`,
       [docId, `OCR extrahiert (${item.ocrRaw.length} Zeichen, ${item.confidence}% Konfidenz)`]
     );
-    if (item.ocrStatus === 'ai_verified') {
-      await db.run(
-        `INSERT INTO async_jobs (document_id, job_type, status, attempts, payload_json, result_summary, error_message, duration_ms, started_at, completed_at)
-         VALUES (?, 'ai_ocr_verify', 'completed', 1, '{}', ?, '', 640, datetime('now', '-2 hours'), datetime('now', '-2 hours'))`,
-        [docId, item.ocrNotes]
-      );
-    }
   }
 }

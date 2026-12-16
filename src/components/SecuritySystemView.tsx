@@ -121,9 +121,6 @@ export function SecuritySystemView({
 
   // AI settings state
   const [aiEnabled, setAiEnabled] = useState(systemSettings?.settings?.ai_enabled ?? true);
-  const [autoVerifyOcr, setAutoVerifyOcr] = useState(
-    systemSettings?.settings?.ai_auto_verify_ocr ?? true
-  );
   const [autoCategorize, setAutoCategorize] = useState(
     systemSettings?.settings?.ai_auto_categorize ?? true
   );
@@ -287,7 +284,6 @@ export function SecuritySystemView({
   useEffect(() => {
     if (systemSettings?.settings) {
       setAiEnabled(systemSettings.settings.ai_enabled);
-      setAutoVerifyOcr(systemSettings.settings.ai_auto_verify_ocr);
       setAutoCategorize(systemSettings.settings.ai_auto_categorize);
       setAutoCalendar(systemSettings.settings.ai_auto_calendar);
       setAutoEmbed(systemSettings.settings.ai_auto_embed);
@@ -564,7 +560,6 @@ export function SecuritySystemView({
     try {
       const payload: Record<string, unknown> = {
         ai_enabled: aiEnabled,
-        ai_auto_verify_ocr: autoVerifyOcr,
         ai_auto_categorize: autoCategorize,
         ai_auto_calendar: autoCalendar,
         ai_auto_embed: autoEmbed,
@@ -1818,7 +1813,6 @@ export function SecuritySystemView({
                 {(
                   [
                     [aiEnabled, setAiEnabled, 'KI-Pipeline aktivieren (sobald eine API eingerichtet ist)'],
-                    [autoVerifyOcr, setAutoVerifyOcr, 'Automatische KI-Überprüfung von OCR-Ergebnissen'],
                     [autoCategorize, setAutoCategorize, 'Automatisierte Kategorisierung (Typ, Absender, Schlagwörter)'],
                     [autoEmbed, setAutoEmbed, 'Automatische Vektor-Embeddings für KI-Suche berechnen'],
                     [autoCalendar, setAutoCalendar, 'Termine & Fristen automatisch in den Kalender vorschlagen'],

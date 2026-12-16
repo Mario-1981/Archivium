@@ -583,7 +583,6 @@ export interface SystemSettingsPayload {
     ollamaApiKeyConfigured?: boolean;
     ollamaApiKeySource?: 'env' | 'db' | 'unset';
     ollamaApiKeyDecryptionUnavailable?: boolean;
-    autoVerifyOcr: boolean;
     autoCategorize: boolean;
     autoCalendarExtract: boolean;
     autoEmbed: boolean;
@@ -596,7 +595,6 @@ export interface SystemSettingsPayload {
   };
   settings?: {
     ai_enabled: boolean;
-    ai_auto_verify_ocr: boolean;
     ai_auto_categorize: boolean;
     ai_auto_calendar: boolean;
     ai_auto_embed: boolean;

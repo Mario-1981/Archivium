@@ -543,7 +543,7 @@ export function UploadModal({
                 />
                 <span className="text-xs text-slate-700 dark:text-slate-300">
                   {aiEnabled
-                    ? 'Asynchrone KI-Pipeline starten (OCR-Prüfung, Kategorisierung, Kalender)'
+                    ? 'Asynchrone KI-Pipeline starten (Kategorisierung, Vektor-Suche & Kalender)'
                     : 'KI-Pipeline derzeit deaktiviert'}
                 </span>
               </label>

@@ -604,7 +604,7 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
     {
       key: 'OPENAI_LLM_MODEL',
       label: 'OpenAI-kompatibles LLM-Modell',
-      description: 'Modellname für OCR-Prüfung, Kategorisierung, Kalender-Extraktion und KI-Suche.',
+      description: 'Modellname für Kategorisierung, Kalender-Extraktion und KI-Suche.',
       category: 'ai_ocr',
       inputType: 'text',
       value: openaiLlm.value,
@@ -650,7 +650,7 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
     {
       key: 'OLLAMA_LLM_MODEL',
       label: 'Ollama LLM-Modell',
-      description: 'Installiertes Ollama-Modell für OCR-Prüfung, Kategorisierung, Kalender & KI-Suche (z. B. llama3.2, qwen2.5, mistral).',
+      description: 'Installiertes Ollama-Modell für Kategorisierung, Kalender & KI-Suche (z. B. llama3.2, qwen2.5, mistral).',
       category: 'ai_ocr',
       inputType: 'text',
       value: ollamaLlm.value,

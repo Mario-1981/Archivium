@@ -50,7 +50,6 @@ export function SetupWizard({ initialDbStatus, onCompleted }: SetupWizardProps) 
   // Step 3: OCR & AI
   const [ocrLanguage, setOcrLanguage] = useState('deu+eng');
   const [aiEnabled, setAiEnabled] = useState(true);
-  const [autoVerifyOcr, setAutoVerifyOcr] = useState(true);
   const [autoCategorize, setAutoCategorize] = useState(true);
   const [autoCalendar, setAutoCalendar] = useState(true);
 
@@ -175,7 +174,6 @@ export function SetupWizard({ initialDbStatus, onCompleted }: SetupWizardProps) 
           seedSampleData,
           ocrLanguage,
           aiEnabled,
-          autoVerifyOcr,
           autoCategorize,
           autoCalendar,
         }),
@@ -648,7 +646,7 @@ export function SetupWizard({ initialDbStatus, onCompleted }: SetupWizardProps) 
                   className="mt-1 rounded border-slate-300 text-teal-700"
                 />
                 <span className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                  Beispiel-Archiv anlegen (4 deutschsprachige Musterdokumente, Gruppen, OCR-Prüfungen
+                  Beispiel-Archiv anlegen (4 deutschsprachige Musterdokumente, Gruppen, OCR-Texte
                   und KI-Fristen im Kalender zum sofortigen Testen)
                 </span>
               </label>
@@ -694,18 +692,6 @@ export function SetupWizard({ initialDbStatus, onCompleted }: SetupWizardProps) 
                     />
                     <span className="text-xs text-slate-700 dark:text-slate-300">
                       KI-Pipeline aktivieren (sobald OpenAI-kompatible API oder Ollama API eingerichtet ist)
-                    </span>
-                  </label>
-                  <label className="flex items-center gap-2.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      disabled={!aiEnabled}
-                      checked={autoVerifyOcr}
-                      onChange={(e) => setAutoVerifyOcr(e.target.checked)}
-                      className="rounded border-slate-300 text-teal-700"
-                    />
-                    <span className="text-xs text-slate-700 dark:text-slate-300">
-                      OCR-Ergebnisse automatisch durch KI prüfen lassen
                     </span>
                   </label>
                   <label className="flex items-center gap-2.5 cursor-pointer">

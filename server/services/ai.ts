@@ -41,7 +41,6 @@ export interface AiRuntimeStatus {
   ollamaApiKeyConfigured: boolean;
   ollamaApiKeySource: 'env' | 'db' | 'unset';
   ollamaApiKeyDecryptionUnavailable: boolean;
-  autoVerifyOcr: boolean;
   autoCategorize: boolean;
   autoCalendarExtract: boolean;
   autoEmbed: boolean;
@@ -59,13 +58,6 @@ export interface AiConnectionTestResult {
   endpoint: string;
   latencyMs: number;
   models: string[];
-}
-
-export interface OcrVerificationResult {
-  verifiedText: string;
-  correctionsSummary: string;
-  confidenceScore: number;
-  issuesFound: string[];
 }
 
 export interface CategorizationResult {
@@ -607,7 +599,6 @@ export async function getAiRuntimeStatus(db: DbAdapter): Promise<AiRuntimeStatus
     ollamaApiKeyConfigured,
     ollamaApiKeySource: ollamaKeyState.source,
     ollamaApiKeyDecryptionUnavailable: ollamaKeyState.decryptionUnavailable,
-    autoVerifyOcr: settings.ai_auto_verify_ocr !== 'false',
     autoCategorize: settings.ai_auto_categorize !== 'false',
     autoCalendarExtract: settings.ai_auto_calendar !== 'false',
     autoEmbed: settings.ai_auto_embed !== 'false',
@@ -945,130 +936,6 @@ async function callActiveLlmJsonWithLimits<T>(
       return callOllamaJson<T>(settings, limits, systemPrompt, userPrompt, llmModel);
     }
     return callOpenAiCompatibleJson<T>(settings, limits, systemPrompt, userPrompt, llmModel);
-  });
-}
-
-function splitTextIntoOcrChunks(text: string, maxChunkChars: number, maxChunks = 4): {
-  chunks: string[];
-  remainder: string;
-} {
-  const safeMax = Math.max(800, maxChunkChars);
-  if (text.length <= safeMax) {
-    return { chunks: [text], remainder: '' };
-  }
-
-  const chunks: string[] = [];
-  let offset = 0;
-  while (offset < text.length && chunks.length < maxChunks) {
-    const end = Math.min(text.length, offset + safeMax);
-    if (end >= text.length) {
-      chunks.push(text.slice(offset));
-      offset = text.length;
-      break;
-    }
-    // Prefer splitting cleanly at paragraph or line boundary in the last 30% of the chunk
-    const minBreak = offset + Math.floor(safeMax * 0.7);
-    let splitAt = text.lastIndexOf('\n\n', end);
-    if (splitAt < minBreak) splitAt = text.lastIndexOf('\n', end);
-    if (splitAt < minBreak) splitAt = text.lastIndexOf(' ', end);
-    if (splitAt < minBreak) splitAt = end;
-
-    chunks.push(text.slice(offset, splitAt).trimEnd());
-    offset = splitAt;
-    while (offset < text.length && (text[offset] === '\n' || text[offset] === '\r')) {
-      offset += 1;
-    }
-  }
-
-  const remainder = offset < text.length ? text.slice(offset) : '';
-  return { chunks, remainder };
-}
-
-export async function verifyOcrWithAi(
-  db: DbAdapter,
-  rawOcrText: string,
-  title: string
-): Promise<OcrVerificationResult> {
-  const systemPrompt =
-    'Du bist ein präziser OCR-Prüfungsassistent für eine Dokumentenverwaltung. Antworte ausschließlich mit einem einzelnen gültigen JSON-Objekt ohne Markdown-Codeblöcke und ohne zusätzlichen Text davor oder danach. Schema: { "verifiedText": string, "correctionsSummary": string, "confidenceScore": number, "issuesFound": string[] }. Maskiere Zeilenumbrüche innerhalb von Strings stets als \\n und Anführungszeichen als \\".';
-
-  return runWithProviderFailover(db, 'llm', async ({ provider, settings, limits, llmModel }) => {
-    // Since verifyOcrWithAi echoes the corrected text back in JSON, bound each chunk to ~60% of maxOutputTokens
-    // (approx. 2.0 chars/token conservatively for German text + JSON escaping + metadata) so output never truncates.
-    const outputSafeChunkChars = Math.max(800, Math.floor(limits.maxOutputTokens * 2.0));
-    const chunkBudget = Math.min(limits.maxInputChars, outputSafeChunkChars);
-    const { chunks, remainder } = splitTextIntoOcrChunks(rawOcrText, chunkBudget, 4);
-
-    const verifiedParts: string[] = [];
-    const summaries: string[] = [];
-    const allIssues: string[] = [];
-    const scores: number[] = [];
-
-    for (let idx = 0; idx < chunks.length; idx++) {
-      const partLabel =
-        chunks.length > 1 ? ` (Abschnitt ${idx + 1} von ${chunks.length})` : '';
-      const userPrompt = `Prüfe und korrigiere das folgende OCR-Ergebnis eines deutschsprachigen Dokuments (Titel: "${title}"${partLabel}).
-Korrigiere typische OCR-Fehler (z.B. verwechselte Zeichen wie 0/O, 1/l, defekte Umlaute, falsche Zeilenumbrüche, getrennte Wörter), ohne inhaltliche Fakten, Zahlen oder Datumsangaben zu erfinden.
-
-OCR-Rohtext:
-"""
-${chunks[idx]}
-"""`;
-
-      const parsed =
-        provider === 'ollama'
-          ? await callOllamaJson<Partial<OcrVerificationResult>>(
-              settings,
-              limits,
-              systemPrompt,
-              userPrompt,
-              llmModel
-            )
-          : await callOpenAiCompatibleJson<Partial<OcrVerificationResult>>(
-              settings,
-              limits,
-              systemPrompt,
-              userPrompt,
-              llmModel
-            );
-
-      verifiedParts.push(
-        typeof parsed.verifiedText === 'string' && parsed.verifiedText.trim().length > 0
-          ? parsed.verifiedText
-          : chunks[idx]
-      );
-      if (typeof parsed.correctionsSummary === 'string' && parsed.correctionsSummary.trim()) {
-        summaries.push(parsed.correctionsSummary.trim());
-      }
-      scores.push(Math.max(0, Math.min(100, Number(parsed.confidenceScore) || 92)));
-      if (Array.isArray(parsed.issuesFound)) {
-        for (const issue of parsed.issuesFound) {
-          if (typeof issue === 'string' && issue.trim() && !allIssues.includes(issue.trim())) {
-            allIssues.push(issue.trim());
-          }
-        }
-      }
-    }
-
-    if (remainder.trim().length > 0) {
-      verifiedParts.push(remainder);
-      summaries.push(
-        `Weitere ${remainder.length} Zeichen wurden unverändert aus dem OCR-Rohtext übernommen.`
-      );
-    }
-
-    const avgScore =
-      scores.length > 0
-        ? Math.round(scores.reduce((acc, s) => acc + s, 0) / scores.length)
-        : 92;
-
-    return {
-      verifiedText: verifiedParts.join('\n\n') || rawOcrText,
-      correctionsSummary:
-        summaries.length > 0 ? summaries.join(' ') : 'OCR-Text erfolgreich geprüft.',
-      confidenceScore: Math.max(0, Math.min(100, avgScore)),
-      issuesFound: allIssues.slice(0, 20),
-    };
   });
 }
 

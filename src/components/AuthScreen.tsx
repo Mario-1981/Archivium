@@ -223,7 +223,7 @@ export function AuthScreen({
             Sicherer Zugriff auf Ihr Dokumentenarchiv
           </h1>
           <p className="text-base text-slate-600 dark:text-slate-400 leading-relaxed max-w-xl">
-            Integrierte OCR-Texterkennung, KI-gestützte OCR-Prüfung, automatische Kategorisierung,
+            Integrierte OCR-Texterkennung, automatische KI-Kategorisierung,
             semantische Vektorsuche und Fristenkalender mit fein abgestimmter Zugriffskontrolle.
           </p>
 

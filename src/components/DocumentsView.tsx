@@ -16,8 +16,8 @@ interface DocumentsViewProps {
 }
 
 const OCR_LABEL: Record<string, { text: string; cls: string }> = {
-  ai_verified: { text: 'KI-geprüft', cls: 'text-emerald-700 dark:text-emerald-400' },
-  extracted: { text: 'OCR erfasst', cls: 'text-amber-700 dark:text-amber-400' },
+  ai_verified: { text: 'Geprüft', cls: 'text-emerald-700 dark:text-emerald-400' },
+  extracted: { text: 'OCR erfasst', cls: 'text-emerald-700 dark:text-emerald-400' },
   pending: { text: 'In Verarbeitung', cls: 'text-slate-500 dark:text-slate-400' },
   needs_review: { text: 'Prüfung offen', cls: 'text-red-700 dark:text-red-400' },
   password_required: { text: 'Passwort nötig', cls: 'text-amber-700 dark:text-amber-400 font-medium' },
@@ -51,7 +51,11 @@ export function DocumentsView({
     return documents.filter((doc) => {
       if (scopeFilter === 'own' && doc.access && !doc.access.isOwner) return false;
       if (scopeFilter === 'shared' && doc.access && doc.access.isOwner) return false;
-      if (statusFilter !== 'all' && doc.ocr_status !== statusFilter) return false;
+      if (statusFilter === 'extracted') {
+        if (doc.ocr_status !== 'extracted' && doc.ocr_status !== 'ai_verified') return false;
+      } else if (statusFilter !== 'all' && doc.ocr_status !== statusFilter) {
+        return false;
+      }
       if (typeFilter && String(doc.document_type_id || '') !== typeFilter) return false;
       if (correspondentFilter && String(doc.correspondent_id || '') !== correspondentFilter)
         return false;
@@ -68,11 +72,13 @@ export function DocumentsView({
 
   const stats = useMemo(() => {
     const total = documents.length;
-    const verified = documents.filter((d) => d.ocr_status === 'ai_verified').length;
+    const ocrReady = documents.filter(
+      (d) => d.ocr_status === 'extracted' || d.ocr_status === 'ai_verified'
+    ).length;
     const categorized = documents.filter((d) => d.ai_categorized === 1 || d.document_type_id).length;
     const embedded = documents.filter((d) => d.has_embedding).length;
     const locked = documents.filter((d) => d.ocr_status === 'password_required').length;
-    return { total, verified, categorized, embedded, locked };
+    return { total, ocrReady, categorized, embedded, locked };
   }, [documents]);
 
   return (
@@ -86,9 +92,9 @@ export function DocumentsView({
           </p>
         </div>
         <div className="p-4">
-          <p className="text-xs text-slate-500 dark:text-slate-400">KI-OCR verifiziert</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">OCR erfasst</p>
           <p className="text-2xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
-            {stats.verified}
+            {stats.ocrReady}
           </p>
         </div>
         <div className="p-4">
@@ -148,7 +154,6 @@ export function DocumentsView({
             {(
               [
                 ['all', 'Alle'],
-                ['ai_verified', 'KI-geprüft'],
                 ['extracted', 'OCR erfasst'],
                 ['pending', 'Offen'],
                 ...(stats.locked > 0 || statusFilter === 'password_required'

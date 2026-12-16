@@ -693,7 +693,6 @@ async function startServer(): Promise<void> {
         .optional(),
       mariadbPassword: z.string().optional(),
       aiEnabled: z.boolean().optional().default(true),
-      autoVerifyOcr: z.boolean().optional().default(true),
       autoCategorize: z.boolean().optional().default(true),
       autoCalendar: z.boolean().optional().default(true),
       ocrLanguage: z.string().min(2).max(32).optional().default('deu+eng'),
@@ -782,7 +781,6 @@ async function startServer(): Promise<void> {
 
       const initialSettings: Array<[string, string]> = [
         ['ai_enabled', String(d.aiEnabled)],
-        ['ai_auto_verify_ocr', String(d.autoVerifyOcr)],
         ['ai_auto_categorize', String(d.autoCategorize)],
         ['ai_auto_calendar', String(d.autoCalendar)],
         ['ocr_language', d.ocrLanguage],
@@ -3053,7 +3051,7 @@ async function startServer(): Promise<void> {
     const schema = z.object({
       jobs: z
         .array(
-          z.enum(['ocr_extract', 'ai_ocr_verify', 'ai_categorize', 'ai_embed', 'ai_calendar_extract'])
+          z.enum(['ocr_extract', 'ai_categorize', 'ai_embed', 'ai_calendar_extract'])
         )
         .min(1),
     });
@@ -5377,7 +5375,6 @@ async function startServer(): Promise<void> {
           llmModel: '',
           embeddingModel: '',
           openaiBaseUrlConfigured: false,
-          autoVerifyOcr: ai.autoVerifyOcr,
           autoCategorize: ai.autoCategorize,
           autoCalendarExtract: ai.autoCalendarExtract,
           autoEmbed: ai.autoEmbed,
@@ -5402,7 +5399,6 @@ async function startServer(): Promise<void> {
       envLocks,
       settings: {
         ai_enabled: settings.ai_enabled !== 'false',
-        ai_auto_verify_ocr: settings.ai_auto_verify_ocr !== 'false',
         ai_auto_categorize: settings.ai_auto_categorize !== 'false',
         ai_auto_calendar: settings.ai_auto_calendar !== 'false',
         ai_auto_embed: settings.ai_auto_embed !== 'false',
@@ -5879,7 +5875,6 @@ async function startServer(): Promise<void> {
     async (req: AuthedRequest, res) => {
       const schema = z.object({
         ai_enabled: z.boolean().optional(),
-        ai_auto_verify_ocr: z.boolean().optional(),
         ai_auto_categorize: z.boolean().optional(),
         ai_auto_calendar: z.boolean().optional(),
         ai_auto_embed: z.boolean().optional(),

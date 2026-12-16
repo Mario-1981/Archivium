@@ -42,7 +42,7 @@ KI-Funktionen bleiben standardmäßig inaktiv, bis ein Endpunkt konfiguriert wir
   - Getrennte **Kontextlänge**, **max. Antwortlänge** und **Embedding-Limits** je Anbieter (inkl. `num_ctx` / `num_predict` für Ollama).
   - Unabhängige **Priorisierung für LLM vs. Embeddings** (z. B. OpenAI für LLM und lokales Ollama für Embeddings — oder durch Leerlassen einzelner Modellfelder eindeutig auf einen Anbieter festgelegt).
   - Optionaler **automatischer Ausfall-Fallback** bei Nichterreichbarkeit, Timeout oder Fehler, inklusive dynamischer Neukürzung auf das Kontextfenster des Fallback-Anbieters.
-- **Automatisierte Jobs:** KI-gestützte OCR-Prüfung, Kategorisierung (Titel, Korrespondent, Typ, Tags, Zusammenfassung), semantische Vektorsuche und Extraktion von Fristen/Terminen.
+- **Automatisierte Jobs:** Kategorisierung (Titel, Korrespondent, Typ, Tags, Zusammenfassung), semantische Vektorsuche und Extraktion von Fristen/Terminen.
 
 ### E-Mail-Import & Kalender
 - **IMAP-Postfachabruf:** Automatischer Import eingehender E-Mails und Anhänge mit Deduplizierungs-Ledger und konfigurierbarer Aufbewahrungsfrist (`EMAIL_LEDGER_RETENTION_DAYS`).

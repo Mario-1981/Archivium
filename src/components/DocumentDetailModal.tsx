@@ -71,8 +71,8 @@ const JOB_LABELS: Record<string, string> = {
 
 const OCR_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
   pending: { label: 'Ausstehend', cls: 'text-slate-600 dark:text-slate-400' },
-  extracted: { label: 'OCR erfasst', cls: 'text-amber-700 dark:text-amber-400' },
-  ai_verified: { label: 'KI-geprüft', cls: 'text-emerald-700 dark:text-emerald-400' },
+  extracted: { label: 'OCR erfasst', cls: 'text-emerald-700 dark:text-emerald-400' },
+  ai_verified: { label: 'Geprüft', cls: 'text-emerald-700 dark:text-emerald-400' },
   needs_review: { label: 'Prüfung erforderlich', cls: 'text-red-700 dark:text-red-400' },
   password_required: {
     label: 'Passwort erforderlich',
@@ -674,7 +674,7 @@ export function DocumentDetailModal({
               [
                 ['preview', 'Vorschau'],
                 ['meta', 'Metadaten & KI'],
-                ['ocr', 'OCR-Prüfung'],
+                ['ocr', 'OCR-Text'],
                 ['acl', 'Zugriffsrechte'],
                 ['history', `Termine & Jobs (${events.length + jobs.length})`],
               ] as const
@@ -1089,15 +1089,6 @@ export function DocumentDetailModal({
                     <button
                       type="button"
                       disabled={!aiEnabled}
-                      onClick={() => void handleTriggerJobs(['ai_ocr_verify'])}
-                      className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                    >
-                      <Cpu className="w-3.5 h-3.5" />
-                      KI-OCR prüfen
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!aiEnabled}
                       onClick={() => void handleTriggerJobs(['ai_categorize', 'ai_embed'])}
                       className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                     >
@@ -1471,7 +1462,7 @@ export function DocumentDetailModal({
               <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
                 <div className="text-xs text-slate-600 dark:text-slate-400 space-y-1">
                   <p className="font-medium text-slate-900 dark:text-slate-100">
-                    Prüfprotokoll: {doc.ocr_verification_notes || 'Noch keine KI-Prüfung durchgeführt.'}
+                    Hinweis: {doc.ocr_verification_notes || 'OCR-Text kann unten bei Bedarf manuell korrigiert werden.'}
                   </p>
                   <p className="font-mono tabular-nums">
                     Status: {ocrMeta?.label} · Konfidenz: {doc.ocr_confidence} % · Archiv-PDF (OCR):{' '}
@@ -1492,15 +1483,6 @@ export function DocumentDetailModal({
                       {rebuildingArchive ? 'Erzeugt PDF…' : 'Archiv-PDF (OCR) neu erzeugen'}
                     </button>
                   )}
-                  {effectiveCanWrite && aiEnabled && (
-                    <button
-                      type="button"
-                      onClick={() => void handleTriggerJobs(['ai_ocr_verify'])}
-                      className="px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                    >
-                      KI-OCR-Prüfung jetzt starten
-                    </button>
-                  )}
                 </div>
               </div>
 
@@ -1519,7 +1501,7 @@ export function DocumentDetailModal({
 
                 <div className="space-y-2">
                   <label className="block text-xs font-medium text-slate-900 dark:text-slate-100">
-                    KI-geprüfter &amp; bereinigter Archivtext
+                    Bearbeitbarer Archivtext (OCR)
                   </label>
                   <textarea
                     rows={16}

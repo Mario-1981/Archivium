@@ -7,7 +7,6 @@ import {
   generateEmbeddingWithAi,
   getAiRuntimeStatus,
   getSettingMap,
-  verifyOcrWithAi,
 } from './ai.ts';
 import { readDocumentFile } from './storage.ts';
 import { inspectPdfProtection, isPdfBuffer } from './pdfProtection.ts';
@@ -15,7 +14,6 @@ import { resolveEffectiveAppSetting } from './systemVars.ts';
 
 export type JobType =
   | 'ocr_extract'
-  | 'ai_ocr_verify'
   | 'ai_categorize'
   | 'ai_embed'
   | 'ai_calendar_extract';
@@ -50,9 +48,6 @@ export async function enqueueDocumentPipeline(
 
   const aiStatus = await getAiRuntimeStatus(db);
   if ((options.runAi ?? true) && aiStatus.enabled) {
-    if (aiStatus.autoVerifyOcr) {
-      ids.push(await enqueueJob(db, documentId, 'ai_ocr_verify'));
-    }
     if (aiStatus.autoCategorize) {
       ids.push(await enqueueJob(db, documentId, 'ai_categorize'));
     }
@@ -91,7 +86,7 @@ async function processQueue(db: DbAdapter): Promise<void> {
       const nextJob = await db.get<{
         id: number;
         document_id: number;
-        job_type: JobType;
+        job_type: string;
         attempts: number;
         max_attempts: number;
       }>(
@@ -158,7 +153,7 @@ async function getOrCreateByName(
 async function executeSingleJob(
   db: DbAdapter,
   documentId: number,
-  jobType: JobType
+  jobType: string
 ): Promise<string> {
   const doc = await db.get<{
     id: number;
@@ -238,33 +233,13 @@ async function executeSingleJob(
     return `OCR (${ocrOut.engine}): ${ocrOut.text.length} Zeichen erkannt (${ocrOut.confidence}% Konfidenz).${archiveNote}`;
   }
 
+  if (jobType === 'ai_ocr_verify') {
+    return 'Übersprungen: KI-OCR-Prüfung wurde entfernt.';
+  }
+
   const effectiveText = (doc.ocr_verified_text || doc.ocr_raw_text || '').trim();
   if (!effectiveText) {
     throw new Error('Kein extrahierter Text für die KI-Verarbeitung vorhanden.');
-  }
-
-  if (jobType === 'ai_ocr_verify') {
-    const verification = await verifyOcrWithAi(db, doc.ocr_raw_text || effectiveText, doc.title);
-    const notes =
-      verification.issuesFound.length > 0
-        ? `${verification.correctionsSummary} Hinweise: ${verification.issuesFound.join('; ')}`
-        : verification.correctionsSummary;
-
-    await db.run(
-      `UPDATE documents
-       SET ocr_verified_text = ?, ocr_status = 'ai_verified', ocr_verification_notes = ?,
-           ocr_confidence = ?, updated_at = datetime('now')
-       WHERE id = ?`,
-      [verification.verifiedText, notes, verification.confidenceScore, doc.id]
-    );
-    let archiveNote = '';
-    try {
-      await generateSearchableArchivePdf(db, doc.id);
-      archiveNote = ' · Archiv-PDF mit geprüftem Textlayer aktualisiert.';
-    } catch (err) {
-      console.warn(`Archiv-PDF-Aktualisierung fehlgeschlagen (Dokument #${doc.id}):`, err);
-    }
-    return `KI-OCR-Prüfung abgeschlossen (${verification.confidenceScore}% Qualität).${archiveNote}`;
   }
 
   if (jobType === 'ai_categorize') {
