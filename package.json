@@ -15,6 +15,7 @@
   "dependencies": {
     "@google/genai": "^3.6.1",
     "@neslinesli93/qpdf-wasm": "^0.3.1",
+    "@noble/post-quantum": "^0.8.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/better-sqlite3": "^9.6.0",
     "@types/mailparser": "^3.9.0",

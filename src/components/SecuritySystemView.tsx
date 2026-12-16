@@ -26,6 +26,7 @@ import type {
   EmailLedgerPurgeResult,
   EmailLedgerStats,
   MariaDbTestResult,
+  OidcProviderTestReport,
   SsoProviderRecord,
   StorageDriver,
   StorageMigrationReport,
@@ -83,6 +84,29 @@ export function SecuritySystemView({
   // SSO state
   const [ssoProviders, setSsoProviders] = useState<SsoProviderRecord[]>([]);
   const [ssoSecretConfigured, setSsoSecretConfigured] = useState(false);
+  const [ssoSupportedAlgorithms, setSsoSupportedAlgorithms] = useState<string[]>([
+    'ML-DSA-65',
+    'ML-DSA-87',
+    'ML-DSA-44',
+    'RS256',
+    'RS384',
+    'RS512',
+    'PS256',
+    'PS384',
+    'PS512',
+    'ES256',
+    'ES384',
+    'ES512',
+    'EdDSA',
+  ]);
+  const [ssoPostQuantumAlgorithms, setSsoPostQuantumAlgorithms] = useState<string[]>([
+    'ML-DSA-65',
+    'ML-DSA-87',
+    'ML-DSA-44',
+  ]);
+  const [testingSsoId, setTestingSsoId] = useState<number | null>(null);
+  const [ssoTestResults, setSsoTestResults] = useState<Record<number, OidcProviderTestReport>>({});
+  const [copiedSsoCallbackId, setCopiedSsoCallbackId] = useState<number | null>(null);
   const [ssoName, setSsoName] = useState('');
   const [ssoType, setSsoType] = useState<'oidc' | 'saml'>('oidc');
   const [ssoIssuer, setSsoIssuer] = useState('');
@@ -366,9 +390,17 @@ export function SecuritySystemView({
       const ssoRes = await apiRequest<{
         providers: SsoProviderRecord[];
         clientSecretConfigured: boolean;
+        supportedAlgorithms?: string[];
+        postQuantumAlgorithms?: string[];
       }>('/api/v1/auth/sso/providers');
       setSsoProviders(ssoRes.providers);
       setSsoSecretConfigured(ssoRes.clientSecretConfigured);
+      if (ssoRes.supportedAlgorithms?.length) {
+        setSsoSupportedAlgorithms(ssoRes.supportedAlgorithms);
+      }
+      if (ssoRes.postQuantumAlgorithms?.length) {
+        setSsoPostQuantumAlgorithms(ssoRes.postQuantumAlgorithms);
+      }
     } catch {
       // ignore initial error
     }
@@ -409,7 +441,50 @@ export function SecuritySystemView({
 
   async function deleteSsoProvider(id: number) {
     await apiRequest(`/api/v1/auth/sso/providers/${id}`, { method: 'DELETE' });
+    setSsoTestResults((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     await loadSecurityData();
+  }
+
+  async function testSsoProvider(id: number) {
+    setError(null);
+    setFeedback(null);
+    setTestingSsoId(id);
+    try {
+      const report = await apiRequest<OidcProviderTestReport>(
+        `/api/v1/auth/sso/providers/${id}/test`,
+        { method: 'POST' }
+      );
+      setSsoTestResults((prev) => ({ ...prev, [id]: report }));
+      setFeedback(
+        report.postQuantumReady
+          ? `OIDC Discovery & JWKS erfolgreich geprüft (${report.latencyMs} ms) — quantensichere Signatur (${report.postQuantumAlgorithms.join(', ')}) aktiv.`
+          : `OIDC Discovery & JWKS erfolgreich geprüft (${report.latencyMs} ms, ${report.jwksKeyCount} Schlüssel gefunden).`
+      );
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'OIDC Discovery oder JWKS-Prüfung ist fehlgeschlagen.'
+      );
+    } finally {
+      setTestingSsoId(null);
+    }
+  }
+
+  async function copySsoCallbackUrl(providerId: number, url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedSsoCallbackId(providerId);
+      setTimeout(() => {
+        setCopiedSsoCallbackId((cur) => (cur === providerId ? null : cur));
+      }, 2000);
+    } catch {
+      // clipboard fallback ignored
+    }
   }
 
   async function saveAiSettings(e: React.FormEvent) {
@@ -1034,25 +1109,54 @@ export function SecuritySystemView({
       {section === 'sso' && canManageSettings && (
         <div className="space-y-6">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-            <div className="flex items-start justify-between gap-4">
+            <div className="flex flex-wrap items-start justify-between gap-4">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                   <Globe className="w-4 h-4 text-teal-700 dark:text-teal-400" />
                   Single Sign-On (OpenID Connect / OAuth2 / SAML)
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Verbinden Sie Authentik, Keycloak, Microsoft Entra ID oder Google Workspace. Das
-                  Client-Secret wird sicher über die Server-Umgebungsvariable{' '}
-                  <code className="font-mono">SSO_CLIENT_SECRET</code> eingebunden.
+                  Verbinden Sie <strong>Pocket ID</strong>, Authentik, Keycloak, Microsoft Entra ID
+                  oder Google Workspace. Unterstützt OIDC Discovery, PKCE (<code className="font-mono">S256</code>)
+                  und kryptografische ID-Token-Prüfung inklusive quantensicherer{' '}
+                  <code className="font-mono">ML-DSA-65</code>- &amp;{' '}
+                  <code className="font-mono">ML-DSA-87</code>-Signaturen (NIST FIPS 204 / RFC 9864).
+                  Das optionale Client-Secret wird über die Server-Umgebungsvariable{' '}
+                  <code className="font-mono">SSO_CLIENT_SECRET</code> eingebunden (bei Pocket ID
+                  Public-Clients mit PKCE nicht zwingend nötig).
                 </p>
               </div>
               <span
                 className={`text-xs font-medium shrink-0 ${
-                  ssoSecretConfigured ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'
+                  ssoSecretConfigured ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
-                {ssoSecretConfigured ? 'Secret konfiguriert' : 'SSO_CLIENT_SECRET ausstehend'}
+                {ssoSecretConfigured
+                  ? 'SSO_CLIENT_SECRET aktiv'
+                  : 'Kein SSO_CLIENT_SECRET (PKCE Public-Client)'}
               </span>
+            </div>
+
+            <div className="rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 p-3.5 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <div>
+                <p className="font-medium text-teal-800 dark:text-teal-300 flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  Quantensichere Signaturalgorithmen (FIPS 204 / Pocket ID)
+                </p>
+                <p className="font-mono text-[11px] text-slate-700 dark:text-slate-300 mt-1">
+                  {ssoPostQuantumAlgorithms.join(' · ')} (JWK kty: AKP)
+                </p>
+              </div>
+              <div>
+                <p className="font-medium text-slate-700 dark:text-slate-300">
+                  Klassische OIDC-Signaturalgorithmen
+                </p>
+                <p className="font-mono text-[11px] text-slate-600 dark:text-slate-400 mt-1">
+                  {ssoSupportedAlgorithms
+                    .filter((alg) => !ssoPostQuantumAlgorithms.includes(alg))
+                    .join(' · ')}
+                </p>
+              </div>
             </div>
 
             {ssoProviders.length === 0 ? (
@@ -1061,36 +1165,147 @@ export function SecuritySystemView({
               </p>
             ) : (
               <div className="divide-y divide-slate-200 dark:divide-slate-800 border-t border-slate-200 dark:border-slate-800">
-                {ssoProviders.map((p) => (
-                  <div key={p.id} className="py-3.5 flex items-center justify-between gap-4">
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                        {p.name}{' '}
-                        <span className="text-xs font-mono text-slate-500">
-                          ({p.provider_type.toUpperCase()})
-                        </span>
-                      </p>
-                      <p className="text-xs text-slate-500 font-mono truncate">
-                        {p.issuer_url} · Client-ID: {p.client_id} · Gruppen-Claim: {p.group_claim}
-                        {p.default_group_id
-                          ? ` · Standardgruppe: ${
-                              groups.find((g) => g.id === p.default_group_id)?.name ||
-                              `#${p.default_group_id}`
-                            }`
-                          : ''}
-                      </p>
+                {ssoProviders.map((p) => {
+                  const baseOrigin =
+                    (systemSettings?.settings?.app_url || '').replace(/\/+$/, '') ||
+                    window.location.origin;
+                  const callbackUrl = `${baseOrigin}/api/v1/auth/sso/${p.id}/callback`;
+                  const report = ssoTestResults[p.id];
+                  const isTesting = testingSsoId === p.id;
+
+                  return (
+                    <div key={p.id} className="py-4 space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-4">
+                        <div className="min-w-0 space-y-1">
+                          <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                            {p.name}{' '}
+                            <span className="text-xs font-mono text-slate-500">
+                              ({p.provider_type.toUpperCase()})
+                            </span>
+                          </p>
+                          <p className="text-xs text-slate-500 font-mono break-all">
+                            {p.issuer_url} · Client-ID: {p.client_id} · Gruppen-Claim: {p.group_claim}
+                            {p.default_group_id
+                              ? ` · Standardgruppe: ${
+                                  groups.find((g) => g.id === p.default_group_id)?.name ||
+                                  `#${p.default_group_id}`
+                                }`
+                              : ''}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                              Callback-URL (Redirect URI):
+                            </span>
+                            <code className="text-[11px] font-mono text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800/80 px-1.5 py-0.5 rounded break-all">
+                              {callbackUrl}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => void copySsoCallbackUrl(p.id, callbackUrl)}
+                              className="text-[11px] text-teal-700 dark:text-teal-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              {copiedSsoCallbackId === p.id ? (
+                                <>
+                                  <Check className="w-3 h-3" />
+                                  Kopiert
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  Kopieren
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        {canManageSettings && (
+                          <div className="flex items-center gap-3 shrink-0">
+                            {p.provider_type === 'oidc' && (
+                              <button
+                                type="button"
+                                disabled={isTesting}
+                                onClick={() => void testSsoProvider(p.id)}
+                                className="px-3 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-800 hover:bg-teal-100 dark:hover:bg-teal-900/50 rounded-lg inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                              >
+                                <RefreshCw className={`w-3.5 h-3.5 ${isTesting ? 'animate-spin' : ''}`} />
+                                {isTesting ? 'Prüfe…' : 'Discovery & ML-DSA testen'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void deleteSsoProvider(p.id)}
+                              className="text-xs text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                            >
+                              Entfernen
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {report && (
+                        <div className="rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 p-3.5 space-y-2.5 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-medium text-slate-900 dark:text-slate-100">
+                              OIDC Discovery &amp; JWKS geprüft ({report.latencyMs} ms ·{' '}
+                              {report.jwksKeyCount} Signaturschlüssel)
+                            </span>
+                            <span
+                              className={`font-medium ${
+                                report.postQuantumReady
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-slate-600 dark:text-slate-400'
+                              }`}
+                            >
+                              {report.postQuantumReady
+                                ? `Quantensicher aktiv: ${report.postQuantumAlgorithms.join(', ')}`
+                                : 'Klassische OIDC-Signaturen aktiv'}
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+                            <p className="font-mono break-all">
+                              <span className="font-sans text-slate-500">Kompatible Algorithmen: </span>
+                              {report.compatibleAlgorithms.length > 0
+                                ? report.compatibleAlgorithms.join(', ')
+                                : 'Keine kompatiblen Algorithmen gemeldet'}
+                            </p>
+                            <p className="font-mono">
+                              <span className="font-sans text-slate-500">PKCE S256: </span>
+                              {report.pkceS256Supported ? 'unterstützt' : 'nicht angegeben'}
+                            </p>
+                          </div>
+
+                          {report.jwksKeys.length > 0 && (
+                            <div className="border-t border-slate-200 dark:border-slate-800 pt-2 space-y-1">
+                              <p className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                                Gefundene JWKS-Schlüssel:
+                              </p>
+                              <div className="flex flex-wrap gap-2">
+                                {report.jwksKeys.map((k, idx) => (
+                                  <span
+                                    key={`${k.kid || 'nokid'}-${idx}`}
+                                    className={`font-mono text-[11px] px-2 py-0.5 rounded border ${
+                                      k.postQuantum
+                                        ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+                                        : k.supported
+                                          ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                                          : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300'
+                                    }`}
+                                  >
+                                    {k.alg || k.kty} ({k.kty}
+                                    {k.kid ? ` · ${k.kid}` : ''})
+                                    {k.postQuantum ? ' · PQC' : ''}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    {canManageSettings && (
-                      <button
-                        type="button"
-                        onClick={() => void deleteSsoProvider(p.id)}
-                        className="text-xs text-red-600 dark:text-red-400 hover:underline cursor-pointer shrink-0"
-                      >
-                        Entfernen
-                      </button>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1113,7 +1328,7 @@ export function SecuritySystemView({
                     required
                     value={ssoName}
                     onChange={(e) => setSsoName(e.target.value)}
-                    placeholder="z.B. Firmen-Keycloak"
+                    placeholder="z.B. Pocket ID oder Firmen-Keycloak"
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
                   />
                 </div>
@@ -1126,7 +1341,7 @@ export function SecuritySystemView({
                     onChange={(e) => setSsoType(e.target.value as 'oidc' | 'saml')}
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
                   >
-                    <option value="oidc">OpenID Connect (OIDC)</option>
+                    <option value="oidc">OpenID Connect (OIDC — inkl. Pocket ID ML-DSA-65/87)</option>
                     <option value="saml">SAML 2.0</option>
                   </select>
                 </div>
@@ -1139,7 +1354,7 @@ export function SecuritySystemView({
                     required
                     value={ssoIssuer}
                     onChange={(e) => setSsoIssuer(e.target.value)}
-                    placeholder="https://auth.beispiel.de/realms/archivium"
+                    placeholder="https://id.beispiel.de oder https://auth.beispiel.de/realms/archivium"
                     className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
                   />
                 </div>

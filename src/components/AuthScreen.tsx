@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Fingerprint, KeyRound, Lock, Globe } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { SetupWizard } from './SetupWizard';
@@ -17,6 +17,7 @@ interface AuthScreenProps {
   initialDbStatus?: DatabasePublicStatus;
   hasPasskeys: boolean;
   ssoProviders: SsoEntry[];
+  initialSsoError?: string | null;
   onAuthenticated: (token: string, user: AuthUser) => void;
 }
 
@@ -42,6 +43,7 @@ export function AuthScreen({
   initialDbStatus,
   hasPasskeys,
   ssoProviders,
+  initialSsoError,
   onAuthenticated,
 }: AuthScreenProps) {
   const [username, setUsername] = useState('');
@@ -50,8 +52,14 @@ export function AuthScreen({
   const [challengeToken, setChallengeToken] = useState<string | null>(null);
   const [totpCode, setTotpCode] = useState('');
   const [ssoNotice, setSsoNotice] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialSsoError ?? null);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (initialSsoError) {
+      setError(initialSsoError);
+    }
+  }, [initialSsoError]);
 
   if (needsSetup) {
     return (
@@ -168,20 +176,28 @@ export function AuthScreen({
   async function handleSsoTrigger(providerId: number) {
     setError(null);
     setSsoNotice(null);
+    setLoading(true);
     try {
       const res = await apiRequest<{
         providerName: string;
         authorizationUrl: string;
         callbackUrl: string;
         secretConfigured: boolean;
+        postQuantumSupported?: boolean;
       }>(`/api/v1/auth/sso/${providerId}/authorize`);
+      const targetUrl = new URL(res.authorizationUrl);
+      if (targetUrl.protocol !== 'https:' && targetUrl.protocol !== 'http:') {
+        throw new Error('Ungültige OIDC-Autorisierungs-URL.');
+      }
       setSsoNotice(
-        `OIDC-Autorisierungs-URL für ${res.providerName} bereit. Callback: ${res.callbackUrl}${
-          res.secretConfigured ? '' : ' (Hinweis: SSO_CLIENT_SECRET noch in Umgebungsvariablen setzen)'
-        }`
+        `Weiterleitung zu ${res.providerName}${
+          res.postQuantumSupported ? ' (Quantensicheres ML-DSA unterstützt)' : ''
+        }…`
       );
+      window.location.assign(targetUrl.toString());
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'SSO-Start fehlgeschlagen.');
+      setLoading(false);
     }
   }
 
@@ -219,7 +235,7 @@ export function AuthScreen({
             <div>
               <dt className="text-slate-500 dark:text-slate-400 text-xs">Authentifizierung</dt>
               <dd className="font-medium text-slate-900 dark:text-slate-100 mt-0.5">
-                Scrypt · 2FA (TOTP) · Passkey · SSO
+                Scrypt · 2FA (TOTP) · Passkey · OIDC (ML-DSA)
               </dd>
             </div>
             <div>

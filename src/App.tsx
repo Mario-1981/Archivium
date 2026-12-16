@@ -85,6 +85,7 @@ export default function App() {
   >([]);
 
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [ssoError, setSsoError] = useState<string | null>(null);
   const [activeNav, setActiveNav] = useState<NavKey>('documents');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [darkMode, setDarkMode] = useState(false);
@@ -247,12 +248,52 @@ export default function App() {
     }
   }, []);
 
-  function handleAuthenticated(token: string, authedUser: AuthUser) {
-    setAuthToken(token);
-    setUser(authedUser);
-    setNeedsSetup(false);
-    void loadWorkspaceData();
-  }
+  const handleAuthenticated = useCallback(
+    (token: string, authedUser: AuthUser) => {
+      setSsoError(null);
+      setAuthToken(token);
+      setUser(authedUser);
+      setNeedsSetup(false);
+      void loadWorkspaceData();
+    },
+    [loadWorkspaceData]
+  );
+
+  // Complete OIDC SSO redirect callback (?sso_code=... or ?sso_error=...)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const ssoCode = params.get('sso_code');
+    const ssoErr = params.get('sso_error');
+    if (!ssoCode && !ssoErr) return;
+
+    window.history.replaceState({}, '', window.location.pathname);
+
+    if (ssoErr) {
+      setSsoError(ssoErr);
+      return;
+    }
+
+    if (ssoCode) {
+      void (async () => {
+        try {
+          const res = await apiRequest<{
+            token: string;
+            user: AuthUser;
+          }>('/api/v1/auth/sso/exchange', {
+            method: 'POST',
+            body: JSON.stringify({ code: ssoCode }),
+          });
+          handleAuthenticated(res.token, res.user);
+        } catch (err: unknown) {
+          setSsoError(
+            err instanceof Error
+              ? err.message
+              : 'SSO-Anmeldung konnte nicht abgeschlossen werden.'
+          );
+        }
+      })();
+    }
+  }, [handleAuthenticated]);
 
   async function handleLogout() {
     try {
@@ -383,6 +424,7 @@ export default function App() {
           initialDbStatus={initialDbStatus}
           hasPasskeys={hasPasskeys}
           ssoProviders={ssoLoginProviders}
+          initialSsoError={ssoError}
           onAuthenticated={handleAuthenticated}
         />
         <div className="fixed top-4 right-4 pt-safe z-40">

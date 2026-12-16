@@ -35,6 +35,17 @@ import {
   tryDecryptPdfWithUserPasswordList,
 } from './server/services/pdfProtection.ts';
 import {
+  discoverOidcProvider,
+  exchangeOidcAuthorizationCode,
+  fetchOidcUserInfo,
+  generatePkcePair,
+  isPostQuantumOidcAlgorithm,
+  POST_QUANTUM_OIDC_ALGORITHMS,
+  SUPPORTED_OIDC_ALGORITHMS,
+  testOidcProviderConnection,
+  verifyOidcIdToken,
+} from './server/services/oidc.ts';
+import {
   deleteDocumentFile,
   deriveMasterKey32,
   generateStorageEncryptionKeyHex,
@@ -1369,8 +1380,62 @@ async function startServer(): Promise<void> {
   });
 
   // =========================================================================
-  // SSO (OIDC / OAuth2) Provider Configuration
+  // SSO (OIDC / OAuth2 — inkl. Post-Quantum ML-DSA-65 & ML-DSA-87 / Pocket ID)
   // =========================================================================
+
+  interface PendingOidcState {
+    providerId: number;
+    nonce: string;
+    codeVerifier: string;
+    redirectUri: string;
+    expiresAt: number;
+  }
+
+  interface PendingSsoHandoff {
+    sessionToken: string;
+    userId: number;
+    providerName: string;
+    signingAlg: string;
+    postQuantum: boolean;
+    expiresAt: number;
+  }
+
+  const pendingOidcStates = new Map<string, PendingOidcState>();
+  const pendingSsoHandoffs = new Map<string, PendingSsoHandoff>();
+
+  function pruneExpiredOidcMaps(): void {
+    const now = Date.now();
+    for (const [k, v] of pendingOidcStates.entries()) {
+      if (v.expiresAt <= now) pendingOidcStates.delete(k);
+    }
+    for (const [k, v] of pendingSsoHandoffs.entries()) {
+      if (v.expiresAt <= now) pendingSsoHandoffs.delete(k);
+    }
+  }
+
+  function resolveEffectiveAppBaseUrl(req: Request, settings: Record<string, string>): string {
+    const effectiveAppUrl = resolveEffectiveAppSetting('APP_URL', settings).value;
+    return (effectiveAppUrl || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+  }
+
+  async function resolveUniqueSsoUsername(dbConn: DbAdapter, rawCandidate: string): Promise<string> {
+    const cleanedBase = rawCandidate
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '.')
+      .replace(/^[._-]+|[._-]+$/g, '')
+      .slice(0, 48);
+    const base = cleanedBase.length >= 3 ? cleanedBase : `sso.${crypto.randomBytes(3).toString('hex')}`;
+    let candidate = base;
+    for (let i = 0; i < 20; i++) {
+      const existing = await dbConn.get<{ id: number }>(
+        'SELECT id FROM users WHERE LOWER(username) = LOWER(?)',
+        [candidate]
+      );
+      if (!existing) return candidate;
+      candidate = `${base.slice(0, 42)}.${i + 2}`;
+    }
+    return `${base.slice(0, 38)}.${crypto.randomBytes(3).toString('hex')}`;
+  }
 
   app.get(
     '/api/v1/auth/sso/providers',
@@ -1381,6 +1446,8 @@ async function startServer(): Promise<void> {
       res.json({
         providers,
         clientSecretConfigured: Boolean(process.env.SSO_CLIENT_SECRET),
+        supportedAlgorithms: SUPPORTED_OIDC_ALGORITHMS,
+        postQuantumAlgorithms: POST_QUANTUM_OIDC_ALGORITHMS,
       });
     }
   );
@@ -1421,7 +1488,7 @@ async function startServer(): Promise<void> {
         [
           d.name.trim(),
           d.providerType,
-          d.issuerUrl.trim(),
+          d.issuerUrl.trim().replace(/\/+$/, ''),
           d.clientId.trim(),
           d.scopes.trim(),
           d.groupClaim.trim(),
@@ -1434,6 +1501,46 @@ async function startServer(): Promise<void> {
         inserted.lastInsertRowid,
       ]);
       res.status(201).json({ provider });
+    }
+  );
+
+  app.post(
+    '/api/v1/auth/sso/providers/:id/test',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (req, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Ungültige Provider-ID.' });
+        return;
+      }
+      const provider = await db.get<{
+        id: number;
+        name: string;
+        provider_type: string;
+        issuer_url: string;
+      }>('SELECT id, name, provider_type, issuer_url FROM sso_providers WHERE id = ?', [id]);
+      if (!provider) {
+        res.status(404).json({ error: 'SSO-Anbieter nicht gefunden.' });
+        return;
+      }
+      if (provider.provider_type !== 'oidc') {
+        res.status(400).json({
+          error: 'Die Discovery- & ML-DSA-Schlüsselprüfung wird für OpenID Connect (OIDC) unterstützt.',
+        });
+        return;
+      }
+      try {
+        const report = await testOidcProviderConnection(provider.issuer_url);
+        res.json(report);
+      } catch (err: unknown) {
+        res.status(502).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'OIDC Discovery oder JWKS-Abruf ist fehlgeschlagen.',
+        });
+      }
     }
   );
 
@@ -1454,13 +1561,14 @@ async function startServer(): Promise<void> {
 
   app.get('/api/v1/auth/sso/:id/authorize', async (req, res) => {
     const id = Number(req.params.id);
-    if (!Number.isInteger(id)) {
+    if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Ungültige SSO-ID.' });
       return;
     }
     const provider = await db.get<{
       id: number;
       name: string;
+      provider_type: string;
       issuer_url: string;
       client_id: string;
       scopes: string;
@@ -1470,28 +1578,331 @@ async function startServer(): Promise<void> {
       res.status(404).json({ error: 'SSO-Anbieter nicht gefunden oder deaktiviert.' });
       return;
     }
+    if (provider.provider_type !== 'oidc') {
+      res.status(400).json({ error: 'Aktuell wird nur der direkte OIDC-Anmeldefluss unterstützt.' });
+      return;
+    }
+
+    let discovery;
+    try {
+      discovery = await discoverOidcProvider(provider.issuer_url);
+    } catch (err: unknown) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `OIDC Discovery für ${provider.name} fehlgeschlagen: ${err.message}`
+            : 'OIDC Discovery fehlgeschlagen.',
+      });
+      return;
+    }
+
+    pruneExpiredOidcMaps();
     const state = crypto.randomBytes(24).toString('base64url');
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    const nonce = crypto.randomBytes(24).toString('base64url');
+    const { codeVerifier, codeChallenge } = generatePkcePair();
+    const expiresAtMs = Date.now() + 10 * 60 * 1000;
+    const expiresAtIso = new Date(expiresAtMs).toISOString();
+
+    const settings = await getSettingMap(db);
+    const appUrl = resolveEffectiveAppBaseUrl(req, settings);
+    const callbackUrl = `${appUrl}/api/v1/auth/sso/${provider.id}/callback`;
+
     await db.run(
       `INSERT INTO auth_challenges (challenge, kind, expires_at) VALUES (?, 'sso_state', ?)`,
-      [state, expiresAt]
+      [state, expiresAtIso]
     );
-    const settings = await getSettingMap(db);
-    const effectiveAppUrl = resolveEffectiveAppSetting('APP_URL', settings).value;
-    const appUrl = (effectiveAppUrl || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
-    const authorizeBase = `${provider.issuer_url.replace(/\/+$/, '')}/protocol/openid-connect/auth`;
-    const params = new URLSearchParams({
-      response_type: 'code',
-      client_id: provider.client_id,
-      scope: provider.scopes,
-      redirect_uri: `${appUrl}/api/v1/auth/sso/${provider.id}/callback`,
-      state,
+    pendingOidcStates.set(state, {
+      providerId: provider.id,
+      nonce,
+      codeVerifier,
+      redirectUri: callbackUrl,
+      expiresAt: expiresAtMs,
     });
+
+    const authUrl = new URL(discovery.authorization_endpoint);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('client_id', provider.client_id);
+    authUrl.searchParams.set('scope', provider.scopes || 'openid profile email');
+    authUrl.searchParams.set('redirect_uri', callbackUrl);
+    authUrl.searchParams.set('state', state);
+    authUrl.searchParams.set('nonce', nonce);
+    authUrl.searchParams.set('code_challenge', codeChallenge);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
+
+    const advertisedAlgorithms = discovery.id_token_signing_alg_values_supported || [];
     res.json({
       providerName: provider.name,
-      authorizationUrl: `${authorizeBase}?${params.toString()}`,
-      callbackUrl: `${appUrl}/api/v1/auth/sso/${provider.id}/callback`,
+      authorizationUrl: authUrl.toString(),
+      callbackUrl,
       secretConfigured: Boolean(process.env.SSO_CLIENT_SECRET),
+      advertisedAlgorithms,
+      postQuantumSupported: advertisedAlgorithms.some((a) => isPostQuantumOidcAlgorithm(a)),
+    });
+  });
+
+  app.get('/api/v1/auth/sso/:id/callback', async (req, res) => {
+    const redirectWithSsoError = (msg: string): void => {
+      res.redirect(`/?sso_error=${encodeURIComponent(msg.slice(0, 260))}`);
+    };
+
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      redirectWithSsoError('Ungültige SSO-Anbieter-ID.');
+      return;
+    }
+
+    const providerErr = typeof req.query.error === 'string' ? req.query.error.trim() : '';
+    if (providerErr) {
+      const desc =
+        typeof req.query.error_description === 'string' ? req.query.error_description.trim() : '';
+      redirectWithSsoError(
+        desc ? `SSO-Anmeldung abgebrochen: ${desc}` : `SSO-Anmeldung abgebrochen (${providerErr}).`
+      );
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+    if (!code || !state) {
+      redirectWithSsoError('Ungültige SSO-Antwort: Autorisierungscode oder State fehlt.');
+      return;
+    }
+
+    pruneExpiredOidcMaps();
+    const pending = pendingOidcStates.get(state);
+    pendingOidcStates.delete(state);
+
+    const challengeRow = await db.get<{ id: number; expires_at: string }>(
+      `SELECT id, expires_at FROM auth_challenges WHERE challenge = ? AND kind = 'sso_state'`,
+      [state]
+    );
+    if (challengeRow) {
+      await db.run('DELETE FROM auth_challenges WHERE id = ?', [challengeRow.id]);
+    }
+
+    if (
+      !pending ||
+      !challengeRow ||
+      pending.providerId !== id ||
+      pending.expiresAt <= Date.now() ||
+      new Date(challengeRow.expires_at).getTime() <= Date.now()
+    ) {
+      redirectWithSsoError('Die SSO-Anmeldesitzung ist abgelaufen oder ungültig. Bitte erneut versuchen.');
+      return;
+    }
+
+    const provider = await db.get<{
+      id: number;
+      name: string;
+      provider_type: string;
+      issuer_url: string;
+      client_id: string;
+      scopes: string;
+      group_claim: string;
+      auto_provision: number;
+      default_group_id: number | null;
+      enabled: number;
+    }>('SELECT * FROM sso_providers WHERE id = ? AND enabled = 1', [id]);
+    if (!provider || provider.provider_type !== 'oidc') {
+      redirectWithSsoError('Der konfigurierte SSO-Anbieter ist nicht verfügbar.');
+      return;
+    }
+
+    try {
+      const discovery = await discoverOidcProvider(provider.issuer_url);
+      const tokenRes = await exchangeOidcAuthorizationCode({
+        tokenEndpoint: discovery.token_endpoint,
+        clientId: provider.client_id,
+        clientSecret: process.env.SSO_CLIENT_SECRET || null,
+        code,
+        redirectUri: pending.redirectUri,
+        codeVerifier: pending.codeVerifier,
+      });
+
+      const verified = await verifyOidcIdToken({
+        idToken: tokenRes.id_token,
+        jwksUri: discovery.jwks_uri,
+        expectedIssuer: discovery.issuer,
+        expectedClientId: provider.client_id,
+        expectedNonce: pending.nonce,
+      });
+
+      const claims: Record<string, unknown> = { ...verified.claims };
+      if (discovery.userinfo_endpoint && tokenRes.access_token) {
+        const userInfo = await fetchOidcUserInfo(discovery.userinfo_endpoint, tokenRes.access_token);
+        if (userInfo && (!userInfo.sub || userInfo.sub === verified.claims.sub)) {
+          for (const [k, v] of Object.entries(userInfo)) {
+            if (k === 'sub' || k === 'iss' || k === 'aud' || k === 'nonce' || k === 'exp') continue;
+            if (claims[k] === undefined && v !== undefined) {
+              claims[k] = v;
+            }
+          }
+        }
+      }
+
+      const sub = String(verified.claims.sub).trim();
+      const rawEmail = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : null;
+      const emailVerified = claims.email_verified === true;
+      const preferredUsername =
+        typeof claims.preferred_username === 'string' ? claims.preferred_username.trim() : '';
+      const displayName =
+        (typeof claims.name === 'string' && claims.name.trim()) ||
+        [claims.given_name, claims.family_name]
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          .join(' ') ||
+        preferredUsername ||
+        rawEmail ||
+        sub;
+
+      // 1. Find existing user bound to (sso_provider_id, sso_subject)
+      let userRow = await db.get<{ id: number; is_active: number }>(
+        'SELECT id, is_active FROM users WHERE sso_provider_id = ? AND sso_subject = ?',
+        [provider.id, sub]
+      );
+
+      // 2. Link existing local user by verified email if not yet linked
+      if (!userRow && rawEmail && emailVerified) {
+        const byEmail = await db.get<{ id: number; is_active: number; sso_provider_id: number | null }>(
+          'SELECT id, is_active, sso_provider_id FROM users WHERE LOWER(email) = LOWER(?)',
+          [rawEmail]
+        );
+        if (byEmail && (byEmail.sso_provider_id === null || byEmail.sso_provider_id === provider.id)) {
+          await db.run(
+            'UPDATE users SET sso_provider_id = ?, sso_subject = ? WHERE id = ?',
+            [provider.id, sub, byEmail.id]
+          );
+          userRow = { id: byEmail.id, is_active: byEmail.is_active };
+        }
+      }
+
+      // 3. Auto-provision new user if enabled on provider
+      if (!userRow) {
+        if (!provider.auto_provision) {
+          redirectWithSsoError(
+            'Kein zugeordnetes Archivium-Konto gefunden und automatische Kontoanlage (Auto-Provisioning) ist deaktiviert.'
+          );
+          return;
+        }
+        const username = await resolveUniqueSsoUsername(
+          db,
+          preferredUsername || (rawEmail ? rawEmail.split('@')[0] : sub)
+        );
+        const randomPasswordHash = hashPassword(crypto.randomBytes(32).toString('hex'));
+        const defaultPerms = JSON.stringify(['documents.read', 'documents.write', 'calendar.read']);
+        const inserted = await db.run(
+          `INSERT INTO users
+            (username, email, display_name, password_hash, permissions_json, is_active, sso_provider_id, sso_subject)
+           VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+          [
+            username,
+            rawEmail,
+            displayName.slice(0, 120),
+            randomPasswordHash,
+            defaultPerms,
+            provider.id,
+            sub,
+          ]
+        );
+        userRow = { id: inserted.lastInsertRowid, is_active: 1 };
+
+        if (provider.default_group_id) {
+          const grp = await db.get<{ id: number }>('SELECT id FROM user_groups WHERE id = ?', [
+            provider.default_group_id,
+          ]);
+          if (grp) {
+            await db
+              .run('INSERT OR IGNORE INTO user_group_members (group_id, user_id) VALUES (?, ?)', [
+                grp.id,
+                userRow.id,
+              ])
+              .catch(() => {});
+          }
+        }
+      }
+
+      if (!userRow.is_active) {
+        redirectWithSsoError('Ihr Archivium-Benutzerkonto ist deaktiviert.');
+        return;
+      }
+
+      // Map matching groups from configured OIDC group_claim (non-destructive)
+      const groupClaimName = (provider.group_claim || 'groups').trim();
+      const rawGroups = groupClaimName ? claims[groupClaimName] : undefined;
+      if (Array.isArray(rawGroups) && rawGroups.length > 0) {
+        const groupNames = rawGroups
+          .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+          .map((g) => g.trim().toLowerCase());
+        if (groupNames.length > 0) {
+          const allGroups = await db.query<{ id: number; name: string }>(
+            'SELECT id, name FROM user_groups'
+          );
+          for (const g of allGroups) {
+            if (groupNames.includes(g.name.trim().toLowerCase())) {
+              await db
+                .run('INSERT OR IGNORE INTO user_group_members (group_id, user_id) VALUES (?, ?)', [
+                  g.id,
+                  userRow.id,
+                ])
+                .catch(() => {});
+            }
+          }
+        }
+      }
+
+      await db.run(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`, [userRow.id]);
+
+      // Issue compact server-side session token (important: ML-DSA-65/87 ID tokens are 4.5-6.5 KB and discarded here)
+      const sessionToken = await createSession(db, userRow.id, false);
+      const handoffCode = crypto.randomBytes(24).toString('base64url');
+      pendingSsoHandoffs.set(handoffCode, {
+        sessionToken,
+        userId: userRow.id,
+        providerName: provider.name,
+        signingAlg: verified.signingAlg,
+        postQuantum: verified.postQuantum,
+        expiresAt: Date.now() + 60 * 1000,
+      });
+
+      res.redirect(`/?sso_code=${encodeURIComponent(handoffCode)}`);
+    } catch (err: unknown) {
+      redirectWithSsoError(
+        err instanceof Error ? err.message : 'OIDC-Anmeldung konnte nicht verifiziert werden.'
+      );
+    }
+  });
+
+  app.post('/api/v1/auth/sso/exchange', async (req, res) => {
+    const schema = z.object({
+      code: z.string().min(16).max(200),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Ungültiger SSO-Übergabecode.' });
+      return;
+    }
+
+    pruneExpiredOidcMaps();
+    const handoff = pendingSsoHandoffs.get(parsed.data.code);
+    pendingSsoHandoffs.delete(parsed.data.code);
+    if (!handoff || handoff.expiresAt <= Date.now()) {
+      res.status(401).json({ error: 'Der SSO-Übergabecode ist abgelaufen oder bereits verwendet worden.' });
+      return;
+    }
+
+    const user = await loadAuthUser(db, handoff.userId);
+    if (!user) {
+      res.status(403).json({ error: 'Benutzerkonto ist nicht aktiv.' });
+      return;
+    }
+
+    res.json({
+      token: handoff.sessionToken,
+      user,
+      sso: {
+        providerName: handoff.providerName,
+        signingAlg: handoff.signingAlg,
+        postQuantum: handoff.postQuantum,
+      },
     });
   });
 

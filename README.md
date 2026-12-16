@@ -42,7 +42,7 @@ KI-Funktionen bleiben standardmäßig inaktiv, bis ein Endpunkt konfiguriert wir
 ### Datenbank, Sicherheit & Benutzerverwaltung
 - **SQLite & MariaDB:** Läuft out-of-the-box mit SQLite (`./data/archivium.db`) oder skalierbar mit MariaDB — inklusive integriertem Konvertierungs- und Migrationswerkzeug zwischen beiden Datenbank-Engines.
 - **Rollen- & Rechteverwaltung (RBAC):** Granulare Berechtigungen, Benutzer- und Gruppenfreigaben auf Dokumentebene.
-- **Moderne Authentifizierung:** Passwort-Login mit sicherer Erst-Einrichtung (First-Run Admin Setup), **2FA (TOTP)**, **Passkeys (WebAuthn)**, **OIDC/SSO** und scoped **API-Keys**.
+- **Moderne Authentifizierung:** Passwort-Login mit sicherer Erst-Einrichtung (First-Run Admin Setup), **2FA (TOTP)**, **Passkeys (WebAuthn)**, **OIDC/SSO** (inkl. **Pocket ID** mit quantensicheren **ML-DSA-65** & **ML-DSA-87** Signaturen nach NIST FIPS 204 / RFC 9864 sowie PKCE `S256`) und scoped **API-Keys**.
 - **Systemvariablen-Übersicht:** Alle per Server-ENV vorgegebenen Parameter werden im Webinterface als schreibgeschützt (`ENV`-Lock) markiert.
 
 ---
@@ -163,7 +163,7 @@ Alle Einstellungen sind in `.env.example` dokumentiert. Variablen, die über die
 | Variable | Standard | Beschreibung |
 | --- | --- | --- |
 | `ADMIN_INITIAL_PASSWORD` | `""` | Optionales initiales Admin-Passwort (sonst Erst-Setup im Browser) |
-| `SSO_CLIENT_SECRET` | `""` | OIDC Client Secret für konfigurierte SSO-Anbieter |
+| `SSO_CLIENT_SECRET` | `""` | Optionales OIDC Client Secret für vertrauliche SSO-Clients (für Pocket ID Public-Clients mit PKCE nicht erforderlich) |
 | `CALDAV_USERNAME` / `CALDAV_PASSWORD` | `""` | Zugangsdaten für externe CalDAV-Synchronisation |
 | `IMAP_PASSWORD` | `""` | Globaler Fallback für automatischen IMAP-E-Mail-Abruf |
 | `EMAIL_LEDGER_RETENTION_DAYS` | `0` | Aufbewahrung des E-Mail-Deduplizierungs-Ledgers (`0` = unbegrenzt, sonst `7`–`36500` Tage) |
@@ -199,7 +199,7 @@ Für eine vollständige Wiederherstellung sichern Sie:
 ## Tech-Stack
 
 - **Frontend:** React 19, TypeScript, Tailwind CSS v4, Vite 8, `vite-plugin-pwa`, Lucide Icons
-- **Backend:** Node.js 22, Express, `tsx`, Zod-Validierung
+- **Backend:** Node.js 22, Express, `tsx`, Zod-Validierung, `@noble/post-quantum` (ML-DSA-65/87 OIDC-Verifikation)
 - **Datenbank:** `better-sqlite3` (SQLite) & `mysql2` (MariaDB)
 - **Dokumente & Ingestion:** `tesseract.js`, `pdf-parse`, `pdf-lib`, `@neslinesli93/qpdf-wasm`, `imapflow`, `mailparser`
 - **Container:** Multi-Stage `node:22-alpine` mit `tini`, Non-Root `node`-User & GHCR-Workflow

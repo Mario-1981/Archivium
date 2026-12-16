@@ -316,6 +316,31 @@ export interface SsoProviderRecord {
   enabled: number;
 }
 
+export interface OidcProviderTestReport {
+  ok: true;
+  issuer: string;
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+  jwksUri: string;
+  userinfoEndpoint: string | null;
+  pkceS256Supported: boolean;
+  advertisedAlgorithms: string[];
+  compatibleAlgorithms: string[];
+  postQuantumAlgorithms: string[];
+  postQuantumReady: boolean;
+  jwksKeyCount: number;
+  jwksKeys: Array<{
+    kid: string | null;
+    kty: string;
+    alg: string | null;
+    use: string | null;
+    postQuantum: boolean;
+    supported: boolean;
+  }>;
+  supportedByArchivium: string[];
+  latencyMs: number;
+}
+
 export interface MariaDbConfig {
   host: string;
   port: number;
