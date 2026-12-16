@@ -111,6 +111,8 @@ export default function App() {
   const [pendingScan, setPendingScan] = useState<{
     file: File;
     suggestedTitle: string | null;
+    pageCount: number;
+    pageBlobs: Blob[];
   } | null>(null);
   const [selectedDocumentId, setSelectedDocumentId] = useState<number | null>(null);
   const [taxonomyModalTab, setTaxonomyModalTab] = useState<TaxonomyKind | null>(null);
@@ -803,6 +805,8 @@ export default function App() {
           aiEnabled={aiEnabled}
           initialFile={pendingScan?.file ?? null}
           initialTitle={pendingScan?.suggestedTitle ?? null}
+          initialPageCount={pendingScan?.pageCount ?? null}
+          initialScanBlobs={pendingScan?.pageBlobs ?? null}
           onClose={() => {
             setUploadOpen(false);
             setPendingScan(null);
@@ -819,9 +823,9 @@ export default function App() {
         <DocumentScannerModal
           aiEnabled={aiEnabled}
           onClose={() => setScannerOpen(false)}
-          onComplete={({ file, suggestedTitle }) => {
+          onComplete={({ file, suggestedTitle, pageCount, pageBlobs }) => {
             setScannerOpen(false);
-            setPendingScan({ file, suggestedTitle });
+            setPendingScan({ file, suggestedTitle, pageCount, pageBlobs });
             setUploadOpen(true);
           }}
         />

@@ -754,6 +754,34 @@ export async function loadImageFileToCanvas(
 }
 
 /**
+ * Rotates a JPEG/image Blob clockwise by 90 degrees and returns a fresh JPEG Blob.
+ */
+export async function rotateImageBlob90(blob: Blob, quality = 0.9): Promise<Blob> {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Seite konnte nicht gedreht werden.'));
+      el.src = url;
+    });
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    const canvas = document.createElement('canvas');
+    canvas.width = natH;
+    canvas.height = natW;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas-Kontext nicht verfügbar.');
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(img, -natW / 2, -natH / 2, natW, natH);
+    return await canvasToJpegBlob(canvas, quality);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/**
  * Bundles one or more cropped JPEG scan pages into a single crisp PDF File for Archivium upload.
  */
 export async function buildScannedPdfFile(

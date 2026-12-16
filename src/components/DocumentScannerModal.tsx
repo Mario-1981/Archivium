@@ -2,9 +2,10 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Crop,
   Image as ImageIcon,
-  Layers,
   Loader2,
   Maximize2,
   Plus,
@@ -25,6 +26,7 @@ import {
   detectDocumentQuad,
   loadImageFileToCanvas,
   orderQuadPoints,
+  rotateImageBlob90,
   warpDocumentPerspective,
   type ScanFilterMode,
   type ScanPoint,
@@ -36,10 +38,13 @@ export interface ScanCompletePayload {
   file: File;
   suggestedTitle: string | null;
   pageCount: number;
+  pageBlobs: Blob[];
 }
 
 interface DocumentScannerModalProps {
   aiEnabled: boolean;
+  initialPages?: Blob[] | null;
+  initialSuggestedTitle?: string | null;
   onClose: () => void;
   onComplete: (result: ScanCompletePayload) => void;
 }
@@ -72,6 +77,8 @@ const FILTER_OPTIONS: Array<{ key: ScanFilterMode; label: string }> = [
 
 export function DocumentScannerModal({
   aiEnabled,
+  initialPages,
+  initialSuggestedTitle,
   onClose,
   onComplete,
 }: DocumentScannerModalProps) {
@@ -91,25 +98,51 @@ export function DocumentScannerModal({
   const [error, setError] = useState<string | null>(null);
   const detectJobRef = useRef(0);
 
-  // Active captured frame
+  // Active captured frame (kept for lossless filter/crop adjustments on the most recent page)
   const sourceCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [capturedImageUrl, setCapturedImageUrl] = useState<string | null>(null);
+  const capturedImageUrlRef = useRef<string | null>(null);
   const [quad, setQuad] = useState<ScanQuad>(DEFAULT_QUAD);
   const [rotation, setRotation] = useState<ScanRotation>(0);
   const [filter, setFilter] = useState<ScanFilterMode>('enhanced');
-  const [suggestedTitle, setSuggestedTitle] = useState<string | null>(null);
+  const [suggestedTitle, setSuggestedTitle] = useState<string | null>(
+    initialSuggestedTitle ?? null
+  );
 
-  // Dragging corner state (last-resort manual crop)
+  // Dragging corner state (manual crop)
   const cropStageRef = useRef<HTMLDivElement | null>(null);
   const [draggingCorner, setDraggingCorner] = useState<number | null>(null);
 
-  // Cropped preview & multi-page stack
+  // Unified multi-page stack
+  const [pages, setPages] = useState<ScannedPageItem[]>(() =>
+    (initialPages ?? []).map((blob, idx) => ({
+      id: `init-${Date.now()}-${idx}`,
+      previewUrl: URL.createObjectURL(blob),
+      blob,
+      filter: 'enhanced',
+      rotation: 0,
+    }))
+  );
+  const pagesRef = useRef<ScannedPageItem[]>(pages);
+  pagesRef.current = pages;
+
+  const [activePageId, setActivePageId] = useState<string | null>(() =>
+    pages.length > 0 ? pages[pages.length - 1].id : null
+  );
+  const [editablePageId, setEditablePageId] = useState<string | null>(null);
+  const editablePageIdRef = useRef<string | null>(null);
+  editablePageIdRef.current = editablePageId;
+
   const [warping, setWarping] = useState(false);
-  const [currentPagePreview, setCurrentPagePreview] = useState<string | null>(null);
-  const [currentPageBlob, setCurrentPageBlob] = useState<Blob | null>(null);
-  const [pages, setPages] = useState<ScannedPageItem[]>([]);
   const [outputFormat, setOutputFormat] = useState<'pdf' | 'jpg'>('pdf');
   const [finishing, setFinishing] = useState(false);
+
+  const activePageIndex = pages.findIndex((p) => p.id === activePageId);
+  const activePage = activePageIndex >= 0 ? pages[activePageIndex] : pages[pages.length - 1] ?? null;
+  const effectiveActiveIndex = activePage ? pages.findIndex((p) => p.id === activePage.id) : -1;
+  const isEditingActivePageSource = Boolean(
+    activePage && editablePageId && activePage.id === editablePageId && sourceCanvasRef.current
+  );
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -162,22 +195,31 @@ export function DocumentScannerModal({
     };
   }, [step, startCamera, stopCamera]);
 
-  // Cleanup object URLs on unmount
+  // Cleanup all object URLs on unmount
   useEffect(() => {
     return () => {
       detectJobRef.current += 1;
-      if (capturedImageUrl) URL.revokeObjectURL(capturedImageUrl);
-      if (currentPagePreview) URL.revokeObjectURL(currentPagePreview);
-      pages.forEach((p) => URL.revokeObjectURL(p.previewUrl));
+      if (capturedImageUrlRef.current) {
+        URL.revokeObjectURL(capturedImageUrlRef.current);
+      }
+      pagesRef.current.forEach((p) => URL.revokeObjectURL(p.previewUrl));
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const setCapturedUrlSafe = useCallback((nextUrl: string | null) => {
+    if (capturedImageUrlRef.current && capturedImageUrlRef.current !== nextUrl) {
+      URL.revokeObjectURL(capturedImageUrlRef.current);
+    }
+    capturedImageUrlRef.current = nextUrl;
+    setCapturedImageUrl(nextUrl);
   }, []);
 
   const renderWarpedPreview = useCallback(
     async (
       targetQuad: ScanQuad,
       nextFilter: ScanFilterMode,
-      nextRotation: ScanRotation
+      nextRotation: ScanRotation,
+      targetPageId?: string | null
     ) => {
       const src = sourceCanvasRef.current;
       if (!src) return;
@@ -189,11 +231,37 @@ export function DocumentScannerModal({
         const warped = warpDocumentPerspective(src, targetQuad, nextFilter, nextRotation, 2000);
         const blob = await canvasToJpegBlob(warped, 0.9);
         const url = URL.createObjectURL(blob);
-        setCurrentPageBlob(blob);
-        setCurrentPagePreview((prev) => {
-          if (prev) URL.revokeObjectURL(prev);
-          return url;
-        });
+
+        const existingId = targetPageId ?? editablePageIdRef.current;
+        if (existingId && pagesRef.current.some((p) => p.id === existingId)) {
+          setPages((prev) =>
+            prev.map((p) => {
+              if (p.id !== existingId) return p;
+              URL.revokeObjectURL(p.previewUrl);
+              return {
+                ...p,
+                previewUrl: url,
+                blob,
+                filter: nextFilter,
+                rotation: nextRotation,
+              };
+            })
+          );
+          setActivePageId(existingId);
+          setEditablePageId(existingId);
+        } else {
+          const newId = `page-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          const newItem: ScannedPageItem = {
+            id: newId,
+            previewUrl: url,
+            blob,
+            filter: nextFilter,
+            rotation: nextRotation,
+          };
+          setPages((prev) => [...prev, newItem]);
+          setActivePageId(newId);
+          setEditablePageId(newId);
+        }
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : 'Zuschnitt fehlgeschlagen.');
       } finally {
@@ -278,18 +346,17 @@ export function DocumentScannerModal({
       setStatusMessage(null);
       setRotation(0);
       setFilter('enhanced');
+      setEditablePageId(null);
+      editablePageIdRef.current = null;
       sourceCanvasRef.current = canvas;
 
       const blob = await canvasToJpegBlob(canvas, 0.92);
       if (jobId !== detectJobRef.current) return;
       const nextUrl = URL.createObjectURL(blob);
-      setCapturedImageUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return nextUrl;
-      });
+      setCapturedUrlSafe(nextUrl);
 
-      // Step 2: Run post-capture automatic detection
-      setDetectStageText('Dokument wird automatisch erkannt…');
+      const pageNumber = pagesRef.current.length + 1;
+      setDetectStageText(`Seite ${pageNumber} wird automatisch erkannt…`);
       setStep('detecting');
       await new Promise((r) => window.setTimeout(r, 40));
       if (jobId !== detectJobRef.current) return;
@@ -301,15 +368,15 @@ export function DocumentScannerModal({
       let finalFilter: ScanFilterMode = 'enhanced';
       let finalDetected = cvResult.detected;
       let detectionNote = cvResult.detected
-        ? 'Dokument automatisch erkannt und zugeschnitten.'
+        ? `Seite ${pageNumber} automatisch erkannt und zugeschnitten.`
         : '';
 
       // Stage 2: Optional Vision-LLM detection / refinement
       if (aiEnabled && useAiAssist) {
         setDetectStageText(
           cvResult.detected
-            ? 'KI verfeinert Zuschnitt & Ausrichtung…'
-            : 'Normale Erkennung unsicher — KI-Erkennung prüft Foto…'
+            ? `KI verfeinert Zuschnitt für Seite ${pageNumber}…`
+            : `Normale Erkennung unsicher — KI prüft Seite ${pageNumber}…`
         );
         const { res, errorMsg } = await requestLlmDetection(canvas);
         if (jobId !== detectJobRef.current) return;
@@ -326,9 +393,9 @@ export function DocumentScannerModal({
             setSuggestedTitle(res.suggestedTitle);
           }
           finalDetected = true;
-          detectionNote = `Automatisch per KI erkannt & zugeschnitten (${res.model}).`;
+          detectionNote = `Seite ${pageNumber} automatisch per KI erkannt & zugeschnitten (${res.model}).`;
         } else if (cvResult.detected) {
-          detectionNote = 'Dokument lokal automatisch erkannt und zugeschnitten.';
+          detectionNote = `Seite ${pageNumber} lokal automatisch erkannt und zugeschnitten.`;
         } else {
           detectionNote = errorMsg
             ? `Weder normale noch KI-Erkennung erfolgreich (${errorMsg}) — bitte Ecken händisch anpassen.`
@@ -347,15 +414,21 @@ export function DocumentScannerModal({
       setStatusMessage(detectionNote);
 
       if (finalDetected) {
-        // Auto-crop directly to review without forcing manual adjustment
         setStep('review');
-        await renderWarpedPreview(finalQuad, finalFilter, finalRotation);
+        await renderWarpedPreview(finalQuad, finalFilter, finalRotation, null);
       } else {
-        // Last resort: manual corner cropping
         setStep('crop');
       }
     },
-    [aiEnabled, renderWarpedPreview, requestLlmDetection, stopCamera, suggestedTitle, useAiAssist]
+    [
+      aiEnabled,
+      renderWarpedPreview,
+      requestLlmDetection,
+      setCapturedUrlSafe,
+      stopCamera,
+      suggestedTitle,
+      useAiAssist,
+    ]
   );
 
   async function handleLiveShutter() {
@@ -373,73 +446,187 @@ export function DocumentScannerModal({
   }
 
   async function handleFileInput(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
+    const fileList = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = '';
-    if (!file) return;
+    if (fileList.length === 0) return;
+
     setError(null);
+
+    if (fileList.length === 1) {
+      try {
+        const canvas = await loadImageFileToCanvas(fileList[0], 2400);
+        await ingestCapturedCanvas(canvas);
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Foto konnte nicht geladen werden.');
+      }
+      return;
+    }
+
+    // Batch import multiple selected photos directly into the multi-page stack
+    stopCamera();
+    const jobId = ++detectJobRef.current;
+    setEditablePageId(null);
+    editablePageIdRef.current = null;
+    sourceCanvasRef.current = null;
+    setCapturedUrlSafe(null);
+    setStep('detecting');
+
+    const addedItems: ScannedPageItem[] = [];
     try {
-      const canvas = await loadImageFileToCanvas(file, 2400);
-      await ingestCapturedCanvas(canvas);
+      for (let i = 0; i < fileList.length; i++) {
+        if (jobId !== detectJobRef.current) return;
+        setDetectStageText(`Seite ${i + 1} von ${fileList.length} wird zugeschnitten…`);
+        const canvas = await loadImageFileToCanvas(fileList[i], 2400);
+        if (jobId !== detectJobRef.current) return;
+        const cvResult = detectDocumentQuad(canvas);
+        const targetQuad = cvResult.detected ? cvResult.quad : FULL_FRAME_QUAD;
+        const warped = warpDocumentPerspective(canvas, targetQuad, 'enhanced', 0, 2000);
+        const blob = await canvasToJpegBlob(warped, 0.9);
+        const url = URL.createObjectURL(blob);
+        addedItems.push({
+          id: `batch-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          previewUrl: url,
+          blob,
+          filter: 'enhanced',
+          rotation: 0,
+        });
+      }
+
+      if (jobId !== detectJobRef.current) {
+        addedItems.forEach((p) => URL.revokeObjectURL(p.previewUrl));
+        return;
+      }
+
+      setPages((prev) => [...prev, ...addedItems]);
+      const lastAdded = addedItems[addedItems.length - 1];
+      if (lastAdded) {
+        setActivePageId(lastAdded.id);
+      }
+      setStatusMessage(
+        `${addedItems.length} Seiten hinzugefügt — Sie können weitere Seiten scannen oder direkt als PDF übernehmen.`
+      );
+      setStep('review');
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Foto konnte nicht geladen werden.');
+      addedItems.forEach((p) => URL.revokeObjectURL(p.previewUrl));
+      setError(err instanceof Error ? err.message : 'Fotos konnten nicht geladen werden.');
+      setStep(pagesRef.current.length > 0 ? 'review' : 'capture');
     }
   }
 
   async function handleConfirmCrop() {
     setStep('review');
-    await renderWarpedPreview(quad, filter, rotation);
+    await renderWarpedPreview(quad, filter, rotation, editablePageIdRef.current);
   }
 
   async function handleFilterChange(nextFilter: ScanFilterMode) {
+    if (!isEditingActivePageSource) return;
     setFilter(nextFilter);
-    await renderWarpedPreview(quad, nextFilter, rotation);
+    await renderWarpedPreview(quad, nextFilter, rotation, editablePageIdRef.current);
   }
 
   async function handleRotateReview() {
-    const nextRot = ((rotation + 90) % 360) as ScanRotation;
-    setRotation(nextRot);
-    await renderWarpedPreview(quad, filter, nextRot);
+    if (!activePage) return;
+    if (isEditingActivePageSource) {
+      const nextRot = ((rotation + 90) % 360) as ScanRotation;
+      setRotation(nextRot);
+      await renderWarpedPreview(quad, filter, nextRot, activePage.id);
+      return;
+    }
+
+    // Rotate an earlier saved page directly from its JPEG blob
+    setWarping(true);
+    setError(null);
+    try {
+      const rotatedBlob = await rotateImageBlob90(activePage.blob, 0.9);
+      const nextUrl = URL.createObjectURL(rotatedBlob);
+      const targetId = activePage.id;
+      setPages((prev) =>
+        prev.map((p) => {
+          if (p.id !== targetId) return p;
+          URL.revokeObjectURL(p.previewUrl);
+          return {
+            ...p,
+            blob: rotatedBlob,
+            previewUrl: nextUrl,
+            rotation: ((p.rotation + 90) % 360) as ScanRotation,
+          };
+        })
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Seite konnte nicht gedreht werden.');
+    } finally {
+      setWarping(false);
+    }
   }
 
   function handleAddAnotherPage() {
-    if (currentPageBlob && currentPagePreview) {
-      const savedUrl = URL.createObjectURL(currentPageBlob);
-      setPages((prev) => [
-        ...prev,
-        {
-          id: `${Date.now()}-${prev.length}`,
-          previewUrl: savedUrl,
-          blob: currentPageBlob,
-          filter,
-          rotation,
-        },
-      ]);
-      setCurrentPageBlob(null);
-      setCurrentPagePreview((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
+    setEditablePageId(null);
+    editablePageIdRef.current = null;
+    sourceCanvasRef.current = null;
+    setCapturedUrlSafe(null);
+    setStatusMessage(null);
+    setError(null);
+    setStep('capture');
+  }
+
+  function handleRemovePage(id: string) {
+    const idx = pagesRef.current.findIndex((p) => p.id === id);
+    if (idx < 0) return;
+
+    const target = pagesRef.current[idx];
+    URL.revokeObjectURL(target.previewUrl);
+    const remaining = pagesRef.current.filter((p) => p.id !== id);
+    setPages(remaining);
+
+    if (editablePageIdRef.current === id) {
+      setEditablePageId(null);
+      editablePageIdRef.current = null;
+      sourceCanvasRef.current = null;
+      setCapturedUrlSafe(null);
     }
+
+    if (remaining.length === 0) {
+      setActivePageId(null);
+      setStatusMessage(null);
+      setStep('capture');
+    } else if (activePage?.id === id) {
+      const nextIdx = Math.min(idx, remaining.length - 1);
+      setActivePageId(remaining[nextIdx].id);
+    }
+  }
+
+  function handleMovePage(id: string, direction: -1 | 1) {
+    setPages((prev) => {
+      const idx = prev.findIndex((p) => p.id === id);
+      const nextIdx = idx + direction;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(idx, 1);
+      copy.splice(nextIdx, 0, moved);
+      return copy;
+    });
+  }
+
+  function handleRetakeActivePage() {
+    if (activePage) {
+      handleRemovePage(activePage.id);
+    }
+    setEditablePageId(null);
+    editablePageIdRef.current = null;
+    sourceCanvasRef.current = null;
+    setCapturedUrlSafe(null);
     setStatusMessage(null);
     setStep('capture');
   }
 
-  function handleRemoveSavedPage(id: string) {
-    setPages((prev) => {
-      const target = prev.find((p) => p.id === id);
-      if (target) URL.revokeObjectURL(target.previewUrl);
-      return prev.filter((p) => p.id !== id);
-    });
-  }
-
   async function handleFinishScan() {
-    const allBlobs: Blob[] = [...pages.map((p) => p.blob)];
-    if (currentPageBlob) allBlobs.push(currentPageBlob);
-    if (allBlobs.length === 0) return;
+    const currentPages = pagesRef.current;
+    if (currentPages.length === 0) return;
 
     setFinishing(true);
     setError(null);
     try {
+      const allBlobs = currentPages.map((p) => p.blob);
       let finalFile: File;
       if (allBlobs.length === 1 && outputFormat === 'jpg') {
         const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
@@ -452,6 +639,7 @@ export function DocumentScannerModal({
         file: finalFile,
         suggestedTitle,
         pageCount: allBlobs.length,
+        pageBlobs: allBlobs,
       });
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Scan konnte nicht finalisiert werden.');
@@ -475,7 +663,7 @@ export function DocumentScannerModal({
     });
   }
 
-  const totalPageCount = pages.length + (currentPageBlob ? 1 : 0);
+  const totalPageCount = pages.length;
 
   return (
     <div
@@ -491,16 +679,20 @@ export function DocumentScannerModal({
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-white truncate">
               {step === 'capture'
-                ? 'Foto aufnehmen'
+                ? totalPageCount > 0
+                  ? `Seite ${totalPageCount + 1} aufnehmen`
+                  : 'Dokument scannen'
                 : step === 'detecting'
                   ? 'Dokument wird erkannt…'
                   : step === 'crop'
-                    ? 'Händisch zuschneiden'
-                    : 'Scan-Vorschau'}
+                    ? `Seite ${editablePageId ? Math.max(1, effectiveActiveIndex + 1) : totalPageCount + 1} zuschneiden`
+                    : totalPageCount > 1
+                      ? `Seite ${effectiveActiveIndex + 1} von ${totalPageCount}`
+                      : 'Scan-Vorschau'}
             </h2>
-            {pages.length > 0 && (
+            {totalPageCount > 0 && (
               <p className="text-[11px] text-teal-400 font-mono tabular-nums">
-                {pages.length} Seite{pages.length === 1 ? '' : 'n'} im Stapel
+                {totalPageCount} Seite{totalPageCount === 1 ? '' : 'n'} im Dokument
               </p>
             )}
           </div>
@@ -553,57 +745,130 @@ export function DocumentScannerModal({
         )}
 
         {step === 'capture' && (
-          <div className="relative w-full h-full flex items-center justify-center">
-            <video
-              ref={videoRef}
-              playsInline
-              muted
-              autoPlay
-              className={`w-full h-full object-contain ${cameraActive ? 'opacity-100' : 'opacity-0'}`}
-            />
+          <div className="relative w-full h-full flex flex-col items-center justify-center">
+            <div className="relative flex-1 min-h-0 w-full flex items-center justify-center">
+              <video
+                ref={videoRef}
+                playsInline
+                muted
+                autoPlay
+                className={`w-full h-full object-contain ${cameraActive ? 'opacity-100' : 'opacity-0'}`}
+              />
 
-            {cameraActive && (
-              <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-lg bg-slate-950/75 backdrop-blur-sm border border-slate-800 text-xs text-slate-200 whitespace-nowrap">
-                Dokument ins Bild halten und Foto aufnehmen
-              </div>
-            )}
+              {cameraActive && (
+                <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-lg bg-slate-950/80 backdrop-blur-sm border border-slate-800 text-xs text-slate-200 whitespace-nowrap max-w-[92%] truncate">
+                  {totalPageCount > 0
+                    ? `Seite ${totalPageCount + 1} ins Bild halten (${totalPageCount} ${totalPageCount === 1 ? 'Seite' : 'Seiten'} erfasst)`
+                    : 'Dokument ins Bild halten und Foto aufnehmen'}
+                </div>
+              )}
 
-            {!cameraActive && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center max-w-sm mx-auto space-y-4">
-                <div className="w-14 h-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center">
-                  <Camera className="w-7 h-7 text-teal-400" />
+              {!cameraActive && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center max-w-sm mx-auto space-y-4">
+                  <div className="w-14 h-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center">
+                    <Camera className="w-7 h-7 text-teal-400" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <h3 className="text-base font-semibold text-white">
+                      {totalPageCount > 0
+                        ? `Seite ${totalPageCount + 1} fotografieren oder wählen`
+                        : 'Dokument fotografieren oder auswählen'}
+                    </h3>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      {cameraError ||
+                        'Live-Kamera wird gestartet… Alternativ können Sie sofort die Systemkamera oder ein oder mehrere Fotos öffnen.'}
+                    </p>
+                  </div>
+                  <div className="flex flex-col w-full gap-2.5 pt-1">
+                    <label className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-sm font-medium flex items-center justify-center gap-2 cursor-pointer transition-colors">
+                      <input
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        onChange={(e) => void handleFileInput(e)}
+                        className="hidden"
+                      />
+                      <Camera className="w-4 h-4" />
+                      <span>
+                        {totalPageCount > 0
+                          ? `Seite ${totalPageCount + 1} mit Systemkamera aufnehmen`
+                          : 'Systemkamera öffnen'}
+                      </span>
+                    </label>
+                    <label className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-sm font-medium flex items-center justify-center gap-2 cursor-pointer transition-colors">
+                      <input
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        onChange={(e) => void handleFileInput(e)}
+                        className="hidden"
+                      />
+                      <ImageIcon className="w-4 h-4" />
+                      <span>Foto(s) aus Mediathek wählen</span>
+                    </label>
+                    {totalPageCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActivePageId(pages[pages.length - 1].id);
+                          setStep('review');
+                        }}
+                        className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-teal-700/70 text-teal-300 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>
+                          Zur Vorschau ({totalPageCount}{' '}
+                          {totalPageCount === 1 ? 'Seite' : 'Seiten'})
+                        </span>
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="space-y-1.5">
-                  <h3 className="text-base font-semibold text-white">
-                    Dokument fotografieren oder auswählen
-                  </h3>
-                  <p className="text-xs text-slate-400 leading-relaxed">
-                    {cameraError ||
-                      'Live-Kamera wird gestartet… Alternativ können Sie sofort die Systemkamera oder ein bestehendes Foto öffnen.'}
-                  </p>
-                </div>
-                <div className="flex flex-col w-full gap-2.5 pt-2">
-                  <label className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-sm font-medium flex items-center justify-center gap-2 cursor-pointer transition-colors">
-                    <input
-                      type="file"
-                      accept="image/*"
-                      capture="environment"
-                      onChange={(e) => void handleFileInput(e)}
-                      className="hidden"
-                    />
-                    <Camera className="w-4 h-4" />
-                    <span>Systemkamera öffnen</span>
-                  </label>
-                  <label className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-sm font-medium flex items-center justify-center gap-2 cursor-pointer transition-colors">
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={(e) => void handleFileInput(e)}
-                      className="hidden"
-                    />
-                    <ImageIcon className="w-4 h-4" />
-                    <span>Foto aus Mediathek wählen</span>
-                  </label>
+              )}
+            </div>
+
+            {/* Already captured pages preview bar inside capture mode */}
+            {totalPageCount > 0 && (
+              <div className="w-full px-3 py-2 bg-slate-950/90 border-t border-slate-800/80 flex items-center gap-2 overflow-x-auto shrink-0">
+                <span className="text-[11px] font-medium text-slate-400 shrink-0 pr-1">
+                  Erfasst:
+                </span>
+                {pages.map((p, idx) => (
+                  <div
+                    key={p.id}
+                    className="relative shrink-0 w-10 h-13 rounded-md overflow-hidden border border-slate-700 bg-slate-900"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActivePageId(p.id);
+                        setStep('review');
+                      }}
+                      className="w-full h-full block cursor-pointer"
+                      title={`Seite ${idx + 1} ansehen`}
+                    >
+                      <img
+                        src={p.previewUrl}
+                        alt={`Seite ${idx + 1}`}
+                        className="w-full h-full object-cover"
+                      />
+                    </button>
+                    <span className="absolute bottom-0.5 left-0.5 px-1 rounded bg-slate-950/85 text-[9px] font-mono text-white pointer-events-none">
+                      {idx + 1}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemovePage(p.id)}
+                      className="absolute top-0.5 right-0.5 p-0.5 rounded bg-slate-950/85 text-slate-300 hover:text-red-400 cursor-pointer"
+                      aria-label={`Seite ${idx + 1} entfernen`}
+                    >
+                      <Trash2 className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+                ))}
+                <div className="shrink-0 w-10 h-13 rounded-md border border-dashed border-teal-500/70 bg-teal-950/30 flex flex-col items-center justify-center text-[10px] font-mono text-teal-300">
+                  <Plus className="w-3 h-3" />
+                  <span>{totalPageCount + 1}</span>
                 </div>
               </div>
             )}
@@ -722,56 +987,133 @@ export function DocumentScannerModal({
         )}
 
         {step === 'review' && (
-          <div className="w-full h-full flex flex-col items-center justify-center p-3 sm:p-5 gap-3">
-            {statusMessage && !warping && (
-              <div className="max-w-xl w-full px-3.5 py-2 rounded-lg bg-slate-900/90 border border-slate-800 text-xs text-slate-200 flex items-center gap-2">
+          <div className="w-full h-full flex flex-col items-center justify-between p-3 sm:p-4 gap-2.5">
+            {statusMessage && !warping ? (
+              <div className="max-w-xl w-full px-3 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 text-xs text-slate-200 flex items-center gap-2 shrink-0">
                 <Check className="w-3.5 h-3.5 text-teal-400 shrink-0" />
                 <span className="truncate">{statusMessage}</span>
               </div>
-            )}
-
-            {warping || !currentPagePreview ? (
-              <div className="flex flex-col items-center gap-3 text-slate-300">
-                <Loader2 className="w-7 h-7 text-teal-400 animate-spin" />
-                <p className="text-xs">Dokument wird zugeschnitten &amp; optimiert…</p>
-              </div>
             ) : (
-              <img
-                src={currentPagePreview}
-                alt="Zugeschnittener Dokument-Scan"
-                className="max-w-full max-h-[55dvh] sm:max-h-[62dvh] object-contain rounded-lg shadow-2xl border border-slate-800 bg-white"
-              />
+              <div className="shrink-0" />
             )}
 
-            {/* Multi-page stack thumbnail strip */}
-            {pages.length > 0 && (
-              <div className="w-full max-w-2xl flex items-center gap-2 overflow-x-auto py-1 px-1">
-                {pages.map((p, idx) => (
-                  <div
-                    key={p.id}
-                    className="relative shrink-0 w-12 h-16 rounded-md overflow-hidden border border-slate-700 bg-slate-900"
-                  >
-                    <img
-                      src={p.previewUrl}
-                      alt={`Seite ${idx + 1}`}
-                      className="w-full h-full object-cover"
-                    />
-                    <span className="absolute bottom-0.5 left-0.5 px-1 rounded bg-slate-950/80 text-[10px] font-mono text-white">
-                      {idx + 1}
+            {/* Main page preview */}
+            <div className="flex-1 min-h-0 w-full flex items-center justify-center relative">
+              {warping || !activePage ? (
+                <div className="flex flex-col items-center gap-3 text-slate-300">
+                  <Loader2 className="w-7 h-7 text-teal-400 animate-spin" />
+                  <p className="text-xs">Dokument wird zugeschnitten &amp; optimiert…</p>
+                </div>
+              ) : (
+                <img
+                  src={activePage.previewUrl}
+                  alt={`Zugeschnittener Dokument-Scan Seite ${effectiveActiveIndex + 1}`}
+                  className="max-w-full max-h-full object-contain rounded-lg shadow-2xl border border-slate-800 bg-white"
+                />
+              )}
+            </div>
+
+            {/* Always-visible Multi-Page Filmstrip with "+ Seite" quick-add tile & reorder controls */}
+            {totalPageCount > 0 && (
+              <div className="w-full max-w-2xl shrink-0 space-y-1.5">
+                {totalPageCount > 1 && activePage && (
+                  <div className="flex items-center justify-between px-1 text-[11px] text-slate-400">
+                    <span className="font-mono tabular-nums">
+                      Seite {effectiveActiveIndex + 1} / {totalPageCount}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveSavedPage(p.id)}
-                      className="absolute top-0.5 right-0.5 p-0.5 rounded bg-slate-950/80 text-slate-300 hover:text-red-400 cursor-pointer"
-                      aria-label={`Seite ${idx + 1} entfernen`}
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={effectiveActiveIndex <= 0}
+                        onClick={() => handleMovePage(activePage.id, -1)}
+                        className="px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-200 disabled:opacity-40 flex items-center gap-0.5 cursor-pointer"
+                        title="Seite nach links verschieben"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                        <span>Vor</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={effectiveActiveIndex >= totalPageCount - 1}
+                        onClick={() => handleMovePage(activePage.id, 1)}
+                        className="px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-200 disabled:opacity-40 flex items-center gap-0.5 cursor-pointer"
+                        title="Seite nach rechts verschieben"
+                      >
+                        <span>Zurück</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemovePage(activePage.id)}
+                        className="px-2 py-1 rounded bg-slate-900 hover:bg-red-950/70 border border-slate-800 hover:border-red-800 text-slate-300 hover:text-red-300 flex items-center gap-1 cursor-pointer"
+                        title="Diese Seite entfernen"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span className="hidden sm:inline">Entfernen</span>
+                      </button>
+                    </div>
                   </div>
-                ))}
-                <div className="shrink-0 w-12 h-16 rounded-md border-2 border-teal-500 bg-slate-900 flex flex-col items-center justify-center text-[10px] font-mono text-teal-300">
-                  <Layers className="w-3.5 h-3.5 mb-0.5" />
-                  <span>{pages.length + 1}</span>
+                )}
+
+                <div className="flex items-center gap-2 overflow-x-auto py-1 px-1">
+                  {pages.map((p, idx) => {
+                    const isSelected = activePage?.id === p.id;
+                    return (
+                      <div
+                        key={p.id}
+                        className={`relative shrink-0 w-12 h-16 rounded-md overflow-hidden border-2 transition-colors bg-slate-900 ${
+                          isSelected
+                            ? 'border-teal-400 shadow-md shadow-teal-950/60'
+                            : 'border-slate-700 hover:border-slate-500'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setActivePageId(p.id)}
+                          className="w-full h-full block cursor-pointer"
+                          aria-label={`Seite ${idx + 1} anzeigen`}
+                        >
+                          <img
+                            src={p.previewUrl}
+                            alt={`Seite ${idx + 1}`}
+                            className="w-full h-full object-cover"
+                          />
+                        </button>
+                        <span
+                          className={`absolute bottom-0.5 left-0.5 px-1 rounded text-[10px] font-mono pointer-events-none ${
+                            isSelected
+                              ? 'bg-teal-600 text-white'
+                              : 'bg-slate-950/85 text-white'
+                          }`}
+                        >
+                          {idx + 1}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRemovePage(p.id);
+                          }}
+                          className="absolute top-0.5 right-0.5 p-0.5 rounded bg-slate-950/85 text-slate-300 hover:text-red-400 cursor-pointer"
+                          aria-label={`Seite ${idx + 1} entfernen`}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+
+                  {/* Dedicated "+ Seite" card right inside the filmstrip */}
+                  <button
+                    type="button"
+                    disabled={warping}
+                    onClick={handleAddAnotherPage}
+                    className="shrink-0 w-14 h-16 rounded-md border-2 border-dashed border-teal-500/80 bg-teal-950/40 hover:bg-teal-900/50 text-teal-300 flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                    title="Weitere Seite mit Kamera hinzufügen"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>+ Seite</span>
+                  </button>
                 </div>
               </div>
             )}
@@ -782,11 +1124,12 @@ export function DocumentScannerModal({
       {/* Bottom Ergonomic Thumb-Zone Controls */}
       <footer className="px-4 py-3 border-t border-slate-800/90 bg-slate-950 shrink-0">
         {step === 'capture' && (
-          <div className="max-w-lg mx-auto flex items-center justify-between gap-4">
+          <div className="max-w-lg mx-auto flex items-center justify-between gap-3">
             <label className="min-h-[44px] min-w-[44px] px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer">
               <input
                 type="file"
                 accept="image/*"
+                multiple
                 onChange={(e) => void handleFileInput(e)}
                 className="hidden"
               />
@@ -798,13 +1141,19 @@ export function DocumentScannerModal({
               <button
                 type="button"
                 onClick={() => void handleLiveShutter()}
-                aria-label="Dokument aufnehmen"
-                className="w-16 h-16 rounded-full border-4 border-white/90 bg-teal-600 hover:bg-teal-500 active:scale-95 transition-transform flex items-center justify-center shadow-lg cursor-pointer"
+                aria-label={
+                  totalPageCount > 0
+                    ? `Seite ${totalPageCount + 1} aufnehmen`
+                    : 'Dokument aufnehmen'
+                }
+                className="w-16 h-16 rounded-full border-4 border-white/90 bg-teal-600 hover:bg-teal-500 active:scale-95 transition-transform flex items-center justify-center shadow-lg cursor-pointer shrink-0"
               >
-                <span className="w-12 h-12 rounded-full border border-white/40" />
+                <span className="w-12 h-12 rounded-full border border-white/40 flex items-center justify-center text-xs font-mono font-bold text-white">
+                  {totalPageCount > 0 ? totalPageCount + 1 : ''}
+                </span>
               </button>
             ) : (
-              <label className="w-16 h-16 rounded-full border-4 border-white/90 bg-teal-600 hover:bg-teal-500 active:scale-95 transition-transform flex items-center justify-center shadow-lg cursor-pointer">
+              <label className="w-16 h-16 rounded-full border-4 border-white/90 bg-teal-600 hover:bg-teal-500 active:scale-95 transition-transform flex items-center justify-center shadow-lg cursor-pointer shrink-0">
                 <input
                   type="file"
                   accept="image/*"
@@ -816,17 +1165,34 @@ export function DocumentScannerModal({
               </label>
             )}
 
-            <label className="min-h-[44px] min-w-[44px] px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="file"
-                accept="image/*"
-                capture="environment"
-                onChange={(e) => void handleFileInput(e)}
-                className="hidden"
-              />
-              <Camera className="w-4 h-4 text-teal-400" />
-              <span className="hidden sm:inline">Kamera-App</span>
-            </label>
+            {totalPageCount > 0 ? (
+              <button
+                type="button"
+                disabled={finishing}
+                onClick={() => void handleFinishScan()}
+                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 disabled:opacity-60 text-xs font-semibold text-white flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                title={`Mit ${totalPageCount} ${totalPageCount === 1 ? 'Seite' : 'Seiten'} abschließen`}
+              >
+                {finishing ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Check className="w-4 h-4" />
+                )}
+                <span>Fertig ({totalPageCount})</span>
+              </button>
+            ) : (
+              <label className="min-h-[44px] min-w-[44px] px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  onChange={(e) => void handleFileInput(e)}
+                  className="hidden"
+                />
+                <Camera className="w-4 h-4 text-teal-400" />
+                <span className="hidden sm:inline">Kamera-App</span>
+              </label>
+            )}
           </div>
         )}
 
@@ -843,19 +1209,23 @@ export function DocumentScannerModal({
             >
               Neu aufnehmen
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                detectJobRef.current += 1;
-                setAiBusy(false);
-                setStatusMessage('Manueller Zuschnitt gewählt — ziehen Sie die 4 Eckpunkte auf das Dokument.');
-                setStep('crop');
-              }}
-              className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sm font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer"
-            >
-              <Crop className="w-4 h-4 text-teal-400" />
-              Händisch zuschneiden
-            </button>
+            {capturedImageUrl && (
+              <button
+                type="button"
+                onClick={() => {
+                  detectJobRef.current += 1;
+                  setAiBusy(false);
+                  setStatusMessage(
+                    'Manueller Zuschnitt gewählt — ziehen Sie die 4 Eckpunkte auf das Dokument.'
+                  );
+                  setStep('crop');
+                }}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sm font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer"
+              >
+                <Crop className="w-4 h-4 text-teal-400" />
+                Händisch zuschneiden
+              </button>
+            )}
           </div>
         )}
 
@@ -942,63 +1312,63 @@ export function DocumentScannerModal({
         )}
 
         {step === 'review' && (
-          <div className="max-w-2xl mx-auto space-y-3">
+          <div className="max-w-2xl mx-auto space-y-2.5">
             {/* Scan filter & rotate strip */}
             <div className="flex items-center justify-between gap-2 overflow-x-auto pb-0.5">
-              <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-lg border border-slate-800">
-                {FILTER_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    disabled={warping}
-                    onClick={() => void handleFilterChange(opt.key)}
-                    className={`min-h-[34px] px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                      filter === opt.key
-                        ? 'bg-teal-600 text-white'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
+              {isEditingActivePageSource ? (
+                <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-lg border border-slate-800">
+                  {FILTER_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      disabled={warping}
+                      onClick={() => void handleFilterChange(opt.key)}
+                      className={`min-h-[34px] px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        filter === opt.key
+                          ? 'bg-teal-600 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <span className="text-xs text-slate-400 whitespace-nowrap">
+                  Seite {effectiveActiveIndex + 1} von {totalPageCount}
+                </span>
+              )}
 
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  disabled={warping}
+                  disabled={warping || !activePage}
                   onClick={() => void handleRotateReview()}
-                  className="min-h-[40px] px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-200 flex items-center gap-1 cursor-pointer"
+                  className="min-h-[40px] px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-200 flex items-center gap-1 cursor-pointer disabled:opacity-50"
                   title="Um 90° drehen"
                 >
                   <RotateCw className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">Drehen</span>
                 </button>
+                {isEditingActivePageSource && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStatusMessage('Ecken bei Bedarf von Hand nachjustieren.');
+                      setStep('crop');
+                    }}
+                    className="min-h-[40px] px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-200 flex items-center gap-1 cursor-pointer"
+                    title="Zuschnitt manuell nachjustieren"
+                  >
+                    <Crop className="w-3.5 h-3.5" />
+                    <span>Zuschnitt</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => {
-                    setStatusMessage('Ecken bei Bedarf von Hand nachjustieren.');
-                    setStep('crop');
-                  }}
-                  className="min-h-[40px] px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-200 flex items-center gap-1 cursor-pointer"
-                  title="Zuschnitt manuell nachjustieren"
-                >
-                  <Crop className="w-3.5 h-3.5" />
-                  <span>Zuschnitt</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setStatusMessage(null);
-                    setCurrentPageBlob(null);
-                    setCurrentPagePreview((prev) => {
-                      if (prev) URL.revokeObjectURL(prev);
-                      return null;
-                    });
-                    setStep('capture');
-                  }}
+                  onClick={handleRetakeActivePage}
                   className="min-h-[40px] px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 flex items-center gap-1 cursor-pointer"
-                  title="Seite neu fotografieren"
+                  title="Diese Seite neu fotografieren"
                 >
                   <Camera className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">Neu</span>
@@ -1006,17 +1376,17 @@ export function DocumentScannerModal({
               </div>
             </div>
 
-            {/* Multi-page + finish row */}
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
+            {/* Primary Multi-page & Finish Row */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={warping || !currentPageBlob}
+                  disabled={warping || totalPageCount === 0}
                   onClick={handleAddAnotherPage}
-                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-teal-950/70 hover:bg-teal-900/70 border border-teal-500/70 text-xs sm:text-sm font-medium text-teal-200 flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50 transition-colors"
                 >
-                  <Plus className="w-4 h-4 text-teal-400" />
-                  Weitere Seite
+                  <Plus className="w-4 h-4 text-teal-400 shrink-0" />
+                  <span>Weitere Seite hinzufügen</span>
                 </button>
 
                 {totalPageCount === 1 && (
@@ -1060,7 +1430,7 @@ export function DocumentScannerModal({
                 )}
                 <span>
                   {totalPageCount > 1
-                    ? `Als PDF übernehmen (${totalPageCount} Seiten)`
+                    ? `Als 1 PDF übernehmen (${totalPageCount} Seiten)`
                     : `Scan übernehmen (${outputFormat.toUpperCase()})`}
                 </span>
               </button>

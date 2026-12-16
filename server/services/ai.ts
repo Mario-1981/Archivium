@@ -1,4 +1,5 @@
 import type { DbAdapter } from '../db/adapter.ts';
+import { extractEmbeddedImagesFromPdf } from './ocr.ts';
 import { resolveAppSecretFromSettings } from './secretVault.ts';
 import { assertSafeExternalUrl } from './security.ts';
 import { resolveEffectiveAppSetting } from './systemVars.ts';
@@ -44,6 +45,7 @@ export interface AiRuntimeStatus {
   autoCategorize: boolean;
   autoCalendarExtract: boolean;
   autoEmbed: boolean;
+  ocrFallbackOnEmpty: boolean;
   contextMaxTokens: number;
   maxOutputTokens: number;
   embeddingMaxTokens: number;
@@ -602,6 +604,7 @@ export async function getAiRuntimeStatus(db: DbAdapter): Promise<AiRuntimeStatus
     autoCategorize: settings.ai_auto_categorize !== 'false',
     autoCalendarExtract: settings.ai_auto_calendar !== 'false',
     autoEmbed: settings.ai_auto_embed !== 'false',
+    ocrFallbackOnEmpty: settings.ai_ocr_fallback !== 'false',
     contextMaxTokens: activeLlmLimits.contextMaxTokens,
     maxOutputTokens: activeLlmLimits.maxOutputTokens,
     embeddingMaxTokens: activeEmbedLimits.embeddingMaxTokens,
@@ -1409,6 +1412,279 @@ Regeln:
             : 'Keine eindeutigen Dokumentkanten vom Vision-LLM erkannt.',
       provider,
       model: llmModel,
+    };
+  });
+}
+
+export interface AiOcrExtractionResult {
+  text: string;
+  provider: ActiveAiProvider;
+  model: string;
+  pagesProcessed: number;
+  method: 'image-vision' | 'pdf-file' | 'pdf-page-images';
+}
+
+function cleanAiTranscribedText(raw: string): string {
+  let cleaned = raw.trim();
+  // Strip accidental markdown code fences if a model wraps plain text
+  const fenceMatch = cleaned.match(/^```(?:text|txt|markdown|md)?\s*([\s\S]*?)```$/i);
+  if (fenceMatch) {
+    cleaned = fenceMatch[1].trim();
+  }
+  if (/^(KEIN_TEXT|NO_TEXT|\[KEIN TEXT\])$/i.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+/**
+ * Fallback OCR extraction via the configured LLM (OpenAI-compatible or Ollama)
+ * when local PDF text extraction & Tesseract OCR produce no usable text.
+ * Supports images directly and PDFs either natively (OpenAI-compatible `file` block)
+ * or via extracted embedded page images (compatible with both OpenAI-compatible & Ollama vision models).
+ */
+export async function extractDocumentTextWithAi(
+  db: DbAdapter,
+  fileBuffer: Buffer,
+  mimeType: string,
+  originalFilename: string
+): Promise<AiOcrExtractionResult> {
+  const normalizedMime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  const isPdf = normalizedMime === 'application/pdf';
+  const isImage =
+    normalizedMime === 'image/jpeg' ||
+    normalizedMime === 'image/jpg' ||
+    normalizedMime === 'image/png' ||
+    normalizedMime === 'image/webp' ||
+    normalizedMime === 'image/gif';
+
+  if (!isPdf && !isImage) {
+    throw new Error(`KI-Textextraktion wird für Dateityp "${mimeType}" nicht unterstützt.`);
+  }
+
+  const maxRawBytes = isPdf ? 10 * 1024 * 1024 : 12 * 1024 * 1024;
+  if (fileBuffer.length > maxRawBytes) {
+    throw new Error(
+      `Datei ist für die KI-Textextraktion zu groß (${Math.round(fileBuffer.length / (1024 * 1024))} MB, max. ${Math.round(maxRawBytes / (1024 * 1024))} MB).`
+    );
+  }
+
+  const systemPrompt =
+    'Du bist eine präzise OCR-Texterkennungs-Engine für ein Dokumentenarchiv. Transkribiere ausschließlich den tatsächlich sichtbaren Text des Dokuments vollständig, wahrheitsgetreu und in sinnvoller Lesereihenfolge. Keine Einleitungen, keine Kommentare, kein Markdown-Wrapper, keine Erfindungen. Falls kein lesbarer Text sichtbar ist, antworte exakt mit KEIN_TEXT.';
+  const userPrompt =
+    'Extrahiere den gesamten lesbaren Text dieses Dokuments (Absender, Empfänger, Datum, Betreff, Fließtext, Tabellenzeilen, Beträge, Fußzeilen) als reinen Text.';
+
+  // Pre-extract embedded raster pages once if it's a PDF (used by Ollama and as fallback if OpenAI-compat rejects `file`)
+  const pdfImages = isPdf ? await extractEmbeddedImagesFromPdf(fileBuffer, 8) : [];
+
+  return runWithProviderFailover(db, 'llm', async ({ provider, settings, limits, llmModel }) => {
+    const outputBudget = Math.min(4096, Math.max(1024, limits.maxOutputTokens));
+
+    if (provider === 'openai-compatible') {
+      const baseUrlRaw = resolveEffectiveAppSetting('OPENAI_API_BASE_URL', settings).value;
+      const apiKey = resolveAppSecretFromSettings('OPENAI_API_KEY', settings).value;
+      if (!baseUrlRaw || !apiKey) {
+        throw new Error('OpenAI-kompatible API ist nicht vollständig konfiguriert.');
+      }
+      const finalUrl = buildOpenAiEndpoint(baseUrlRaw, 'chat/completions');
+
+      const sendOpenAiContent = async (
+        contentBlocks: Array<Record<string, unknown>>
+      ): Promise<{ ok: boolean; status: number; text: string; errorBody: string }> => {
+        const res = await fetch(finalUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          signal: AbortSignal.timeout(65000),
+          body: JSON.stringify({
+            model: llmModel,
+            max_tokens: outputBudget,
+            temperature: 0.0,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: contentBlocks },
+            ],
+          }),
+        });
+        if (!res.ok) {
+          const errorBody = await res.text().catch(() => '');
+          return { ok: false, status: res.status, text: '', errorBody };
+        }
+        const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+        return {
+          ok: true,
+          status: res.status,
+          text: cleanAiTranscribedText(data.choices?.[0]?.message?.content || ''),
+          errorBody: '',
+        };
+      };
+
+      if (isImage) {
+        const safeMime = normalizedMime === 'image/jpg' ? 'image/jpeg' : normalizedMime;
+        const dataUrl = `data:${safeMime};base64,${fileBuffer.toString('base64')}`;
+        const result = await sendOpenAiContent([
+          { type: 'text', text: userPrompt },
+          { type: 'image_url', image_url: { url: dataUrl, detail: 'high' } },
+        ]);
+        if (!result.ok) {
+          if (result.status === 400 || result.status === 422) {
+            throw new Error(
+              `Das konfigurierte Modell (${llmModel}) unterstützt möglicherweise keine Bilderkennung (Vision): ${result.errorBody.slice(0, 160)}`
+            );
+          }
+          throw new Error(`KI-API Fehler (${result.status}): ${result.errorBody.slice(0, 180)}`);
+        }
+        return {
+          text: result.text,
+          provider,
+          model: llmModel,
+          pagesProcessed: 1,
+          method: 'image-vision',
+        };
+      }
+
+      // PDF on OpenAI-compatible: try native `file` content block first (supports all PDF types incl. vector/JBIG2/CCITT)
+      const safeFilename = (originalFilename || 'dokument.pdf').replace(/[^\w.\-]/g, '_');
+      const pdfDataUrl = `data:application/pdf;base64,${fileBuffer.toString('base64')}`;
+      const pdfResult = await sendOpenAiContent([
+        { type: 'text', text: userPrompt },
+        {
+          type: 'file',
+          file: {
+            filename: safeFilename.toLowerCase().endsWith('.pdf') ? safeFilename : `${safeFilename}.pdf`,
+            file_data: pdfDataUrl,
+          },
+        },
+      ]);
+
+      if (pdfResult.ok) {
+        return {
+          text: pdfResult.text,
+          provider,
+          model: llmModel,
+          pagesProcessed: Math.max(1, pdfImages.length || 1),
+          method: 'pdf-file',
+        };
+      }
+
+      // If endpoint rejected `type: "file"` (400/422), retry using extracted raster page images (`image_url`)
+      if ((pdfResult.status === 400 || pdfResult.status === 422) && pdfImages.length > 0) {
+        const pageTexts: string[] = [];
+        for (const pageImg of pdfImages) {
+          const dataUrl = `data:${pageImg.mimeType};base64,${pageImg.buffer.toString('base64')}`;
+          const pageRes = await sendOpenAiContent([
+            {
+              type: 'text',
+              text: `${userPrompt} (Seite ${pageImg.pageNumber})`,
+            },
+            { type: 'image_url', image_url: { url: dataUrl, detail: 'high' } },
+          ]);
+          if (!pageRes.ok) {
+            throw new Error(
+              `Das konfigurierte Modell (${llmModel}) unterstützt weder PDF- noch Bilderkennung (HTTP ${pageRes.status}): ${pageRes.errorBody.slice(0, 160)}`
+            );
+          }
+          if (pageRes.text) {
+            pageTexts.push(pageRes.text);
+          }
+        }
+        return {
+          text: pageTexts.join('\n\n'),
+          provider,
+          model: llmModel,
+          pagesProcessed: pdfImages.length,
+          method: 'pdf-page-images',
+        };
+      }
+
+      if (pdfResult.status === 400 || pdfResult.status === 422) {
+        throw new Error(
+          `Das konfigurierte Modell (${llmModel}) unterstützt keine direkte PDF-Verarbeitung: ${pdfResult.errorBody.slice(0, 160)}`
+        );
+      }
+      throw new Error(`KI-API Fehler (${pdfResult.status}): ${pdfResult.errorBody.slice(0, 180)}`);
+    }
+
+    // Ollama Vision provider
+    const baseUrlRaw = resolveEffectiveAppSetting('OLLAMA_API_BASE_URL', settings).value;
+    if (!baseUrlRaw) {
+      throw new Error('Ollama API ist nicht konfiguriert.');
+    }
+    const finalUrl = buildOllamaEndpoint(baseUrlRaw, 'api/chat');
+
+    const sendOllamaImage = async (imgBase64: string, promptText: string): Promise<string> => {
+      const res = await fetch(finalUrl, {
+        method: 'POST',
+        headers: buildOllamaHeaders(settings),
+        signal: AbortSignal.timeout(90000),
+        body: JSON.stringify({
+          model: llmModel,
+          stream: false,
+          options: {
+            num_ctx: limits.contextMaxTokens,
+            num_predict: outputBudget,
+            temperature: 0.0,
+          },
+          messages: [
+            { role: 'system', content: systemPrompt },
+            {
+              role: 'user',
+              content: promptText,
+              images: [imgBase64],
+            },
+          ],
+        }),
+      });
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        if (res.status === 400 || res.status === 422) {
+          throw new Error(
+            `Das konfigurierte Ollama-Modell (${llmModel}) unterstützt keine Bilderkennung (Vision).`
+          );
+        }
+        throw new Error(`Ollama API Fehler (${res.status}): ${body.slice(0, 180)}`);
+      }
+      const data = (await res.json()) as { message?: { content?: string }; response?: string };
+      return cleanAiTranscribedText(data.message?.content || data.response || '');
+    };
+
+    if (isImage) {
+      const text = await sendOllamaImage(fileBuffer.toString('base64'), userPrompt);
+      return {
+        text,
+        provider,
+        model: llmModel,
+        pagesProcessed: 1,
+        method: 'image-vision',
+      };
+    }
+
+    // PDF on Ollama: OCR extracted page images sequentially (max 6 pages to keep local inference responsive)
+    const ollamaPages = pdfImages.slice(0, 6);
+    if (ollamaPages.length === 0) {
+      throw new Error(
+        'PDF enthält keine direkt extrahierbaren Rasterbilder für Ollama Vision (für native PDF-Erkennung wird ein OpenAI-kompatibles Modell mit PDF-Support benötigt).'
+      );
+    }
+
+    const pageTexts: string[] = [];
+    for (const pageImg of ollamaPages) {
+      const text = await sendOllamaImage(
+        pageImg.buffer.toString('base64'),
+        `${userPrompt} (Seite ${pageImg.pageNumber})`
+      );
+      if (text) {
+        pageTexts.push(text);
+      }
+    }
+    return {
+      text: pageTexts.join('\n\n'),
+      provider,
+      model: llmModel,
+      pagesProcessed: ollamaPages.length,
+      method: 'pdf-page-images',
     };
   });
 }

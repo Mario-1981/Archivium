@@ -64,6 +64,7 @@ interface DocumentDetailModalProps {
 
 const JOB_LABELS: Record<string, string> = {
   ocr_extract: 'OCR-Texterkennung',
+  ai_ocr_extract: 'KI-Textextraktion (Fallback)',
   ai_ocr_verify: 'KI-OCR-Prüfung',
   ai_categorize: 'KI-Kategorisierung',
   ai_embed: 'Vektor-Embedding',
@@ -1534,6 +1535,25 @@ export function DocumentDetailModal({
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  {effectiveCanWrite &&
+                    aiEnabled &&
+                    doc.stored_filename &&
+                    !isPasswordLocked &&
+                    (doc.mime_type === 'application/pdf' || doc.mime_type.startsWith('image/')) && (
+                      <button
+                        type="button"
+                        onClick={() => void handleTriggerJobs(['ai_ocr_extract'])}
+                        className={`px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
+                          doc.ocr_status === 'needs_review' || !doc.ocr_raw_text.trim()
+                            ? 'text-white bg-teal-700 hover:bg-teal-800'
+                            : 'text-teal-700 dark:text-teal-300 border border-teal-300 dark:border-teal-800 hover:bg-teal-50 dark:hover:bg-teal-950/50'
+                        }`}
+                        title="Sendet das Bild oder PDF an das konfigurierte KI-Modell zur Texterkennung"
+                      >
+                        <Cpu className="w-3.5 h-3.5" />
+                        Text per KI extrahieren
+                      </button>
+                    )}
                   {effectiveCanWrite && (
                     <button
                       type="button"

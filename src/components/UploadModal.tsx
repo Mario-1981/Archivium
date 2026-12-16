@@ -15,6 +15,8 @@ interface UploadModalProps {
   aiEnabled: boolean;
   initialFile?: File | null;
   initialTitle?: string | null;
+  initialPageCount?: number | null;
+  initialScanBlobs?: Blob[] | null;
   onClose: () => void;
   onUploaded: () => void;
   onTaxonomyChanged: () => void;
@@ -30,6 +32,8 @@ export function UploadModal({
   aiEnabled,
   initialFile = null,
   initialTitle = null,
+  initialPageCount = null,
+  initialScanBlobs = null,
   onClose,
   onUploaded,
   onTaxonomyChanged,
@@ -38,7 +42,9 @@ export function UploadModal({
   const [file, setFile] = useState<File | null>(initialFile);
   const [title, setTitle] = useState(initialTitle || '');
   const [scannerOpen, setScannerOpen] = useState(false);
-  const [scanPageCount, setScanPageCount] = useState<number | null>(null);
+  const [scannerAppendMode, setScannerAppendMode] = useState(false);
+  const [scanPageCount, setScanPageCount] = useState<number | null>(initialPageCount);
+  const [scanBlobs, setScanBlobs] = useState<Blob[]>(initialScanBlobs ?? []);
   const [textContent, setTextContent] = useState('');
   const [ownerId, setOwnerId] = useState<number>(currentUserId);
   const [runAi, setRunAi] = useState(aiEnabled);
@@ -225,7 +231,11 @@ export function UploadModal({
                 <input
                   type="file"
                   accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,application/pdf,image/*"
-                  onChange={(e) => setFile(e.target.files?.[0] || null)}
+                  onChange={(e) => {
+                    setFile(e.target.files?.[0] || null);
+                    setScanPageCount(null);
+                    setScanBlobs([]);
+                  }}
                   className="hidden"
                 />
                 <FileUp className="w-6 h-6 text-slate-400 mx-auto mb-2" />
@@ -243,22 +253,52 @@ export function UploadModal({
                 )}
               </label>
 
-              {/* Full Photo Document Scanner with Auto-Edge Crop & Optional Vision-LLM */}
-              <button
-                type="button"
-                onClick={() => setScannerOpen(true)}
-                className="w-full min-h-[44px] px-4 py-2.5 rounded-lg border border-teal-300 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/40 hover:bg-teal-100/80 dark:hover:bg-teal-900/50 text-xs font-medium text-teal-800 dark:text-teal-200 flex items-center justify-center gap-2 transition-colors cursor-pointer"
-              >
-                <ScanLine className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
-                <span>
-                  Foto-Scanner öffnen (Auto-Erkennung &amp; Zuschnitt{aiEnabled ? ' + KI' : ''})
-                </span>
-              </button>
-              {scanPageCount !== null && file && (
-                <p className="text-xs text-teal-700 dark:text-teal-400">
-                  Zugeschnittener Scan übernommen ({scanPageCount}{' '}
-                  {scanPageCount === 1 ? 'Seite' : 'Seiten'}).
-                </p>
+              {/* Full Photo Document Scanner with Auto-Edge Crop, Multi-Page PDF & Optional Vision-LLM */}
+              {scanBlobs.length > 0 && file ? (
+                <div className="p-3 rounded-lg border border-teal-300 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/40 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 text-xs text-teal-800 dark:text-teal-200">
+                    <span className="font-medium flex items-center gap-1.5">
+                      <ScanLine className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
+                      Kamera-Scan übernommen ({scanPageCount ?? scanBlobs.length}{' '}
+                      {(scanPageCount ?? scanBlobs.length) === 1 ? 'Seite' : 'Seiten'})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setScannerAppendMode(false);
+                        setScannerOpen(true);
+                      }}
+                      className="text-[11px] underline text-teal-700 dark:text-teal-300 hover:text-teal-900 dark:hover:text-white cursor-pointer"
+                    >
+                      Neu scannen
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setScannerAppendMode(true);
+                      setScannerOpen(true);
+                    }}
+                    className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4 shrink-0" />
+                    <span>Weitere Seite hinzufügen (als 1 PDF ablegen)</span>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setScannerAppendMode(false);
+                    setScannerOpen(true);
+                  }}
+                  className="w-full min-h-[44px] px-4 py-2.5 rounded-lg border border-teal-300 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/40 hover:bg-teal-100/80 dark:hover:bg-teal-900/50 text-xs font-medium text-teal-800 dark:text-teal-200 flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <ScanLine className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
+                  <span>
+                    Foto-Scanner öffnen (ein- &amp; mehrseitig{aiEnabled ? ' + KI' : ''})
+                  </span>
+                </button>
               )}
 
               {isPdfSelected && (
@@ -572,10 +612,13 @@ export function UploadModal({
       {scannerOpen && (
         <DocumentScannerModal
           aiEnabled={aiEnabled}
+          initialPages={scannerAppendMode ? scanBlobs : null}
+          initialSuggestedTitle={scannerAppendMode ? title.trim() || null : null}
           onClose={() => setScannerOpen(false)}
-          onComplete={({ file: scannedFile, suggestedTitle, pageCount }) => {
+          onComplete={({ file: scannedFile, suggestedTitle, pageCount, pageBlobs }) => {
             setFile(scannedFile);
             setScanPageCount(pageCount);
+            setScanBlobs(pageBlobs);
             if (suggestedTitle && !title.trim()) {
               setTitle(suggestedTitle);
             }

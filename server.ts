@@ -3165,7 +3165,7 @@ async function startServer(): Promise<void> {
     const schema = z.object({
       jobs: z
         .array(
-          z.enum(['ocr_extract', 'ai_categorize', 'ai_embed', 'ai_calendar_extract'])
+          z.enum(['ocr_extract', 'ai_ocr_extract', 'ai_categorize', 'ai_embed', 'ai_calendar_extract'])
         )
         .min(1),
     });
@@ -5622,6 +5622,7 @@ async function startServer(): Promise<void> {
           autoCategorize: ai.autoCategorize,
           autoCalendarExtract: ai.autoCalendarExtract,
           autoEmbed: ai.autoEmbed,
+          ocrFallbackOnEmpty: ai.ocrFallbackOnEmpty,
         },
       });
       return;
@@ -5646,6 +5647,7 @@ async function startServer(): Promise<void> {
         ai_auto_categorize: settings.ai_auto_categorize !== 'false',
         ai_auto_calendar: settings.ai_auto_calendar !== 'false',
         ai_auto_embed: settings.ai_auto_embed !== 'false',
+        ai_ocr_fallback: settings.ai_ocr_fallback !== 'false',
         ai_prefer_provider:
           settings.ai_prefer_provider === 'ollama' ||
           settings.ai_prefer_provider === 'openai-compatible'
@@ -6157,6 +6159,7 @@ async function startServer(): Promise<void> {
         ai_auto_categorize: z.boolean().optional(),
         ai_auto_calendar: z.boolean().optional(),
         ai_auto_embed: z.boolean().optional(),
+        ai_ocr_fallback: z.boolean().optional(),
         ai_prefer_provider: z.enum(['auto', 'openai-compatible', 'ollama']).optional(),
         ai_prefer_llm_provider: z.enum(['auto', 'openai-compatible', 'ollama']).optional(),
         ai_prefer_embedding_provider: z.enum(['auto', 'openai-compatible', 'ollama']).optional(),

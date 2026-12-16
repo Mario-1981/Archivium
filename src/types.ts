@@ -590,6 +590,7 @@ export interface SystemSettingsPayload {
     autoCategorize: boolean;
     autoCalendarExtract: boolean;
     autoEmbed: boolean;
+    ocrFallbackOnEmpty?: boolean;
     contextMaxTokens?: number;
     maxOutputTokens?: number;
     embeddingMaxTokens?: number;
@@ -602,6 +603,7 @@ export interface SystemSettingsPayload {
     ai_auto_categorize: boolean;
     ai_auto_calendar: boolean;
     ai_auto_embed: boolean;
+    ai_ocr_fallback?: boolean;
     ai_prefer_provider: 'auto' | 'openai-compatible' | 'ollama';
     ai_prefer_llm_provider?: 'auto' | 'openai-compatible' | 'ollama';
     ai_prefer_embedding_provider?: 'auto' | 'openai-compatible' | 'ollama';

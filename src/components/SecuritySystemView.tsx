@@ -128,6 +128,9 @@ export function SecuritySystemView({
     systemSettings?.settings?.ai_auto_calendar ?? true
   );
   const [autoEmbed, setAutoEmbed] = useState(systemSettings?.settings?.ai_auto_embed ?? true);
+  const [ocrFallbackOnEmpty, setOcrFallbackOnEmpty] = useState(
+    systemSettings?.settings?.ai_ocr_fallback ?? true
+  );
   const [preferLlmProvider, setPreferLlmProvider] = useState<
     'auto' | 'openai-compatible' | 'ollama'
   >(
@@ -287,6 +290,7 @@ export function SecuritySystemView({
       setAutoCategorize(systemSettings.settings.ai_auto_categorize);
       setAutoCalendar(systemSettings.settings.ai_auto_calendar);
       setAutoEmbed(systemSettings.settings.ai_auto_embed);
+      setOcrFallbackOnEmpty(systemSettings.settings.ai_ocr_fallback ?? true);
       setPreferLlmProvider(
         systemSettings.settings.ai_prefer_llm_provider ??
           systemSettings.settings.ai_prefer_provider ??
@@ -563,6 +567,7 @@ export function SecuritySystemView({
         ai_auto_categorize: autoCategorize,
         ai_auto_calendar: autoCalendar,
         ai_auto_embed: autoEmbed,
+        ai_ocr_fallback: ocrFallbackOnEmpty,
         ai_prefer_provider: preferLlmProvider,
       };
       if (!envLocks.AI_PREFER_LLM_PROVIDER) payload.ai_prefer_llm_provider = preferLlmProvider;
@@ -1821,6 +1826,11 @@ export function SecuritySystemView({
                     [autoCategorize, setAutoCategorize, 'Automatisierte Kategorisierung (Typ, Absender, Schlagwörter)'],
                     [autoEmbed, setAutoEmbed, 'Automatische Vektor-Embeddings für KI-Suche berechnen'],
                     [autoCalendar, setAutoCalendar, 'Termine & Fristen automatisch in den Kalender vorschlagen'],
+                    [
+                      ocrFallbackOnEmpty,
+                      setOcrFallbackOnEmpty,
+                      'KI-Textextraktion als Fallback, wenn lokale OCR kein Ergebnis liefert (Bild/PDF)',
+                    ],
                   ] as const
                 ).map(([checked, setter, label]) => (
                   <label key={label} className="flex items-center gap-3 cursor-pointer">

@@ -4,6 +4,7 @@ import { generateSearchableArchivePdf } from './archivePdf.ts';
 import {
   categorizeDocumentWithAi,
   extractCalendarEventsWithAi,
+  extractDocumentTextWithAi,
   generateEmbeddingWithAi,
   getAiRuntimeStatus,
   getSettingMap,
@@ -16,6 +17,7 @@ import { getScopedTaxonomyForUser } from './taxonomy.ts';
 
 export type JobType =
   | 'ocr_extract'
+  | 'ai_ocr_extract'
   | 'ai_categorize'
   | 'ai_embed'
   | 'ai_calendar_extract';
@@ -219,11 +221,58 @@ async function executeSingleJob(
     const settings = await getSettingMap(db);
     const ocrLang = resolveEffectiveAppSetting('OCR_LANGUAGE', settings).value;
     const ocrOut = await extractDocumentTextFromBuffer(fileBuffer, doc.mime_type, ocrLang);
+
+    let finalText = ocrOut.text.trim();
+    let finalEngine = ocrOut.engine;
+    let finalConfidence = ocrOut.confidence;
+    let verificationNote = '';
+
+    // Automatic AI fallback ONLY when local OCR found no usable text (< 15 chars)
+    const supportsAiVision =
+      doc.mime_type === 'application/pdf' || doc.mime_type.startsWith('image/');
+    if (
+      finalText.length < 15 &&
+      supportsAiVision &&
+      aiStatus.enabled &&
+      aiStatus.ocrFallbackOnEmpty
+    ) {
+      try {
+        const aiOcr = await extractDocumentTextWithAi(
+          db,
+          fileBuffer,
+          doc.mime_type,
+          doc.original_filename
+        );
+        if (aiOcr.text.trim().length >= 5) {
+          finalText = aiOcr.text.trim();
+          finalEngine = `ai-ocr-fallback:${aiOcr.model}`;
+          finalConfidence = 88;
+          verificationNote = `Lokale OCR ohne Ergebnis — Text automatisch per KI-Fallback (${aiOcr.model}) aus ${doc.mime_type === 'application/pdf' ? 'PDF' : 'Bild'} extrahiert.`;
+        } else {
+          verificationNote = `Lokale OCR und KI-Fallback (${aiOcr.model}) konnten keinen lesbaren Text erkennen.`;
+        }
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : 'Unbekannter KI-Fehler';
+        verificationNote = `Lokale OCR ohne Ergebnis · KI-Fallback nicht möglich: ${errMsg.slice(0, 220)}`;
+      }
+    }
+
     await db.run(
       `UPDATE documents
-       SET ocr_raw_text = ?, ocr_status = ?, ocr_confidence = ?, updated_at = datetime('now')
+       SET ocr_raw_text = ?,
+           ocr_status = ?,
+           ocr_confidence = ?,
+           ocr_verification_notes = CASE WHEN ? <> '' THEN ? ELSE ocr_verification_notes END,
+           updated_at = datetime('now')
        WHERE id = ?`,
-      [ocrOut.text, ocrOut.text ? 'extracted' : 'needs_review', ocrOut.confidence, doc.id]
+      [
+        finalText,
+        finalText ? 'extracted' : 'needs_review',
+        finalConfidence,
+        verificationNote,
+        verificationNote,
+        doc.id,
+      ]
     );
     let archiveNote = '';
     try {
@@ -232,7 +281,68 @@ async function executeSingleJob(
     } catch (err) {
       console.warn(`Archiv-PDF-Erzeugung fehlgeschlagen (Dokument #${doc.id}):`, err);
     }
-    return `OCR (${ocrOut.engine}): ${ocrOut.text.length} Zeichen erkannt (${ocrOut.confidence}% Konfidenz).${archiveNote}`;
+    return `OCR (${finalEngine}): ${finalText.length} Zeichen erkannt (${finalConfidence}% Konfidenz).${archiveNote}`;
+  }
+
+  if (jobType === 'ai_ocr_extract') {
+    if (!aiStatus.enabled) {
+      throw new Error('KI ist derzeit deaktiviert oder nicht konfiguriert.');
+    }
+    if (!doc.stored_filename) {
+      throw new Error('Keine Originaldatei (Bild/PDF) für KI-Texterkennung vorhanden.');
+    }
+    const fileBuffer = await readDocumentFile('uploads', doc.stored_filename);
+    if (!fileBuffer) {
+      throw new Error('Originaldatei nicht im Speicher gefunden.');
+    }
+    if (
+      isPdfBuffer(fileBuffer, doc.mime_type, doc.original_filename) &&
+      (await inspectPdfProtection(fileBuffer)) === 'password_required'
+    ) {
+      throw new Error('PDF ist passwortgeschützt — bitte zuerst in den Dokumentdetails entsperren.');
+    }
+
+    const aiOcr = await extractDocumentTextWithAi(
+      db,
+      fileBuffer,
+      doc.mime_type,
+      doc.original_filename
+    );
+    const extracted = aiOcr.text.trim();
+    if (!extracted) {
+      const emptyNote = `KI-Textextraktion (${aiOcr.model}) konnte keinen lesbaren Text erkennen.`;
+      await db.run(
+        `UPDATE documents
+         SET ocr_status = CASE WHEN TRIM(ocr_raw_text) = '' AND TRIM(ocr_verified_text) = '' THEN 'needs_review' ELSE ocr_status END,
+             ocr_verification_notes = ?,
+             updated_at = datetime('now')
+         WHERE id = ?`,
+        [emptyNote, doc.id]
+      );
+      return emptyNote;
+    }
+
+    const note = `Text manuell per KI (${aiOcr.model}) aus ${doc.mime_type === 'application/pdf' ? 'PDF' : 'Bild'} extrahiert (${extracted.length} Zeichen).`;
+    await db.run(
+      `UPDATE documents
+       SET ocr_raw_text = ?,
+           ocr_verified_text = CASE WHEN TRIM(ocr_verified_text) = '' THEN ? ELSE ocr_verified_text END,
+           ocr_status = 'extracted',
+           ocr_confidence = 88,
+           ocr_verification_notes = ?,
+           updated_at = datetime('now')
+       WHERE id = ?`,
+      [extracted, extracted, note, doc.id]
+    );
+
+    let archiveNote = '';
+    try {
+      await generateSearchableArchivePdf(db, doc.id);
+      archiveNote = ' · Durchsuchbare Archiv-PDF aktualisiert.';
+    } catch (err) {
+      console.warn(`Archiv-PDF-Erzeugung fehlgeschlagen (Dokument #${doc.id}):`, err);
+    }
+    return `KI-OCR (${aiOcr.model}): ${extracted.length} Zeichen extrahiert.${archiveNote}`;
   }
 
   if (jobType === 'ai_ocr_verify') {
