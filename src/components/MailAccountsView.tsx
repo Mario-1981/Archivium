@@ -642,6 +642,14 @@ export function MailAccountsView({
     void loadMailData();
   }, [loadMailData]);
 
+  useEffect(() => {
+    const onPullRefresh = () => {
+      void loadMailData();
+    };
+    window.addEventListener('archivium:pull-refresh', onPullRefresh);
+    return () => window.removeEventListener('archivium:pull-refresh', onPullRefresh);
+  }, [loadMailData]);
+
   function openCreateModal(preset?: ProviderPreset) {
     const nextForm = createEmptyForm(currentUser, aiEnabled, isMailAdmin, preset);
     setEditingAccount(null);

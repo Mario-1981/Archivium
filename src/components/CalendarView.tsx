@@ -270,6 +270,14 @@ export function CalendarView({
   }, [loadSyncMetadata]);
 
   useEffect(() => {
+    const onPullRefresh = () => {
+      void loadSyncMetadata();
+    };
+    window.addEventListener('archivium:pull-refresh', onPullRefresh);
+    return () => window.removeEventListener('archivium:pull-refresh', onPullRefresh);
+  }, [loadSyncMetadata]);
+
+  useEffect(() => {
     const firstDocId = documents[0] ? String(documents[0].id) : '';
     if (!documentId || !documents.some((d) => String(d.id) === documentId)) {
       setDocumentId(firstDocId);

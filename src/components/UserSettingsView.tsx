@@ -150,6 +150,14 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
     void loadPersonalSecurity();
   }, [loadPersonalSecurity]);
 
+  useEffect(() => {
+    const onPullRefresh = () => {
+      void loadPersonalSecurity();
+    };
+    window.addEventListener('archivium:pull-refresh', onPullRefresh);
+    return () => window.removeEventListener('archivium:pull-refresh', onPullRefresh);
+  }, [loadPersonalSecurity]);
+
   async function handleSaveProfile(e: React.FormEvent) {
     e.preventDefault();
     setError(null);

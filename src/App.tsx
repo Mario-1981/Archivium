@@ -39,6 +39,7 @@ import { TaxonomyManagerModal } from './components/TaxonomyManagerModal';
 import { DocumentScannerModal } from './components/DocumentScannerModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { PullToRefresh } from './components/PullToRefresh';
 import {
   type AsyncJobRecord,
   type AuthUser,
@@ -545,6 +546,11 @@ export default function App() {
     [loadWorkspaceData, selectedDocumentId]
   );
 
+  const handlePullRefresh = useCallback(async () => {
+    setDuplicatesRefreshSignal((n) => n + 1);
+    await loadWorkspaceData();
+  }, [loadWorkspaceData]);
+
   // Refresh live permissions & visible calendar entries whenever switching to the calendar view
   useEffect(() => {
     if (!user || activeNav !== 'calendar') return;
@@ -643,30 +649,36 @@ export default function App() {
 
   if (bootError && !user) {
     return (
-      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
-        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-          <h1 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            Archivium-Server nicht erreichbar
-          </h1>
-          <p className="text-sm text-slate-600 dark:text-slate-400">{bootError}</p>
-          <button
-            type="button"
-            onClick={() => {
-              setBootLoading(true);
-              void loadAuthStatus();
-            }}
-            className="px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer"
-          >
-            Erneut verbinden
-          </button>
+      <PullToRefresh
+        onRefresh={loadAuthStatus}
+        respectTopSafeArea
+        className="min-h-screen bg-slate-50 dark:bg-slate-950"
+      >
+        <div className="min-h-screen flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <h1 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Archivium-Server nicht erreichbar
+            </h1>
+            <p className="text-sm text-slate-600 dark:text-slate-400">{bootError}</p>
+            <button
+              type="button"
+              onClick={() => {
+                setBootLoading(true);
+                void loadAuthStatus();
+              }}
+              className="px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer"
+            >
+              Erneut verbinden
+            </button>
+          </div>
         </div>
-      </div>
+      </PullToRefresh>
     );
   }
 
   if (!user) {
     return (
-      <>
+      <PullToRefresh onRefresh={loadAuthStatus} respectTopSafeArea className="min-h-screen">
         <AuthScreen
           needsSetup={needsSetup}
           dbDriver={dbDriver}
@@ -683,7 +695,7 @@ export default function App() {
           <PWAInstallButton variant="header" />
         </div>
         <OfflineIndicator />
-      </>
+      </PullToRefresh>
     );
   }
 
@@ -925,6 +937,16 @@ export default function App() {
           </div>
         </header>
 
+        <PullToRefresh
+          onRefresh={handlePullRefresh}
+          disabled={
+            mobileNavOpen ||
+            uploadOpen ||
+            scannerOpen ||
+            selectedDocumentId !== null ||
+            taxonomyModalTab !== null
+          }
+        >
         <main className="flex-1 p-4 sm:p-6 pb-24 md:pb-6 max-w-[1440px] w-full mx-auto">
           {activeNav === 'dashboard' && (canReadDocs || canReadCalendar) && (
             <DashboardView
@@ -1062,6 +1084,7 @@ export default function App() {
             />
           )}
         </main>
+        </PullToRefresh>
 
         {/* Mobile Bottom Tab Bar (Thumb-Zone Navigation for iPhone & Android) */}
         <nav

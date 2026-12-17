@@ -586,6 +586,20 @@ export function SecuritySystemView({
     void loadSecurityData();
   }, [canManageSettings]);
 
+  useEffect(() => {
+    const onPullRefresh = () => {
+      void loadSecurityData();
+      if (section === 'variables' && canManageSettings) {
+        void loadSystemVariables();
+      }
+      if (section === 'local_import' && canUseLocalImport) {
+        void loadLocalImportStatus();
+      }
+    };
+    window.addEventListener('archivium:pull-refresh', onPullRefresh);
+    return () => window.removeEventListener('archivium:pull-refresh', onPullRefresh);
+  }, [section, canManageSettings, canUseLocalImport]);
+
 
 
   async function createSsoProvider(e: React.FormEvent) {
