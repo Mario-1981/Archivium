@@ -5017,12 +5017,12 @@ async function startServer(): Promise<void> {
     const actionSchema = z.object({
       kind: z.enum(['document_types', 'tags', 'correspondents']),
       action: z.enum(['merge', 'delete', 'rename']),
-      sourceIds: z.array(z.number().int().positive()).min(1).max(50),
+      sourceIds: z.array(z.number().int().positive()).min(1).max(200),
       targetName: z.string().trim().min(1).max(120).optional(),
     });
 
     const schema = z.object({
-      actions: z.array(actionSchema).min(1).max(100),
+      actions: z.array(actionSchema).min(1).max(500),
     });
 
     const parsed = schema.safeParse(req.body ?? {});
@@ -5031,326 +5031,523 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const user = req.user!;
-    const canManageAll = hasPermission(user, 'documents.manage_all');
-    const visibleTax = await getVisibleTaxonomyIdSets(db, user);
-    const insertTagSql =
-      db.driver === 'mariadb'
-        ? 'INSERT IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)'
-        : 'INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)';
+    try {
+      const user = req.user!;
+      const canManageAll = hasPermission(user, 'documents.manage_all');
+      const visibleTax = await getVisibleTaxonomyIdSets(db, user);
+      const insertTagSql =
+        db.driver === 'mariadb'
+          ? 'INSERT IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)'
+          : 'INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)';
 
-    const isVisibleForKind = (kind: DocumentTaxonomyKind, id: number): boolean => {
-      if (canManageAll) return true;
-      if (kind === 'correspondents') return visibleTax.correspondentIds.has(id);
-      if (kind === 'document_types') return visibleTax.documentTypeIds.has(id);
-      return visibleTax.tagIds.has(id);
-    };
+      const isVisibleForKind = (kind: DocumentTaxonomyKind, id: number): boolean => {
+        if (canManageAll) return true;
+        if (kind === 'correspondents') return visibleTax.correspondentIds.has(id);
+        if (kind === 'document_types') return visibleTax.documentTypeIds.has(id);
+        return visibleTax.tagIds.has(id);
+      };
 
-    const getReferencingDocIds = async (
-      kind: DocumentTaxonomyKind,
-      itemId: number
-    ): Promise<number[]> => {
-      const rows =
-        kind === 'correspondents'
-          ? await db.query<{ id: number }>(
-              'SELECT id FROM documents WHERE correspondent_id = ?',
-              [itemId]
-            )
-          : kind === 'document_types'
+      const normalizeNameKey = (value: string): string =>
+        value.trim().replace(/\s+/g, ' ').toLocaleLowerCase('de-DE');
+
+      const findExistingByName = async (
+        kind: DocumentTaxonomyKind,
+        targetName: string,
+        excludeId?: number
+      ): Promise<{ id: number; name: string } | undefined> => {
+        const targetKey = normalizeNameKey(targetName);
+        const rows = await db.query<{ id: number; name: string }>(
+          `SELECT id, name FROM ${kind}`
+        );
+        for (const r of rows) {
+          const rid = Number(r.id);
+          if (excludeId !== undefined && rid === excludeId) continue;
+          if (normalizeNameKey(String(r.name || '')) === targetKey) {
+            return { id: rid, name: String(r.name) };
+          }
+        }
+        // Fallback for DB-level collation matches (e.g. MariaDB ß/ss or accent-insensitive)
+        const direct =
+          excludeId !== undefined
+            ? await db.get<{ id: number; name: string }>(
+                `SELECT id, name FROM ${kind} WHERE name = ? AND id <> ?`,
+                [targetName, excludeId]
+              )
+            : await db.get<{ id: number; name: string }>(
+                `SELECT id, name FROM ${kind} WHERE name = ?`,
+                [targetName]
+              );
+        if (direct) {
+          return { id: Number(direct.id), name: String(direct.name) };
+        }
+        return undefined;
+      };
+
+      const getReferencingDocIds = async (
+        kind: DocumentTaxonomyKind,
+        itemId: number
+      ): Promise<number[]> => {
+        const rows =
+          kind === 'correspondents'
             ? await db.query<{ id: number }>(
-                'SELECT id FROM documents WHERE document_type_id = ?',
+                'SELECT id FROM documents WHERE correspondent_id = ?',
                 [itemId]
               )
-            : await db.query<{ id: number }>(
-                'SELECT document_id AS id FROM document_tags WHERE tag_id = ?',
-                [itemId]
-              );
-      return rows.map((r) => Number(r.id));
-    };
+            : kind === 'document_types'
+              ? await db.query<{ id: number }>(
+                  'SELECT id FROM documents WHERE document_type_id = ?',
+                  [itemId]
+                )
+              : await db.query<{ id: number }>(
+                  'SELECT document_id AS id FROM document_tags WHERE tag_id = ?',
+                  [itemId]
+                );
+        return rows.map((r) => Number(r.id));
+      };
 
-    const hasRemainingGlobalRefs = async (
-      kind: DocumentTaxonomyKind,
-      itemId: number
-    ): Promise<boolean> => {
-      const docs = await getReferencingDocIds(kind, itemId);
-      if (docs.length > 0) return true;
-      if (kind === 'tags') {
-        const mailRef = await db.get<{ id: number }>(
-          'SELECT id FROM email_accounts WHERE default_tag_id = ? LIMIT 1',
-          [itemId]
-        );
-        if (mailRef) return true;
-      }
-      if (!canManageAll) {
-        const otherUserLink = await db.get<{ user_id: number }>(
-          'SELECT user_id FROM user_taxonomy_items WHERE kind = ? AND item_id = ? AND user_id <> ? LIMIT 1',
-          [kind, itemId, user.id]
-        );
-        if (otherUserLink) return true;
-      }
-      return false;
-    };
-
-    const findOrCreateTarget = async (
-      kind: DocumentTaxonomyKind,
-      targetName: string,
-      fallbackColor = '#0f766e'
-    ): Promise<number> => {
-      const existing = await db.get<{ id: number }>(
-        `SELECT id FROM ${kind} WHERE LOWER(name) = LOWER(?)`,
-        [targetName]
-      );
-      if (existing) {
-        const targetId = Number(existing.id);
-        await linkUserTaxonomyItem(db, user.id, kind, targetId);
-        return targetId;
-      }
-      if (kind === 'tags') {
-        const r = await db.run('INSERT INTO tags (name, color, created_by) VALUES (?, ?, ?)', [
-          targetName,
-          fallbackColor,
-          user.id,
-        ]);
-        await linkUserTaxonomyItem(db, user.id, 'tags', r.lastInsertRowid);
-        return r.lastInsertRowid;
-      }
-      if (kind === 'document_types') {
-        const r = await db.run(
-          'INSERT INTO document_types (name, description, created_by) VALUES (?, ?, ?)',
-          [targetName, '', user.id]
-        );
-        await linkUserTaxonomyItem(db, user.id, 'document_types', r.lastInsertRowid);
-        return r.lastInsertRowid;
-      }
-      const r = await db.run(
-        'INSERT INTO correspondents (name, match_pattern, description, created_by) VALUES (?, ?, ?, ?)',
-        [targetName, '', '', user.id]
-      );
-      await linkUserTaxonomyItem(db, user.id, 'correspondents', r.lastInsertRowid);
-      return r.lastInsertRowid;
-    };
-
-    const migrateSourceToTarget = async (
-      kind: DocumentTaxonomyKind,
-      srcId: number,
-      targetId: number
-    ): Promise<number> => {
-      if (srcId === targetId) return 0;
-      let touched = 0;
-      const docIds = await getReferencingDocIds(kind, srcId);
-      for (const docId of docIds) {
-        if (!canManageAll && !(await canAccessDocument(db, user, docId, 'write'))) {
-          continue;
-        }
-        if (kind === 'document_types') {
-          await db.run(
-            "UPDATE documents SET document_type_id = ?, updated_at = datetime('now') WHERE id = ?",
-            [targetId, docId]
-          );
-        } else if (kind === 'correspondents') {
-          await db.run(
-            "UPDATE documents SET correspondent_id = ?, updated_at = datetime('now') WHERE id = ?",
-            [targetId, docId]
-          );
-        } else {
-          await db.run(insertTagSql, [docId, targetId]);
-          await db.run('DELETE FROM document_tags WHERE document_id = ? AND tag_id = ?', [
-            docId,
-            srcId,
-          ]);
-        }
-        touched += 1;
-      }
-
-      if (kind === 'tags') {
-        if (canManageAll) {
-          await db.run('UPDATE email_accounts SET default_tag_id = ? WHERE default_tag_id = ?', [
-            targetId,
-            srcId,
-          ]);
-        } else {
-          await db.run(
-            'UPDATE email_accounts SET default_tag_id = ? WHERE default_tag_id = ? AND owner_id = ?',
-            [targetId, srcId, user.id]
-          );
-        }
-      }
-
-      await unlinkUserTaxonomyItem(db, user.id, kind, srcId);
-      if (canManageAll || !(await hasRemainingGlobalRefs(kind, srcId))) {
-        await deleteTaxonomyLinksForItem(db, kind, srcId);
-        await db.run(`DELETE FROM ${kind} WHERE id = ?`, [srcId]);
-      }
-      return touched;
-    };
-
-    let mergedCount = 0;
-    let renamedCount = 0;
-    let deletedCount = 0;
-    let updatedDocuments = 0;
-    let skipped = 0;
-
-    for (const item of parsed.data.actions) {
-      const { kind, action } = item;
-      const uniqueSourceIds = Array.from(new Set(item.sourceIds)).filter((id) =>
-        isVisibleForKind(kind, id)
-      );
-      if (uniqueSourceIds.length === 0) {
-        skipped += 1;
-        continue;
-      }
-
-      if (action === 'merge') {
-        const targetName = (item.targetName || '').trim();
-        if (!targetName || uniqueSourceIds.length < 2 || (kind === 'tags' && isDateLikeTag(targetName))) {
-          skipped += 1;
-          continue;
-        }
-        let fallbackColor = '#0f766e';
+      const hasRemainingGlobalRefs = async (
+        kind: DocumentTaxonomyKind,
+        itemId: number
+      ): Promise<boolean> => {
+        const docs = await getReferencingDocIds(kind, itemId);
+        if (docs.length > 0) return true;
         if (kind === 'tags') {
-          const firstTag = await db.get<{ color: string }>('SELECT color FROM tags WHERE id = ?', [
-            uniqueSourceIds[0],
-          ]);
-          if (firstTag?.color) fallbackColor = firstTag.color;
-        }
-        const targetId = await findOrCreateTarget(kind, targetName, fallbackColor);
-        for (const srcId of uniqueSourceIds) {
-          if (srcId === targetId) continue;
-          const existsRow = await db.get<{ id: number }>(
-            `SELECT id FROM ${kind} WHERE id = ?`,
-            [srcId]
+          const mailRef = await db.get<{ id: number }>(
+            'SELECT id FROM email_accounts WHERE default_tag_id = ? LIMIT 1',
+            [itemId]
           );
-          if (!existsRow) continue;
-          updatedDocuments += await migrateSourceToTarget(kind, srcId, targetId);
+          if (mailRef) return true;
         }
-        mergedCount += 1;
-        continue;
-      }
-
-      if (action === 'rename') {
-        const srcId = uniqueSourceIds[0];
-        const targetName = (item.targetName || '').trim();
-        if (!targetName || (kind === 'tags' && isDateLikeTag(targetName))) {
-          skipped += 1;
-          continue;
-        }
-        const current = await db.get<{ id: number; name: string; created_by: number | null; color?: string }>(
-          kind === 'tags'
-            ? 'SELECT id, name, created_by, color FROM tags WHERE id = ?'
-            : `SELECT id, name, created_by FROM ${kind} WHERE id = ?`,
-          [srcId]
-        );
-        if (!current) {
-          skipped += 1;
-          continue;
-        }
-        const existingTarget = await db.get<{ id: number }>(
-          `SELECT id FROM ${kind} WHERE LOWER(name) = LOWER(?) AND id <> ?`,
-          [targetName, srcId]
-        );
-        if (existingTarget) {
-          const targetId = Number(existingTarget.id);
-          await linkUserTaxonomyItem(db, user.id, kind, targetId);
-          updatedDocuments += await migrateSourceToTarget(kind, srcId, targetId);
-          mergedCount += 1;
-          continue;
-        }
-
-        let canRenameInPlace = canManageAll;
-        if (!canRenameInPlace) {
-          const usage = await inspectDocumentTaxonomyUsageForUser(
-            user,
-            kind,
-            srcId,
-            current.created_by
+        if (!canManageAll) {
+          const otherUserLink = await db.get<{ user_id: number }>(
+            'SELECT user_id FROM user_taxonomy_items WHERE kind = ? AND item_id = ? AND user_id <> ? LIMIT 1',
+            [kind, itemId, user.id]
           );
-          canRenameInPlace = usage.unwritableDocCount === 0 && !usage.usedByOtherUsers;
+          if (otherUserLink) return true;
         }
+        return false;
+      };
 
-        if (canRenameInPlace) {
-          await db.run(`UPDATE ${kind} SET name = ? WHERE id = ?`, [targetName, srcId]);
-          renamedCount += 1;
-        } else {
-          const targetId = await findOrCreateTarget(
-            kind,
-            targetName,
-            current.color || '#0f766e'
-          );
-          updatedDocuments += await migrateSourceToTarget(kind, srcId, targetId);
-          renamedCount += 1;
+      const findOrCreateTarget = async (
+        kind: DocumentTaxonomyKind,
+        targetName: string,
+        fallbackColor = '#0f766e'
+      ): Promise<{ id: number; name: string; existed: boolean }> => {
+        const existing = await findExistingByName(kind, targetName);
+        if (existing) {
+          await linkUserTaxonomyItem(db, user.id, kind, existing.id);
+          return { id: existing.id, name: existing.name, existed: true };
         }
-        continue;
-      }
+        try {
+          let insertedId = 0;
+          if (kind === 'tags') {
+            const r = await db.run('INSERT INTO tags (name, color, created_by) VALUES (?, ?, ?)', [
+              targetName,
+              fallbackColor,
+              user.id,
+            ]);
+            insertedId = Number(r.lastInsertRowid);
+          } else if (kind === 'document_types') {
+            const r = await db.run(
+              'INSERT INTO document_types (name, description, created_by) VALUES (?, ?, ?)',
+              [targetName, '', user.id]
+            );
+            insertedId = Number(r.lastInsertRowid);
+          } else {
+            const r = await db.run(
+              'INSERT INTO correspondents (name, match_pattern, description, created_by) VALUES (?, ?, ?, ?)',
+              [targetName, '', '', user.id]
+            );
+            insertedId = Number(r.lastInsertRowid);
+          }
+          if (insertedId > 0) {
+            await linkUserTaxonomyItem(db, user.id, kind, insertedId);
+            return { id: insertedId, name: targetName, existed: false };
+          }
+        } catch {
+          // Handle UNIQUE/collation collision (e.g. MariaDB ß=ss or concurrent insert)
+        }
+        const collided = await findExistingByName(kind, targetName);
+        if (collided) {
+          await linkUserTaxonomyItem(db, user.id, kind, collided.id);
+          return { id: collided.id, name: collided.name, existed: true };
+        }
+        throw new Error(`Ziel-Eintrag „${targetName}“ konnte nicht angelegt werden.`);
+      };
 
-      // action === 'delete'
-      let deletedAny = false;
-      for (const srcId of uniqueSourceIds) {
-        const existsRow = await db.get<{ id: number }>(
-          `SELECT id FROM ${kind} WHERE id = ?`,
-          [srcId]
-        );
-        if (!existsRow) continue;
-
+      const migrateSourceToTarget = async (
+        kind: DocumentTaxonomyKind,
+        srcId: number,
+        targetId: number
+      ): Promise<{ touched: number; removedGlobally: boolean; blockedByReadOnlyDocs: boolean }> => {
+        if (srcId === targetId) {
+          return { touched: 0, removedGlobally: false, blockedByReadOnlyDocs: false };
+        }
+        let touched = 0;
+        let unwritableReadableDocs = 0;
         const docIds = await getReferencingDocIds(kind, srcId);
         for (const docId of docIds) {
           if (!canManageAll && !(await canAccessDocument(db, user, docId, 'write'))) {
+            if (await canAccessDocument(db, user, docId, 'read')) {
+              unwritableReadableDocs += 1;
+            }
             continue;
           }
           if (kind === 'document_types') {
             await db.run(
-              "UPDATE documents SET document_type_id = NULL, updated_at = datetime('now') WHERE id = ?",
-              [docId]
+              "UPDATE documents SET document_type_id = ?, updated_at = datetime('now') WHERE id = ?",
+              [targetId, docId]
             );
           } else if (kind === 'correspondents') {
             await db.run(
-              "UPDATE documents SET correspondent_id = NULL, updated_at = datetime('now') WHERE id = ?",
-              [docId]
+              "UPDATE documents SET correspondent_id = ?, updated_at = datetime('now') WHERE id = ?",
+              [targetId, docId]
             );
           } else {
+            await db.run(insertTagSql, [docId, targetId]);
             await db.run('DELETE FROM document_tags WHERE document_id = ? AND tag_id = ?', [
               docId,
               srcId,
             ]);
           }
-          updatedDocuments += 1;
+          touched += 1;
         }
 
         if (kind === 'tags') {
           if (canManageAll) {
-            await db.run('UPDATE email_accounts SET default_tag_id = NULL WHERE default_tag_id = ?', [
-              srcId,
-            ]);
+            await db.run(
+              'UPDATE email_accounts SET default_tag_id = ? WHERE default_tag_id = ?',
+              [targetId, srcId]
+            );
           } else {
             await db.run(
-              'UPDATE email_accounts SET default_tag_id = NULL WHERE default_tag_id = ? AND owner_id = ?',
-              [srcId, user.id]
+              'UPDATE email_accounts SET default_tag_id = ? WHERE default_tag_id = ? AND owner_id = ?',
+              [targetId, srcId, user.id]
             );
           }
         }
 
         await unlinkUserTaxonomyItem(db, user.id, kind, srcId);
+        await db.run(`UPDATE ${kind} SET created_by = NULL WHERE id = ? AND created_by = ?`, [
+          srcId,
+          user.id,
+        ]);
+
+        let removedGlobally = false;
         if (canManageAll || !(await hasRemainingGlobalRefs(kind, srcId))) {
           await deleteTaxonomyLinksForItem(db, kind, srcId);
           await db.run(`DELETE FROM ${kind} WHERE id = ?`, [srcId]);
+          removedGlobally = true;
         }
-        deletedAny = true;
-      }
-      if (deletedAny) {
-        deletedCount += 1;
-      } else {
-        skipped += 1;
-      }
-    }
+        return {
+          touched,
+          removedGlobally,
+          blockedByReadOnlyDocs: !removedGlobally && touched === 0 && unwritableReadableDocs > 0,
+        };
+      };
 
-    res.json({
-      ok: true,
-      appliedCount: mergedCount + renamedCount + deletedCount,
-      mergedCount,
-      renamedCount,
-      deletedCount,
-      updatedDocuments,
-      skipped,
-    });
+      let mergedCount = 0;
+      let renamedCount = 0;
+      let deletedCount = 0;
+      let updatedDocuments = 0;
+      let skipped = 0;
+      const appliedIndices: number[] = [];
+      const skippedReasons: string[] = [];
+
+      for (let idx = 0; idx < parsed.data.actions.length; idx++) {
+        const item = parsed.data.actions[idx];
+        const { kind, action } = item;
+        const uniqueSourceIds = Array.from(new Set(item.sourceIds)).filter((id) =>
+          isVisibleForKind(kind, id)
+        );
+        if (uniqueSourceIds.length === 0) {
+          skipped += 1;
+          skippedReasons.push('Eintrag nicht mehr vorhanden oder nicht sichtbar.');
+          continue;
+        }
+
+        try {
+          if (action === 'merge') {
+            const targetName = (item.targetName || '').trim().replace(/\s+/g, ' ');
+            if (!targetName) {
+              skipped += 1;
+              skippedReasons.push('Zielname fehlt für Zusammenführung.');
+              continue;
+            }
+            if (kind === 'tags' && isDateLikeTag(targetName)) {
+              skipped += 1;
+              skippedReasons.push(
+                `„${targetName}“ ist eine Datumsangabe und als Schlagwort nicht zulässig.`
+              );
+              continue;
+            }
+            const existingTargetCheck = await findExistingByName(kind, targetName);
+            const canSingleMergeIntoExisting =
+              uniqueSourceIds.length === 1 &&
+              existingTargetCheck !== undefined &&
+              existingTargetCheck.id !== uniqueSourceIds[0];
+            if (uniqueSourceIds.length < 2 && !canSingleMergeIntoExisting) {
+              skipped += 1;
+              skippedReasons.push(
+                `Für „${targetName}“ werden mindestens zwei Einträge zum Zusammenführen benötigt.`
+              );
+              continue;
+            }
+            let fallbackColor = '#0f766e';
+            if (kind === 'tags') {
+              const firstTag = await db.get<{ color: string }>(
+                'SELECT color FROM tags WHERE id = ?',
+                [uniqueSourceIds[0]]
+              );
+              if (firstTag?.color) fallbackColor = firstTag.color;
+            }
+            const target = await findOrCreateTarget(kind, targetName, fallbackColor);
+            if (target.existed && target.name !== targetName && canManageAll) {
+              try {
+                await db.run(`UPDATE ${kind} SET name = ? WHERE id = ?`, [targetName, target.id]);
+              } catch {
+                // ignore casing collision on MariaDB
+              }
+            }
+            let anyMigrated = false;
+            let blockedOnly = false;
+            for (const srcId of uniqueSourceIds) {
+              if (srcId === target.id) continue;
+              const existsRow = await db.get<{ id: number }>(
+                `SELECT id FROM ${kind} WHERE id = ?`,
+                [srcId]
+              );
+              if (!existsRow) continue;
+              const resMig = await migrateSourceToTarget(kind, srcId, target.id);
+              updatedDocuments += resMig.touched;
+              if (resMig.touched > 0 || resMig.removedGlobally || !resMig.blockedByReadOnlyDocs) {
+                anyMigrated = true;
+              } else if (resMig.blockedByReadOnlyDocs) {
+                blockedOnly = true;
+              }
+            }
+            if (anyMigrated) {
+              mergedCount += 1;
+              appliedIndices.push(idx);
+            } else {
+              skipped += 1;
+              skippedReasons.push(
+                blockedOnly
+                  ? `„${targetName}“ konnte nicht zusammengeführt werden (Dokumente sind schreibgeschützt).`
+                  : `Keine Änderungen für Zusammenführung „${targetName}“ erforderlich.`
+              );
+            }
+            continue;
+          }
+
+          if (action === 'rename') {
+            const srcId = uniqueSourceIds[0];
+            const targetName = (item.targetName || '').trim().replace(/\s+/g, ' ');
+            if (!targetName) {
+              skipped += 1;
+              skippedReasons.push('Zielname fehlt für Umbenennung.');
+              continue;
+            }
+            if (kind === 'tags' && isDateLikeTag(targetName)) {
+              skipped += 1;
+              skippedReasons.push(
+                `„${targetName}“ ist eine Datumsangabe und als Schlagwort nicht zulässig.`
+              );
+              continue;
+            }
+            const current = await db.get<{
+              id: number;
+              name: string;
+              created_by: number | null;
+              color?: string;
+            }>(
+              kind === 'tags'
+                ? 'SELECT id, name, created_by, color FROM tags WHERE id = ?'
+                : `SELECT id, name, created_by FROM ${kind} WHERE id = ?`,
+              [srcId]
+            );
+            if (!current) {
+              skipped += 1;
+              skippedReasons.push('Zu umbenennender Eintrag nicht mehr vorhanden.');
+              continue;
+            }
+            const existingTarget = await findExistingByName(kind, targetName, srcId);
+            if (existingTarget) {
+              await linkUserTaxonomyItem(db, user.id, kind, existingTarget.id);
+              const resMig = await migrateSourceToTarget(kind, srcId, existingTarget.id);
+              updatedDocuments += resMig.touched;
+              if (resMig.blockedByReadOnlyDocs) {
+                skipped += 1;
+                skippedReasons.push(
+                  `„${current.name}“ konnte nicht zu „${targetName}“ zusammengeführt werden (Dokumente sind schreibgeschützt).`
+                );
+              } else {
+                mergedCount += 1;
+                appliedIndices.push(idx);
+              }
+              continue;
+            }
+
+            let canRenameInPlace = canManageAll;
+            if (!canRenameInPlace) {
+              const usage = await inspectDocumentTaxonomyUsageForUser(
+                user,
+                kind,
+                srcId,
+                current.created_by
+              );
+              canRenameInPlace = usage.unwritableDocCount === 0 && !usage.usedByOtherUsers;
+            }
+
+            if (canRenameInPlace) {
+              try {
+                await db.run(`UPDATE ${kind} SET name = ? WHERE id = ?`, [targetName, srcId]);
+                renamedCount += 1;
+                appliedIndices.push(idx);
+              } catch {
+                // Fallback if DB collation treats targetName as duplicate of another row
+                const collided = await findExistingByName(kind, targetName, srcId);
+                if (collided) {
+                  await linkUserTaxonomyItem(db, user.id, kind, collided.id);
+                  const resMig = await migrateSourceToTarget(kind, srcId, collided.id);
+                  updatedDocuments += resMig.touched;
+                  mergedCount += 1;
+                  appliedIndices.push(idx);
+                } else {
+                  throw new Error(`„${current.name}“ konnte nicht in „${targetName}“ umbenannt werden.`);
+                }
+              }
+            } else {
+              const target = await findOrCreateTarget(
+                kind,
+                targetName,
+                current.color || '#0f766e'
+              );
+              const resMig = await migrateSourceToTarget(kind, srcId, target.id);
+              updatedDocuments += resMig.touched;
+              if (resMig.blockedByReadOnlyDocs) {
+                skipped += 1;
+                skippedReasons.push(
+                  `„${current.name}“ konnte nicht umbenannt werden (Dokumente sind schreibgeschützt).`
+                );
+              } else {
+                renamedCount += 1;
+                appliedIndices.push(idx);
+              }
+            }
+            continue;
+          }
+
+          // action === 'delete'
+          let deletedAny = false;
+          let blockedOnly = false;
+          for (const srcId of uniqueSourceIds) {
+            const existsRow = await db.get<{ id: number; name: string }>(
+              `SELECT id, name FROM ${kind} WHERE id = ?`,
+              [srcId]
+            );
+            if (!existsRow) continue;
+
+            let touchedHere = 0;
+            let unwritableReadableDocs = 0;
+            const docIds = await getReferencingDocIds(kind, srcId);
+            for (const docId of docIds) {
+              if (!canManageAll && !(await canAccessDocument(db, user, docId, 'write'))) {
+                if (await canAccessDocument(db, user, docId, 'read')) {
+                  unwritableReadableDocs += 1;
+                }
+                continue;
+              }
+              if (kind === 'document_types') {
+                await db.run(
+                  "UPDATE documents SET document_type_id = NULL, updated_at = datetime('now') WHERE id = ?",
+                  [docId]
+                );
+              } else if (kind === 'correspondents') {
+                await db.run(
+                  "UPDATE documents SET correspondent_id = NULL, updated_at = datetime('now') WHERE id = ?",
+                  [docId]
+                );
+              } else {
+                await db.run('DELETE FROM document_tags WHERE document_id = ? AND tag_id = ?', [
+                  docId,
+                  srcId,
+                ]);
+              }
+              touchedHere += 1;
+              updatedDocuments += 1;
+            }
+
+            if (kind === 'tags') {
+              if (canManageAll) {
+                await db.run(
+                  'UPDATE email_accounts SET default_tag_id = NULL WHERE default_tag_id = ?',
+                  [srcId]
+                );
+              } else {
+                await db.run(
+                  'UPDATE email_accounts SET default_tag_id = NULL WHERE default_tag_id = ? AND owner_id = ?',
+                  [srcId, user.id]
+                );
+              }
+            }
+
+            await unlinkUserTaxonomyItem(db, user.id, kind, srcId);
+            await db.run(`UPDATE ${kind} SET created_by = NULL WHERE id = ? AND created_by = ?`, [
+              srcId,
+              user.id,
+            ]);
+
+            let removedGlobally = false;
+            if (canManageAll || !(await hasRemainingGlobalRefs(kind, srcId))) {
+              await deleteTaxonomyLinksForItem(db, kind, srcId);
+              await db.run(`DELETE FROM ${kind} WHERE id = ?`, [srcId]);
+              removedGlobally = true;
+            }
+
+            if (removedGlobally || touchedHere > 0 || unwritableReadableDocs === 0) {
+              deletedAny = true;
+            } else {
+              blockedOnly = true;
+            }
+          }
+
+          if (deletedAny) {
+            deletedCount += 1;
+            appliedIndices.push(idx);
+          } else {
+            skipped += 1;
+            skippedReasons.push(
+              blockedOnly
+                ? 'Eintrag ist noch mit schreibgeschützten Dokumenten verknüpft und konnte nicht entfernt werden.'
+                : 'Eintrag wurde bereits entfernt.'
+            );
+          }
+        } catch (actionErr: unknown) {
+          skipped += 1;
+          skippedReasons.push(
+            actionErr instanceof Error ? actionErr.message : 'Aktion konnte nicht ausgeführt werden.'
+          );
+        }
+      }
+
+      res.json({
+        ok: true,
+        appliedCount: mergedCount + renamedCount + deletedCount,
+        mergedCount,
+        renamedCount,
+        deletedCount,
+        updatedDocuments,
+        skipped,
+        appliedIndices,
+        skippedReasons: skippedReasons.slice(0, 10),
+      });
+    } catch (err: unknown) {
+      console.error('Failed to apply AI taxonomy cleanup:', err);
+      const message =
+        err instanceof Error ? err.message : 'Aufräum-Aktionen konnten nicht angewendet werden.';
+      res.status(500).json({ error: message });
+    }
   });
 
   app.post('/api/v1/taxonomy/:kind', requireAuth, async (req: AuthedRequest, res) => {

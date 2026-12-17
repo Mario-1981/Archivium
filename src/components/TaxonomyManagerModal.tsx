@@ -265,22 +265,25 @@ export function TaxonomyManagerModal({
     const selected = cleanupProposals.filter((p) => selectedProposalIds.includes(p.id));
     if (selected.length === 0) return;
 
-    const actionsPayload = selected.map((p) => {
+    const actionsWithProposal = selected.map((p) => {
       const customTarget =
         p.action === 'merge' || p.action === 'rename'
           ? (editedTargetNames[p.id] ?? p.targetName ?? '').trim()
           : undefined;
       return {
-        kind: p.kind,
-        action: p.action,
-        sourceIds: p.sourceItems.map((s) => s.id),
-        ...(customTarget ? { targetName: customTarget } : {}),
+        proposalId: p.id,
+        payload: {
+          kind: p.kind,
+          action: p.action,
+          sourceIds: p.sourceItems.map((s) => Number(s.id)).filter((id) => Number.isInteger(id) && id > 0),
+          ...(customTarget ? { targetName: customTarget } : {}),
+        },
       };
     });
 
     if (
-      actionsPayload.some(
-        (a) => (a.action === 'merge' || a.action === 'rename') && !a.targetName
+      actionsWithProposal.some(
+        (a) => (a.payload.action === 'merge' || a.payload.action === 'rename') && !a.payload.targetName
       )
     ) {
       setError('Bitte geben Sie für alle ausgewählten Zusammenführungen/Umbenennungen einen Zielnamen an.');
@@ -291,32 +294,86 @@ export function TaxonomyManagerModal({
     setError(null);
     setNotice(null);
     try {
-      const res = await apiRequest<{
-        ok: boolean;
-        appliedCount: number;
-        mergedCount: number;
-        renamedCount: number;
-        deletedCount: number;
-        updatedDocuments: number;
-      }>('/api/v1/taxonomy/ai-cleanup/apply', {
-        method: 'POST',
-        body: JSON.stringify({ actions: actionsPayload }),
-      });
+      const CHUNK_SIZE = 200;
+      let totalApplied = 0;
+      let totalMerged = 0;
+      let totalRenamed = 0;
+      let totalDeleted = 0;
+      let totalUpdatedDocs = 0;
+      let totalSkipped = 0;
+      const appliedProposalIdSet = new Set<string>();
+      const allSkippedReasons: string[] = [];
 
-      const parts: string[] = [];
-      if (res.mergedCount > 0) parts.push(`${res.mergedCount} zusammengeführt`);
-      if (res.renamedCount > 0) parts.push(`${res.renamedCount} umbenannt`);
-      if (res.deletedCount > 0) parts.push(`${res.deletedCount} entfernt`);
-      setNotice(
-        `Aufräumen abgeschlossen: ${parts.join(', ') || `${res.appliedCount} Aktionen`}${
-          res.updatedDocuments > 0
-            ? ` (${res.updatedDocuments} Dokument-Zuordnung${res.updatedDocuments === 1 ? '' : 'en'} aktualisiert)`
-            : ''
-        }.`
-      );
-      setCleanupProposals((prev) => prev.filter((p) => !selectedProposalIds.includes(p.id)));
-      setSelectedProposalIds([]);
-      await onChanged();
+      for (let offset = 0; offset < actionsWithProposal.length; offset += CHUNK_SIZE) {
+        const chunk = actionsWithProposal.slice(offset, offset + CHUNK_SIZE);
+        const res = await apiRequest<{
+          ok: boolean;
+          appliedCount: number;
+          mergedCount: number;
+          renamedCount: number;
+          deletedCount: number;
+          updatedDocuments: number;
+          skipped?: number;
+          appliedIndices?: number[];
+          skippedReasons?: string[];
+        }>('/api/v1/taxonomy/ai-cleanup/apply', {
+          method: 'POST',
+          body: JSON.stringify({ actions: chunk.map((c) => c.payload) }),
+        });
+
+        totalApplied += Number(res.appliedCount || 0);
+        totalMerged += Number(res.mergedCount || 0);
+        totalRenamed += Number(res.renamedCount || 0);
+        totalDeleted += Number(res.deletedCount || 0);
+        totalUpdatedDocs += Number(res.updatedDocuments || 0);
+        totalSkipped += Number(res.skipped || 0);
+
+        if (Array.isArray(res.appliedIndices)) {
+          for (const localIdx of res.appliedIndices) {
+            const matched = chunk[localIdx];
+            if (matched) appliedProposalIdSet.add(matched.proposalId);
+          }
+        } else if (res.appliedCount > 0 && !res.skipped) {
+          for (const item of chunk) appliedProposalIdSet.add(item.proposalId);
+        }
+
+        if (Array.isArray(res.skippedReasons)) {
+          for (const reason of res.skippedReasons) {
+            if (reason && !allSkippedReasons.includes(reason)) {
+              allSkippedReasons.push(reason);
+            }
+          }
+        }
+      }
+
+      if (totalApplied > 0) {
+        const parts: string[] = [];
+        if (totalMerged > 0) parts.push(`${totalMerged} zusammengeführt`);
+        if (totalRenamed > 0) parts.push(`${totalRenamed} umbenannt`);
+        if (totalDeleted > 0) parts.push(`${totalDeleted} entfernt`);
+        setNotice(
+          `Aufräumen abgeschlossen: ${parts.join(', ') || `${totalApplied} Aktionen`}${
+            totalUpdatedDocs > 0
+              ? ` (${totalUpdatedDocs} Dokument-Zuordnung${totalUpdatedDocs === 1 ? '' : 'en'} aktualisiert)`
+              : ''
+          }${totalSkipped > 0 ? ` · ${totalSkipped} übersprungen` : ''}.`
+        );
+      }
+
+      if (totalSkipped > 0 && totalApplied === 0) {
+        setError(
+          allSkippedReasons[0] ||
+            'Keine der ausgewählten Änderungen konnte angewendet werden.'
+        );
+      } else if (totalSkipped > 0 && allSkippedReasons.length > 0) {
+        setError(`Hinweis (${totalSkipped} übersprungen): ${allSkippedReasons[0]}`);
+      }
+
+      if (appliedProposalIdSet.size > 0) {
+        setCleanupProposals((prev) => prev.filter((p) => !appliedProposalIdSet.has(p.id)));
+        setSelectedProposalIds((prev) => prev.filter((id) => !appliedProposalIdSet.has(id)));
+        await onChanged();
+      }
     } catch (err: unknown) {
       setError(
         err instanceof Error ? err.message : 'Aufräum-Aktionen konnten nicht angewendet werden.'
@@ -770,29 +827,41 @@ export function TaxonomyManagerModal({
                         })}
                       </div>
 
-                      <div className="flex items-center justify-between gap-3 pt-1">
-                        <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                          {selectedProposalIds.length} von {cleanupProposals.length} ausgewählt
-                        </span>
-                        <button
-                          type="button"
-                          disabled={cleanupApplying || selectedProposalIds.length === 0}
-                          onClick={() => void handleApplyAiCleanup()}
-                          className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                        >
-                          {cleanupApplying ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Check className="w-3.5 h-3.5" />
-                          )}
-                          <span>
-                            {cleanupApplying
-                              ? 'Wird angewendet…'
-                              : `${selectedProposalIds.length} ${
-                                  selectedProposalIds.length === 1 ? 'Änderung' : 'Änderungen'
-                                } anwenden`}
+                      <div className="sticky bottom-0 -mx-6 px-6 py-3 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs border-t border-slate-200 dark:border-slate-800 space-y-2">
+                        {error && (
+                          <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+                            {error}
+                          </div>
+                        )}
+                        {notice && (
+                          <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-800 dark:text-emerald-300">
+                            {notice}
+                          </div>
+                        )}
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                            {selectedProposalIds.length} von {cleanupProposals.length} ausgewählt
                           </span>
-                        </button>
+                          <button
+                            type="button"
+                            disabled={cleanupApplying || selectedProposalIds.length === 0}
+                            onClick={() => void handleApplyAiCleanup()}
+                            className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                          >
+                            {cleanupApplying ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Check className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              {cleanupApplying
+                                ? 'Wird angewendet…'
+                                : `${selectedProposalIds.length} ${
+                                    selectedProposalIds.length === 1 ? 'Änderung' : 'Änderungen'
+                                  } anwenden`}
+                            </span>
+                          </button>
+                        </div>
                       </div>
                     </>
                   )}
