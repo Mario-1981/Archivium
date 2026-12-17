@@ -14,7 +14,7 @@ export async function apiRequest<T = unknown>(
   options: RequestInit = {}
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
-  if (authToken) {
+  if (authToken && !headers.has('Authorization') && !headers.has('X-API-Key')) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
   if (!(options.body instanceof FormData) && options.body && !headers.has('Content-Type')) {

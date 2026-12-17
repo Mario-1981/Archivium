@@ -93,8 +93,13 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
     rawKey: string;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
-  const [copiedSnippet, setCopiedSnippet] = useState<'multipart' | 'json' | null>(null);
+  const [copiedSnippet, setCopiedSnippet] = useState<'url' | 'multipart' | 'binary' | 'json' | 'ping' | null>(null);
   const [confirmDeleteKeyId, setConfirmDeleteKeyId] = useState<number | null>(null);
+  const [testingIngest, setTestingIngest] = useState(false);
+  const [ingestTestResult, setIngestTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   // Per-user PDF password list state (max 10)
   const [pdfPasswords, setPdfPasswords] = useState<UserPdfPasswordRecord[]>([]);
@@ -110,10 +115,13 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
   const canUploadViaApi =
     user.permissions.includes('documents.write') ||
     user.permissions.includes('documents.manage_all');
-  const apiOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+  const apiOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://ihr-archivium.beispiel.de';
+  const ingestUrl = `${apiOrigin}/api/v1/ingest`;
   const snippetApiKey = newlyCreatedKey ? newlyCreatedKey.rawKey : '<IHR_API_KEY>';
-  const multipartSnippet = `curl -X POST "${apiOrigin}/api/v1/documents/upload" \\\n  -H "X-API-Key: ${snippetApiKey}" \\\n  -F "file=@/pfad/zur/rechnung.pdf" \\\n  -F "title=Eingangsrechnung" \\\n  -F "documentDate=2026-12-01" \\\n  -F "runAi=true"`;
-  const jsonSnippet = `curl -X POST "${apiOrigin}/api/v1/documents/upload" \\\n  -H "X-API-Key: ${snippetApiKey}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"title":"Notiz per API","filename":"notiz.pdf","mimeType":"application/pdf","fileBase64":"<BASE64_INHALT>","runAi":true}'`;
+  const multipartSnippet = `curl -X POST "${ingestUrl}" \\\n  -H "X-API-Key: ${snippetApiKey}" \\\n  -F "file=@/pfad/zur/rechnung.pdf" \\\n  -F "title=Eingangsrechnung"`;
+  const binarySnippet = `curl -X POST "${ingestUrl}?filename=rechnung.pdf" \\\n  -H "X-API-Key: ${snippetApiKey}" \\\n  -H "Content-Type: application/pdf" \\\n  --data-binary "@/pfad/zur/rechnung.pdf"`;
+  const jsonSnippet = `curl -X POST "${ingestUrl}" \\\n  -H "X-API-Key: ${snippetApiKey}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"title":"Notiz per API","filename":"notiz.pdf","mimeType":"application/pdf","fileBase64":"<BASE64_INHALT>"}'`;
+  const pingSnippet = `curl "${apiOrigin}/api/v1/ingest/ping" \\\n  -H "X-API-Key: ${snippetApiKey}"`;
 
   useEffect(() => {
     setDisplayName(user.display_name);
@@ -398,27 +406,98 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
   }
 
   function applyUploadKeyPreset() {
-    setApiKeyName('Dokumenten-Upload (API)');
+    setApiKeyName('HTTPS Dokumenten-Upload');
     setApiKeyExpiryDays('365');
-    const desired = ['documents.write', 'documents.read'].filter((p) =>
-      user.permissions.includes(p)
-    );
-    if (desired.length > 0) {
+    // Least privilege: only grant documents.write so the key can send documents into this user's archive
+    const writeScope = user.permissions.includes('documents.write')
+      ? ['documents.write']
+      : user.permissions.includes('documents.manage_all')
+        ? ['documents.manage_all']
+        : [];
+    if (writeScope.length > 0) {
       setApiKeyRestrictScopes(true);
-      setApiKeyScopes(desired);
+      setApiKeyScopes(writeScope);
     } else {
       setApiKeyRestrictScopes(false);
       setApiKeyScopes([]);
     }
   }
 
-  async function copyUploadSnippet(kind: 'multipart' | 'json') {
+  async function copyUploadSnippet(kind: 'url' | 'multipart' | 'binary' | 'json' | 'ping') {
+    const map: Record<typeof kind, string> = {
+      url: ingestUrl,
+      multipart: multipartSnippet,
+      binary: binarySnippet,
+      json: jsonSnippet,
+      ping: pingSnippet,
+    };
     try {
-      await navigator.clipboard.writeText(kind === 'multipart' ? multipartSnippet : jsonSnippet);
+      await navigator.clipboard.writeText(map[kind]);
       setCopiedSnippet(kind);
       setTimeout(() => setCopiedSnippet(null), 2200);
     } catch {
       // ignore clipboard error
+    }
+  }
+
+  async function handlePingIngestApi() {
+    setTestingIngest(true);
+    setIngestTestResult(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        endpoint: string;
+        canUpload: boolean;
+        maxUploadMb: number;
+        user: { id: number; username: string; displayName: string };
+      }>('/api/v1/ingest/ping', {
+        headers: newlyCreatedKey ? { 'X-API-Key': newlyCreatedKey.rawKey } : undefined,
+      });
+      setIngestTestResult({
+        ok: true,
+        message: `HTTPS-API erreichbar (${res.endpoint}) · Authentifiziert als @${res.user.username} (${res.user.displayName}) · Upload ${res.canUpload ? 'aktiv' : 'gesperrt'} (max. ${res.maxUploadMb} MB).`,
+      });
+    } catch (err: unknown) {
+      setIngestTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Verbindungstest fehlgeschlagen.',
+      });
+    } finally {
+      setTestingIngest(false);
+    }
+  }
+
+  async function handleTestFileIngest(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setTestingIngest(true);
+    setIngestTestResult(null);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const res = await apiRequest<{
+        ok: boolean;
+        asn: string;
+        title: string;
+        owner: { username: string; displayName: string };
+      }>('/api/v1/ingest', {
+        method: 'POST',
+        headers: newlyCreatedKey ? { 'X-API-Key': newlyCreatedKey.rawKey } : undefined,
+        body: form,
+      });
+      setIngestTestResult({
+        ok: true,
+        message: `Test-Upload erfolgreich: „${res.title}“ (${res.asn}) wurde @${res.owner.username} zugeteilt und in die OCR-Pipeline eingereiht.`,
+      });
+      onRefreshAll();
+    } catch (err: unknown) {
+      setIngestTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Test-Upload fehlgeschlagen.',
+      });
+    } finally {
+      setTestingIngest(false);
     }
   }
 
@@ -492,7 +571,7 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
             ['profile', 'Profil & Passwort', User],
             ['2fa', '2FA (Authenticator)', ShieldCheck],
             ['passkeys', 'Passkeys', Fingerprint],
-            ['apikeys', 'API-Keys', KeyRound],
+            ['apikeys', 'HTTPS-Upload & API', KeyRound],
             ['pdf_passwords', `PDF-Passwörter (${pdfPasswords.length}/${pdfMaxCount})`, FileLock2],
           ] as const
         ).map(([key, label, Icon]) => (
@@ -967,7 +1046,7 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
                   className="px-3 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-800 hover:bg-teal-100 dark:hover:bg-teal-900/50 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer shrink-0"
                 >
                   <Upload className="w-3.5 h-3.5" />
-                  Upload-Key vorbelegen
+                  Upload-Key vorbelegen (nur Senden)
                 </button>
               )}
             </div>
@@ -1158,16 +1237,16 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
             )}
           </div>
 
-          {/* Personal Document Upload API Documentation */}
+          {/* Simple HTTPS Document Ingest API Documentation & Tester */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4 text-xs">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                   <Terminal className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-                  Dokumente per API hochladen
+                  Einfache HTTPS-Upload-API (automatisch @{user.username} zugeteilt)
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Jeder Benutzer mit Schreibrecht kann Dokumente per REST-API direkt in sein persönliches Archiv hochladen (Multipart-Datei-Upload oder JSON mit Base64/Text).
+                  Senden Sie PDFs, Scans oder Bilder per einfachem HTTPS-POST/PUT an Ihren Archivium-Endpunkt (z. B. über curl, Apple Kurzbefehle, Scanner, Home Assistant oder n8n). Jedes gesendete Dokument wird anhand Ihres persönlichen API-Keys automatisch Ihrem Konto (<strong>@{user.username}</strong>) als Eigentümer zugeteilt.
                 </p>
               </div>
               <span
@@ -1184,15 +1263,76 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
             {!canUploadViaApi && (
               <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-300">
                 Ihrem Konto fehlt aktuell das Recht „Dokumente hochladen &amp; bearbeiten“ (
-                <span className="font-mono">documents.write</span>). Ein Administrator muss dieses Recht Ihrem Konto oder einer Ihrer Gruppen zuweisen, bevor API-Uploads angenommen werden.
+                <span className="font-mono">documents.write</span>). Ein Administrator muss dieses Recht Ihrem Konto oder einer Ihrer Gruppen zuweisen, bevor HTTPS-Uploads angenommen werden.
               </div>
             )}
+
+            {/* Endpoint URL & Live Test Bar */}
+            <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                <div className="flex-1 min-w-0">
+                  <span className="block text-[10px] uppercase tracking-wider font-semibold text-slate-500 dark:text-slate-400 mb-0.5">
+                    HTTPS-Endpunkt (POST oder PUT)
+                  </span>
+                  <code className="block font-mono text-xs text-slate-900 dark:text-slate-100 break-all">
+                    {ingestUrl}
+                  </code>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void copyUploadSnippet('url')}
+                    className="px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedSnippet === 'url' ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    {copiedSnippet === 'url' ? 'URL kopiert' : 'URL kopieren'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={testingIngest}
+                    onClick={() => void handlePingIngestApi()}
+                    className="px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer disabled:opacity-50"
+                  >
+                    {testingIngest ? 'Prüfe…' : 'Verbindung testen'}
+                  </button>
+                  {canUploadViaApi && (
+                    <label className="px-2.5 py-1.5 text-[11px] font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md flex items-center gap-1 cursor-pointer">
+                      <input
+                        type="file"
+                        accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,application/pdf,image/*"
+                        disabled={testingIngest}
+                        onChange={(e) => void handleTestFileIngest(e)}
+                        className="hidden"
+                      />
+                      <Upload className="w-3.5 h-3.5" />
+                      Test-Datei senden
+                    </label>
+                  )}
+                </div>
+              </div>
+
+              {ingestTestResult && (
+                <div
+                  className={`p-2.5 rounded-md text-xs border ${
+                    ingestTestResult.ok
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900 text-emerald-800 dark:text-emerald-300'
+                      : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900 text-red-800 dark:text-red-300'
+                  }`}
+                >
+                  {ingestTestResult.message}
+                </div>
+              )}
+            </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-medium text-slate-700 dark:text-slate-300">
-                    1. Datei-Upload (multipart/form-data)
+                    1. Einfacher Datei-Upload (Multipart)
                   </span>
                   <button
                     type="button"
@@ -1215,7 +1355,30 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-medium text-slate-700 dark:text-slate-300">
-                    2. JSON-Upload (Base64 oder textContent)
+                    2. Direkter Binär-Upload (Kurzbefehle, Scanner, n8n)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void copyUploadSnippet('binary')}
+                    className="px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedSnippet === 'binary' ? (
+                      <Check className="w-3 h-3 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    {copiedSnippet === 'binary' ? 'Kopiert' : 'Kopieren'}
+                  </button>
+                </div>
+                <pre className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] leading-relaxed text-slate-800 dark:text-slate-200 overflow-x-auto">
+                  {binarySnippet}
+                </pre>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    3. JSON-Upload (Base64 oder textContent)
                   </span>
                   <button
                     type="button"
@@ -1234,30 +1397,48 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
                   {jsonSnippet}
                 </pre>
               </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    4. API-Key &amp; Benutzerzuordnung prüfen (Ping)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void copyUploadSnippet('ping')}
+                    className="px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedSnippet === 'ping' ? (
+                      <Check className="w-3 h-3 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    {copiedSnippet === 'ping' ? 'Kopiert' : 'Kopieren'}
+                  </button>
+                </div>
+                <pre className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] leading-relaxed text-slate-800 dark:text-slate-200 overflow-x-auto">
+                  {pingSnippet}
+                </pre>
+              </div>
             </div>
 
             <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-1 pt-2 border-t border-slate-100 dark:border-slate-800">
               <p>
-                <span className="font-medium text-slate-700 dark:text-slate-300">Endpunkte:</span>{' '}
-                <code className="font-mono">POST /api/v1/documents/upload</code> oder{' '}
-                <code className="font-mono">POST /api/v1/documents</code> · Authentifizierung via{' '}
-                <code className="font-mono">X-API-Key</code> oder{' '}
-                <code className="font-mono">Authorization: Bearer</code>.
+                <span className="font-medium text-slate-700 dark:text-slate-300">Authentifizierung:</span>{' '}
+                Header <code className="font-mono">X-API-Key: arc_...</code>,{' '}
+                <code className="font-mono">Authorization: Bearer arc_...</code> oder{' '}
+                <code className="font-mono">Authorization: Token arc_...</code> (niemals als URL-Parameter).
               </p>
               <p>
                 <span className="font-medium text-slate-700 dark:text-slate-300">
-                  Unterstützte Felder:
+                  Optionale Felder / Header / Query:
                 </span>{' '}
-                <code className="font-mono">file</code> (oder <code className="font-mono">document</code>
-                ), <code className="font-mono">fileBase64</code> +{' '}
-                <code className="font-mono">filename</code>/<code className="font-mono">mimeType</code>,{' '}
-                <code className="font-mono">textContent</code>, <code className="font-mono">title</code>
-                , <code className="font-mono">documentDate</code> (JJJJ-MM-TT),{' '}
-                <code className="font-mono">correspondentId</code>,{' '}
-                <code className="font-mono">documentTypeId</code>,{' '}
-                <code className="font-mono">tagIds</code>, <code className="font-mono">pdfPassword</code>{' '}
-                (optional, einmalig), <code className="font-mono">runAi</code> (max. 25 MB; OCR &amp;
-                KI-Pipeline starten automatisch).
+                <code className="font-mono">filename</code> (<code className="font-mono">X-Filename</code>),{' '}
+                <code className="font-mono">title</code> (<code className="font-mono">X-Document-Title</code>),{' '}
+                <code className="font-mono">documentDate</code> (JJJJ-MM-TT),{' '}
+                <code className="font-mono">pdfPassword</code> (<code className="font-mono">X-Pdf-Password</code>, einmalig),{' '}
+                <code className="font-mono">runAi</code> (true/false) · Max. 25 MB; Eigentümer ist auf{' '}
+                <code className="font-mono">/api/v1/ingest</code> immer fest der Inhaber des API-Keys.
               </p>
             </div>
           </div>

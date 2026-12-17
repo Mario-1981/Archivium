@@ -198,13 +198,11 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
     fileSize: MAX_UPLOAD_BYTES,
+    files: 1,
   },
 });
 
-const uploadMiddleware = upload.fields([
-  { name: 'file', maxCount: 1 },
-  { name: 'document', maxCount: 1 },
-]);
+const uploadMiddleware = upload.any();
 
 function inferMimeFromFilename(filename: string, fallback = 'application/octet-stream'): string {
   const ext = path.extname(filename || '').toLowerCase();
@@ -233,6 +231,102 @@ function inferMimeFromFilename(filename: string, fallback = 'application/octet-s
   }
 }
 
+function inferExtFromMime(mime: string): string {
+  const clean = (mime || '').toLowerCase().split(';')[0].trim();
+  switch (clean) {
+    case 'application/pdf':
+      return '.pdf';
+    case 'image/png':
+      return '.png';
+    case 'image/jpeg':
+    case 'image/jpg':
+      return '.jpg';
+    case 'image/webp':
+      return '.webp';
+    case 'image/gif':
+      return '.gif';
+    case 'text/plain':
+      return '.txt';
+    case 'text/markdown':
+      return '.md';
+    case 'text/csv':
+      return '.csv';
+    case 'application/json':
+      return '.json';
+    default:
+      return '.bin';
+  }
+}
+
+function detectMimeFromMagicBytes(buf: Buffer): string | null {
+  if (!buf || buf.length < 4) return null;
+  // PDF: %PDF-
+  if (buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-') {
+    return 'application/pdf';
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    return 'image/png';
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // GIF: GIF87a / GIF89a
+  if (buf.length >= 6) {
+    const head = buf.subarray(0, 6).toString('ascii');
+    if (head === 'GIF87a' || head === 'GIF89a') return 'image/gif';
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
+
+function extractFilenameFromHeadersOrQuery(req: Request): string {
+  const fromQuery = typeof req.query.filename === 'string' ? req.query.filename.trim() : '';
+  if (fromQuery) return path.basename(fromQuery).replace(/[\r\n\0]/g, '').slice(0, 240);
+
+  const xFilename = typeof req.headers['x-filename'] === 'string' ? req.headers['x-filename'].trim() : '';
+  if (xFilename) {
+    let decoded = xFilename;
+    try {
+      decoded = decodeURIComponent(xFilename);
+    } catch {
+      // keep raw value
+    }
+    return path.basename(decoded).replace(/[\r\n\0]/g, '').slice(0, 240);
+  }
+
+  const cd = typeof req.headers['content-disposition'] === 'string' ? req.headers['content-disposition'] : '';
+  if (cd) {
+    const utf8Match = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(cd);
+    if (utf8Match?.[1]) {
+      try {
+        return path.basename(decodeURIComponent(utf8Match[1].trim())).replace(/[\r\n\0]/g, '').slice(0, 240);
+      } catch {
+        // fall through
+      }
+    }
+    const plainMatch = /filename\s*=\s*"?([^";]+)"?/i.exec(cd);
+    if (plainMatch?.[1]) {
+      return path.basename(plainMatch[1].trim()).replace(/[\r\n\0]/g, '').slice(0, 240);
+    }
+  }
+  return '';
+}
+
 async function createSession(db: DbAdapter, userId: number, pending2fa = false): Promise<string> {
   const token = generateSessionToken();
   const tokenHash = hashToken(token);
@@ -250,8 +344,10 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
   const xApiKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
 
   let rawToken = '';
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    rawToken = authHeader.slice('Bearer '.length).trim();
+  if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+    rawToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+  } else if (authHeader && /^Token\s+/i.test(authHeader)) {
+    rawToken = authHeader.replace(/^Token\s+/i, '').trim();
   } else if (xApiKey) {
     rawToken = xApiKey;
   }
@@ -582,8 +678,11 @@ async function startServer(): Promise<void> {
   const defaultJsonParser = express.json({ limit: '5mb' });
   app.use((req, res, next) => {
     if (
-      req.method === 'POST' &&
-      (req.path === '/api/v1/documents' || req.path === '/api/v1/documents/upload')
+      (req.method === 'POST' &&
+        (req.path === '/api/v1/documents' ||
+          req.path === '/api/v1/documents/upload' ||
+          req.path === '/api/v1/ingest')) ||
+      (req.method === 'PUT' && req.path === '/api/v1/ingest')
     ) {
       next();
       return;
@@ -2246,6 +2345,10 @@ async function startServer(): Promise<void> {
   });
 
   const uploadJsonParser = express.json({ limit: '36mb' });
+  const uploadRawParser = express.raw({
+    type: () => true,
+    limit: MAX_UPLOAD_BYTES,
+  });
 
   const parseDocumentUploadBody = (req: Request, res: Response, next: NextFunction): void => {
     const ct = (req.headers['content-type'] || '').toLowerCase();
@@ -2254,6 +2357,10 @@ async function startServer(): Promise<void> {
         if (err) {
           if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
             res.status(413).json({ error: 'Datei überschreitet das Maximum von 25 MB.' });
+            return;
+          }
+          if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_COUNT') {
+            res.status(400).json({ error: 'Bitte genau eine Datei pro Anfrage senden.' });
             return;
           }
           res.status(400).json({
@@ -2275,72 +2382,172 @@ async function startServer(): Promise<void> {
       });
       return;
     }
-    next();
-  };
-
-  const handleDocumentUpload = async (req: AuthedRequest, res: Response): Promise<void> => {
-    try {
-      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-      const filesMap = req.files as Record<string, Express.Multer.File[]> | undefined;
-      const uploadedFile = req.file || filesMap?.file?.[0] || filesMap?.document?.[0] || null;
-
-      const titleInput = typeof body.title === 'string' ? body.title.trim().slice(0, 300) : '';
-      const textContent = typeof body.textContent === 'string' ? body.textContent.trim() : '';
-      const fileBase64Raw = typeof body.fileBase64 === 'string' ? body.fileBase64.trim() : '';
-      const documentDateRaw = typeof body.documentDate === 'string' ? body.documentDate.trim() : '';
-      const documentDate = /^\d{4}-\d{2}-\d{2}$/.test(documentDateRaw) ? documentDateRaw : null;
-      const runAi = body.runAi !== 'false' && body.runAi !== false;
-      const oneTimePdfPassword =
-        typeof body.pdfPassword === 'string' && body.pdfPassword.length > 0
-          ? body.pdfPassword.slice(0, 256)
-          : null;
-
-      if (!uploadedFile && !fileBase64Raw && !textContent) {
-        res.status(400).json({
+    uploadRawParser(req, res, (err: unknown) => {
+      if (err) {
+        const status =
+          typeof err === 'object' && err !== null && 'status' in err && Number((err as { status?: unknown }).status) === 413
+            ? 413
+            : 400;
+        res.status(status).json({
           error:
-            'Bitte eine Datei (multipart „file“/„document“ oder JSON „fileBase64“) hochladen oder „textContent“ übergeben.',
+            status === 413
+              ? 'Datei überschreitet das Maximum von 25 MB.'
+              : 'Ungültiger Datei-Payload beim Upload.',
         });
         return;
       }
+      next();
+    });
+  };
 
-      // Determine owner BEFORE PDF decryption so a user's personal password list
-      // is ONLY auto-attempted for their own documents (never across users).
-      let finalOwnerId = req.user!.id;
-      const rawOwnerId = body.ownerId !== undefined && body.ownerId !== '' ? Number(body.ownerId) : null;
-      if (
-        rawOwnerId !== null &&
-        Number.isInteger(rawOwnerId) &&
-        rawOwnerId > 0 &&
-        (hasPermission(req.user!, 'documents.assign') ||
-          hasPermission(req.user!, 'documents.manage_all'))
-      ) {
-        const ownerRow = await db.get<{ id: number }>('SELECT id FROM users WHERE id = ?', [
-          rawOwnerId,
-        ]);
-        if (ownerRow) {
-          finalOwnerId = ownerRow.id;
+  const createDocumentUploadHandler =
+    (options: { forceCallerAsOwner?: boolean; includeSimpleSummary?: boolean } = {}) =>
+    async (req: AuthedRequest, res: Response): Promise<void> => {
+      try {
+        const rawBinaryBuffer =
+          Buffer.isBuffer(req.body) && req.body.length > 0 ? req.body : null;
+        const body = (
+          !Buffer.isBuffer(req.body) && req.body && typeof req.body === 'object' ? req.body : {}
+        ) as Record<string, unknown>;
+
+        let uploadedFile: Express.Multer.File | null = req.file || null;
+        if (!uploadedFile && Array.isArray(req.files) && req.files.length > 0) {
+          uploadedFile = req.files[0];
+        } else if (!uploadedFile && req.files && !Array.isArray(req.files)) {
+          const filesMap = req.files as Record<string, Express.Multer.File[]>;
+          uploadedFile =
+            filesMap.file?.[0] ||
+            filesMap.document?.[0] ||
+            Object.values(filesMap)[0]?.[0] ||
+            null;
         }
-      }
 
-      const asn = await generateNextAsn(db);
-      let originalFilename = `${titleInput || asn}.txt`;
-      let storedFilename: string | null = null;
-      let mimeType = 'text/plain';
-      let fileSize = Buffer.byteLength(textContent, 'utf8');
-      let checksum = '';
-      let fileBufferToStore: Buffer | null = null;
-      let safeExt = '.bin';
+        const headerTitle =
+          typeof req.headers['x-document-title'] === 'string'
+            ? req.headers['x-document-title']
+            : typeof req.headers['x-title'] === 'string'
+              ? req.headers['x-title']
+              : '';
+        const queryTitle = typeof req.query.title === 'string' ? req.query.title : '';
+        const titleInput = (
+          typeof body.title === 'string' && body.title.trim()
+            ? body.title
+            : queryTitle || headerTitle
+        )
+          .trim()
+          .slice(0, 300);
 
-      if (uploadedFile) {
-        originalFilename = path.basename(uploadedFile.originalname || `${asn}.bin`).slice(0, 240);
-        const ext = path.extname(originalFilename).toLowerCase();
-        safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.bin';
-        mimeType =
-          uploadedFile.mimetype && uploadedFile.mimetype !== 'application/octet-stream'
-            ? uploadedFile.mimetype
-            : inferMimeFromFilename(originalFilename, 'application/octet-stream');
-        fileBufferToStore = uploadedFile.buffer;
-      } else if (fileBase64Raw) {
+        const textContent = typeof body.textContent === 'string' ? body.textContent.trim() : '';
+        const fileBase64Raw = typeof body.fileBase64 === 'string' ? body.fileBase64.trim() : '';
+
+        const headerDate =
+          typeof req.headers['x-document-date'] === 'string' ? req.headers['x-document-date'] : '';
+        const queryDate = typeof req.query.documentDate === 'string' ? req.query.documentDate : '';
+        const documentDateRaw = (
+          typeof body.documentDate === 'string' && body.documentDate.trim()
+            ? body.documentDate
+            : queryDate || headerDate
+        ).trim();
+        const documentDate = /^\d{4}-\d{2}-\d{2}$/.test(documentDateRaw) ? documentDateRaw : null;
+
+        const rawRunAi =
+          body.runAi !== undefined
+            ? body.runAi
+            : req.query.runAi !== undefined
+              ? req.query.runAi
+              : req.headers['x-run-ai'];
+        const runAi = rawRunAi !== 'false' && rawRunAi !== false && rawRunAi !== '0';
+
+        const headerPdfPassword =
+          typeof req.headers['x-pdf-password'] === 'string' ? req.headers['x-pdf-password'] : '';
+        const oneTimePdfPassword =
+          typeof body.pdfPassword === 'string' && body.pdfPassword.length > 0
+            ? body.pdfPassword.slice(0, 256)
+            : headerPdfPassword.length > 0
+              ? headerPdfPassword.slice(0, 256)
+              : null;
+
+        if (!uploadedFile && !rawBinaryBuffer && !fileBase64Raw && !textContent) {
+          res.status(400).json({
+            error:
+              'Bitte eine Datei senden (multipart/form-data, direkter Binär-Body z. B. application/pdf oder JSON fileBase64/textContent).',
+          });
+          return;
+        }
+
+        // Determine owner BEFORE PDF decryption so a user's personal password list
+        // is ONLY auto-attempted for their own documents (never across users).
+        let finalOwnerId = req.user!.id;
+        const rawOwnerId =
+          !options.forceCallerAsOwner && body.ownerId !== undefined && body.ownerId !== ''
+            ? Number(body.ownerId)
+            : null;
+        if (
+          rawOwnerId !== null &&
+          Number.isInteger(rawOwnerId) &&
+          rawOwnerId > 0 &&
+          (hasPermission(req.user!, 'documents.assign') ||
+            hasPermission(req.user!, 'documents.manage_all'))
+        ) {
+          const ownerRow = await db.get<{ id: number }>('SELECT id FROM users WHERE id = ?', [
+            rawOwnerId,
+          ]);
+          if (ownerRow) {
+            finalOwnerId = ownerRow.id;
+          }
+        }
+
+        const asn = await generateNextAsn(db);
+        let originalFilename = `${titleInput || asn}.txt`;
+        let storedFilename: string | null = null;
+        let mimeType = 'text/plain';
+        let fileSize = Buffer.byteLength(textContent, 'utf8');
+        let checksum = '';
+        let fileBufferToStore: Buffer | null = null;
+        let safeExt = '.bin';
+
+        if (uploadedFile) {
+          originalFilename = path
+            .basename(uploadedFile.originalname || `${asn}.bin`)
+            .replace(/[\r\n\0]/g, '')
+            .slice(0, 240);
+          const magicMime = detectMimeFromMagicBytes(uploadedFile.buffer);
+          mimeType =
+            uploadedFile.mimetype && uploadedFile.mimetype !== 'application/octet-stream'
+              ? uploadedFile.mimetype.toLowerCase().split(';')[0].trim()
+              : magicMime || inferMimeFromFilename(originalFilename, 'application/octet-stream');
+          const ext = path.extname(originalFilename).toLowerCase();
+          const fallbackExt = inferExtFromMime(mimeType);
+          safeExt = ALLOWED_EXTENSIONS.has(ext)
+            ? ext
+            : ALLOWED_EXTENSIONS.has(fallbackExt)
+              ? fallbackExt
+              : '.bin';
+          fileBufferToStore = uploadedFile.buffer;
+        } else if (rawBinaryBuffer) {
+          if (rawBinaryBuffer.length > MAX_UPLOAD_BYTES) {
+            res.status(413).json({ error: 'Datei überschreitet das Maximum von 25 MB.' });
+            return;
+          }
+          const rawCt = (req.headers['content-type'] || '').toLowerCase().split(';')[0].trim();
+          const hintedFilename = extractFilenameFromHeadersOrQuery(req);
+          const magicMime = detectMimeFromMagicBytes(rawBinaryBuffer);
+          mimeType =
+            magicMime ||
+            (rawCt && rawCt !== 'application/octet-stream' && rawCt !== 'application/x-www-form-urlencoded'
+              ? rawCt
+              : inferMimeFromFilename(hintedFilename, 'application/octet-stream'));
+          const extFromHint = path.extname(hintedFilename).toLowerCase();
+          const extFromMime = inferExtFromMime(mimeType);
+          safeExt = ALLOWED_EXTENSIONS.has(extFromHint)
+            ? extFromHint
+            : ALLOWED_EXTENSIONS.has(extFromMime)
+              ? extFromMime
+              : '.bin';
+          originalFilename =
+            hintedFilename || `${titleInput || asn}${safeExt === '.bin' ? '.pdf' : safeExt}`;
+          fileBufferToStore = rawBinaryBuffer;
+        } else if (fileBase64Raw) {
         // Strip optional data URI prefix (e.g. data:application/pdf;base64,...)
         const dataUriMatch = /^data:([^;]+);base64,(.+)$/i.exec(fileBase64Raw);
         const rawB64 = dataUriMatch ? dataUriMatch[2] : fileBase64Raw;
@@ -2555,6 +2762,28 @@ async function startServer(): Promise<void> {
         docId,
       ]);
       const [enriched] = docRow ? await enrichDocuments(db, [docRow], req.user!) : [];
+      if (options.includeSimpleSummary) {
+        res.status(201).json({
+          ok: true,
+          id: docId,
+          asn,
+          title,
+          originalFilename,
+          mimeType,
+          fileSize,
+          owner: {
+            id: req.user!.id,
+            username: req.user!.username,
+            displayName: req.user!.display_name,
+          },
+          ocrStatus: initialOcrStatus,
+          queuedJobs: jobIds,
+          pdfPasswordRequired,
+          pdfUnlockedBy,
+          document: enriched,
+        });
+        return;
+      }
       res.status(201).json({
         document: enriched,
         queuedJobs: jobIds,
@@ -2566,6 +2795,12 @@ async function startServer(): Promise<void> {
       res.status(500).json({ error: 'Dokument konnte nicht gespeichert werden.' });
     }
   };
+
+  const handleDocumentUpload = createDocumentUploadHandler();
+  const handleSimpleIngestUpload = createDocumentUploadHandler({
+    forceCallerAsOwner: true,
+    includeSimpleSummary: true,
+  });
 
   app.post(
     '/api/v1/documents',
@@ -2581,6 +2816,41 @@ async function startServer(): Promise<void> {
     requireAnyPermission(['documents.write', 'documents.manage_all']),
     parseDocumentUploadBody,
     handleDocumentUpload
+  );
+
+  // Simple HTTPS Document Ingest API — always assigns incoming documents to the authenticated user
+  app.get('/api/v1/ingest/ping', requireAuth, (req: AuthedRequest, res) => {
+    const canUpload =
+      hasPermission(req.user!, 'documents.write') ||
+      hasPermission(req.user!, 'documents.manage_all');
+    res.json({
+      ok: true,
+      endpoint: '/api/v1/ingest',
+      acceptedMethods: ['POST', 'PUT'],
+      maxUploadMb: Math.round(MAX_UPLOAD_BYTES / (1024 * 1024)),
+      canUpload,
+      user: {
+        id: req.user!.id,
+        username: req.user!.username,
+        displayName: req.user!.display_name,
+      },
+    });
+  });
+
+  app.post(
+    '/api/v1/ingest',
+    requireAuth,
+    requireAnyPermission(['documents.write', 'documents.manage_all']),
+    parseDocumentUploadBody,
+    handleSimpleIngestUpload
+  );
+
+  app.put(
+    '/api/v1/ingest',
+    requireAuth,
+    requireAnyPermission(['documents.write', 'documents.manage_all']),
+    parseDocumentUploadBody,
+    handleSimpleIngestUpload
   );
 
   // Optional Vision-LLM refinement for mobile/tablet photo document scanner
