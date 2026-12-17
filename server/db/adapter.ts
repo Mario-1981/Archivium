@@ -269,6 +269,9 @@ CREATE TABLE IF NOT EXISTS email_accounts (
   run_ai_pipeline INTEGER NOT NULL DEFAULT 1,
   default_tag_id INTEGER REFERENCES tags(id) ON DELETE SET NULL,
   enabled INTEGER NOT NULL DEFAULT 1,
+  managed_by_admin INTEGER NOT NULL DEFAULT 0,
+  locked_fields_json TEXT NOT NULL DEFAULT '[]',
+  created_by_admin_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
   last_polled_at TEXT,
   last_poll_status TEXT NOT NULL DEFAULT 'idle',
   last_poll_message TEXT NOT NULL DEFAULT '',
@@ -625,6 +628,9 @@ CREATE TABLE IF NOT EXISTS email_accounts (
   run_ai_pipeline TINYINT(1) NOT NULL DEFAULT 1,
   default_tag_id BIGINT NULL,
   enabled TINYINT(1) NOT NULL DEFAULT 1,
+  managed_by_admin TINYINT(1) NOT NULL DEFAULT 0,
+  locked_fields_json TEXT NOT NULL DEFAULT '[]',
+  created_by_admin_id BIGINT NULL,
   last_polled_at VARCHAR(64) NULL,
   last_poll_status VARCHAR(32) NOT NULL DEFAULT 'idle',
   last_poll_message TEXT NOT NULL DEFAULT '',
@@ -632,6 +638,7 @@ CREATE TABLE IF NOT EXISTS email_accounts (
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_ea_owner FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
   CONSTRAINT fk_ea_tag FOREIGN KEY (default_tag_id) REFERENCES tags(id) ON DELETE SET NULL,
+  CONSTRAINT fk_ea_admin FOREIGN KEY (created_by_admin_id) REFERENCES users(id) ON DELETE SET NULL,
   INDEX idx_ea_owner (owner_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1481,6 +1488,15 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
       if (!mailNames.has('imap_password_enc')) {
         await adapter.exec("ALTER TABLE email_accounts ADD COLUMN imap_password_enc TEXT NOT NULL DEFAULT ''");
       }
+      if (!mailNames.has('managed_by_admin')) {
+        await adapter.exec('ALTER TABLE email_accounts ADD COLUMN managed_by_admin INTEGER NOT NULL DEFAULT 0');
+      }
+      if (!mailNames.has('locked_fields_json')) {
+        await adapter.exec("ALTER TABLE email_accounts ADD COLUMN locked_fields_json TEXT NOT NULL DEFAULT '[]'");
+      }
+      if (!mailNames.has('created_by_admin_id')) {
+        await adapter.exec('ALTER TABLE email_accounts ADD COLUMN created_by_admin_id INTEGER REFERENCES users(id) ON DELETE SET NULL');
+      }
     }
 
     // 10. Ensure permanent tamper-proof email_processed_messages ledger exists
@@ -1729,6 +1745,20 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
         await adapter.exec('ALTER TABLE email_accounts ADD COLUMN imap_password_enc TEXT NULL');
       }
     }
+    if (!mailColNamesMaria.has('managed_by_admin')) {
+      await adapter.exec('ALTER TABLE email_accounts ADD COLUMN managed_by_admin TINYINT(1) NOT NULL DEFAULT 0');
+    }
+    if (!mailColNamesMaria.has('locked_fields_json')) {
+      try {
+        await adapter.exec("ALTER TABLE email_accounts ADD COLUMN locked_fields_json TEXT NOT NULL DEFAULT '[]'");
+      } catch {
+        await adapter.exec('ALTER TABLE email_accounts ADD COLUMN locked_fields_json TEXT NULL');
+        await adapter.run("UPDATE email_accounts SET locked_fields_json = '[]' WHERE locked_fields_json IS NULL");
+      }
+    }
+    if (!mailColNamesMaria.has('created_by_admin_id')) {
+      await adapter.exec('ALTER TABLE email_accounts ADD COLUMN created_by_admin_id BIGINT NULL');
+    }
   }
 
   const mariaAdapter = adapter instanceof MariaDbAdapter ? adapter : null;
@@ -1821,6 +1851,7 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
     { table: 'async_jobs', column: 'result_summary', sqlType: 'TEXT', defaultValue: '' },
     { table: 'async_jobs', column: 'error_message', sqlType: 'TEXT', defaultValue: '' },
     { table: 'email_accounts', column: 'imap_password_enc', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'email_accounts', column: 'locked_fields_json', sqlType: 'TEXT', defaultValue: '[]' },
     { table: 'email_accounts', column: 'sender_filter', sqlType: 'TEXT', defaultValue: '' },
     { table: 'email_accounts', column: 'subject_filter', sqlType: 'TEXT', defaultValue: '' },
     { table: 'email_accounts', column: 'email_pdf_keywords', sqlType: 'TEXT', defaultValue: '' },

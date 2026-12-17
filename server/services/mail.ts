@@ -43,6 +43,56 @@ export interface EmailLedgerPurgeResult {
   remainingLogs: number;
 }
 
+export const LOCKABLE_MAIL_FIELDS = [
+  'name',
+  'email_address',
+  'imap_host',
+  'imap_port',
+  'imap_security',
+  'imap_username',
+  'password',
+  'folder',
+  'only_unread',
+  'sender_filter',
+  'subject_filter',
+  'attachment_only',
+  'save_matching_email_as_pdf',
+  'email_pdf_keywords',
+  'post_action',
+  'move_to_folder',
+  'auto_poll_minutes',
+  'run_ai_pipeline',
+  'default_tag_id',
+  'enabled',
+] as const;
+
+export type LockableMailField = (typeof LOCKABLE_MAIL_FIELDS)[number];
+
+export const LOCKABLE_MAIL_FIELD_SET = new Set<string>(LOCKABLE_MAIL_FIELDS);
+
+export const MAIL_FIELD_LABELS_DE: Record<LockableMailField, string> = {
+  name: 'Bezeichnung',
+  email_address: 'E-Mail-Adresse',
+  imap_host: 'IMAP-Server',
+  imap_port: 'IMAP-Port',
+  imap_security: 'Verschlüsselung',
+  imap_username: 'IMAP-Benutzername',
+  password: 'IMAP-Passwort',
+  folder: 'IMAP-Ordner',
+  only_unread: 'Nur ungelesene E-Mails',
+  sender_filter: 'Absender-Filter',
+  subject_filter: 'Betreff-Filter',
+  attachment_only: 'Nur E-Mails mit Anhängen',
+  save_matching_email_as_pdf: 'Rechnungs-E-Mails als PDF',
+  email_pdf_keywords: 'E-Mail-als-PDF-Schlagwörter',
+  post_action: 'Aktion nach Import',
+  move_to_folder: 'Zielordner',
+  auto_poll_minutes: 'Abruf-Intervall',
+  run_ai_pipeline: 'KI-Analyse',
+  default_tag_id: 'Standard-Tag',
+  enabled: 'Aktiviert-Status',
+};
+
 export interface EmailAccountRow {
   id: number;
   owner_id: number;
@@ -66,11 +116,57 @@ export interface EmailAccountRow {
   run_ai_pipeline: number;
   default_tag_id: number | null;
   enabled: number;
+  managed_by_admin?: number;
+  locked_fields_json?: string | null;
+  created_by_admin_id?: number | null;
   last_polled_at: string | null;
   last_poll_status: string;
   last_poll_message: string;
   total_imported_docs: number;
   created_at: string;
+}
+
+export function parseLockedMailFields(rawJson: string | null | undefined, managedByAdmin: boolean): string[] {
+  if (!managedByAdmin) return [];
+  if (!rawJson) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed)) return [];
+    if (parsed.includes('*')) return ['*'];
+    const valid: string[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (typeof item === 'string' && LOCKABLE_MAIL_FIELD_SET.has(item) && !seen.has(item)) {
+        seen.add(item);
+        valid.push(item);
+      }
+    }
+    return valid;
+  } catch {
+    return [];
+  }
+}
+
+export function isMailAccountFullyLocked(lockedFields: string[], managedByAdmin: boolean): boolean {
+  if (!managedByAdmin) return false;
+  if (lockedFields.includes('*')) return true;
+  return LOCKABLE_MAIL_FIELDS.every((f) => lockedFields.includes(f));
+}
+
+export function isMailFieldLocked(
+  lockedFields: string[],
+  managedByAdmin: boolean,
+  field: LockableMailField
+): boolean {
+  if (!managedByAdmin) return false;
+  return lockedFields.includes('*') || lockedFields.includes(field);
+}
+
+export function isMailAccountConnectionComplete(
+  account: Pick<EmailAccountRow, 'imap_host' | 'imap_username'>,
+  hasPassword: boolean
+): boolean {
+  return Boolean(account.imap_host?.trim() && account.imap_username?.trim() && hasPassword);
 }
 
 export interface EmailImportLogRow {
@@ -1411,6 +1507,12 @@ export async function pollEmailAccount(
     throw new Error('Für dieses Postfach läuft bereits ein aktiver Abruf.');
   }
 
+  if (!account.imap_host?.trim() || !account.imap_username?.trim()) {
+    throw new Error(
+      'Dieses teil-vorkonfigurierte Postfach ist noch nicht vollständig eingerichtet. Bitte ergänzen Sie zuerst die freigegebenen IMAP-Zugangsdaten.'
+    );
+  }
+
   const password = await resolveMailPassword(db, account, options?.overridePassword);
   if (!password) {
     const inspected = inspectRowEncryptedSecret(
@@ -1742,7 +1844,8 @@ export async function runDueEmailPolls(db: DbAdapter): Promise<void> {
   const nowMs = Date.now();
   for (const acc of accounts) {
     if (activePollLocks.has(acc.id)) continue;
-    const { hasPassword } = hasMailAccountPassword(acc.id);
+    if (!acc.imap_host?.trim() || !acc.imap_username?.trim()) continue;
+    const { hasPassword } = hasMailAccountPassword(acc);
     if (!hasPassword) continue;
 
     const lastMs = acc.last_polled_at ? Date.parse(acc.last_polled_at) : 0;

@@ -9,6 +9,7 @@ export interface AuthUser {
   group_names?: string[];
   totp_enabled: boolean;
   is_active: boolean;
+  assigned_mail_accounts_count?: number;
 }
 
 export interface DirectoryUser {
@@ -175,6 +176,28 @@ export interface CalendarFeedSettings {
 export type ImapSecurityMode = 'tls' | 'starttls' | 'none';
 export type MailPostAction = 'mark_read' | 'none' | 'move_folder' | 'delete';
 
+export type LockableMailField =
+  | 'name'
+  | 'email_address'
+  | 'imap_host'
+  | 'imap_port'
+  | 'imap_security'
+  | 'imap_username'
+  | 'password'
+  | 'folder'
+  | 'only_unread'
+  | 'sender_filter'
+  | 'subject_filter'
+  | 'attachment_only'
+  | 'save_matching_email_as_pdf'
+  | 'email_pdf_keywords'
+  | 'post_action'
+  | 'move_to_folder'
+  | 'auto_poll_minutes'
+  | 'run_ai_pipeline'
+  | 'default_tag_id'
+  | 'enabled';
+
 export interface EmailAccountRecord {
   id: number;
   owner_id: number;
@@ -201,6 +224,14 @@ export interface EmailAccountRecord {
   default_tag_name: string | null;
   default_tag_color: string | null;
   enabled: boolean;
+  managed_by_admin: boolean;
+  locked_fields: string[];
+  is_fully_locked: boolean;
+  is_partially_preconfigured: boolean;
+  is_complete: boolean;
+  created_by_admin_name?: string | null;
+  can_edit: boolean;
+  can_delete: boolean;
   last_polled_at: string | null;
   last_poll_status: 'idle' | 'ok' | 'error' | string;
   last_poll_message: string;
@@ -211,6 +242,13 @@ export interface EmailAccountRecord {
   password_stored_in_db?: boolean;
   password_decryption_unavailable?: boolean;
   created_at: string;
+}
+
+export interface MailAccountBulkImportResult {
+  ok: boolean;
+  importedCount: number;
+  errors: string[];
+  accounts: EmailAccountRecord[];
 }
 
 export interface EmailImportLogRecord {
@@ -706,6 +744,7 @@ export const PERMISSION_LABELS: Record<string, string> = {
   'documents.manage_all': 'Alle Dokumente & Kalender verwalten (Vollzugriff)',
   'calendar.read': 'Kalender einsehen',
   'calendar.write': 'Kalendertermine verwalten',
+  'mail.configure': 'E-Mail-Abruf selbst einrichten & verwalten',
   'users.manage': 'Benutzer verwalten',
   'groups.manage': 'Gruppen verwalten',
   'ai.manage': 'KI-Pipeline steuern',

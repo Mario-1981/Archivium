@@ -12,6 +12,7 @@ export const ALL_PERMISSIONS = [
   'documents.manage_all',
   'calendar.read',
   'calendar.write',
+  'mail.configure',
   'users.manage',
   'groups.manage',
   'ai.manage',
@@ -31,6 +32,7 @@ export interface AuthUser {
   group_names: string[];
   totp_enabled: boolean;
   is_active: boolean;
+  assigned_mail_accounts_count?: number;
 }
 
 export function normalizeUsername(raw: string): string {
@@ -252,6 +254,17 @@ export async function loadAuthUser(db: DbAdapter, userId: number): Promise<AuthU
     }
   }
 
+  let assignedMailAccountsCount = 0;
+  try {
+    const mailCountRow = await db.get<{ cnt: number }>(
+      'SELECT COUNT(*) as cnt FROM email_accounts WHERE owner_id = ?',
+      [userId]
+    );
+    assignedMailAccountsCount = Number(mailCountRow?.cnt || 0);
+  } catch {
+    assignedMailAccountsCount = 0;
+  }
+
   return {
     id: row.id,
     username: row.username,
@@ -263,6 +276,7 @@ export async function loadAuthUser(db: DbAdapter, userId: number): Promise<AuthU
     group_names: groups.map((g) => g.name),
     totp_enabled: Boolean(row.totp_enabled),
     is_active: Boolean(row.is_active),
+    assigned_mail_accounts_count: assignedMailAccountsCount,
   };
 }
 

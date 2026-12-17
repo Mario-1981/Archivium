@@ -249,7 +249,8 @@ export default function App() {
         has('groups.manage') ||
         has('documents.share') ||
         has('documents.assign') ||
-        has('documents.manage_all');
+        has('documents.manage_all') ||
+        has('settings.manage');
       const canReadGroupsNow =
         has('groups.manage') ||
         has('users.manage') ||
@@ -403,6 +404,9 @@ export default function App() {
   const canManageAi = hasPerm('ai.manage');
   const canManageSettings = hasPerm('settings.manage');
   const canManageAllDocs = hasPerm('documents.manage_all');
+  const canSelfConfigureMail = hasPerm('mail.configure') || canManageSettings;
+  const canAccessMail =
+    canSelfConfigureMail || (user?.assigned_mail_accounts_count ?? 0) > 0;
 
   const visibleNavItems = useMemo(() => {
     if (!user) return [];
@@ -414,7 +418,7 @@ export default function App() {
         case 'calendar':
           return canReadCalendar;
         case 'mail':
-          return canWriteDocs;
+          return canAccessMail;
         case 'jobs':
           return canReadJobs;
         case 'users':
@@ -429,7 +433,7 @@ export default function App() {
     user,
     canReadDocs,
     canReadCalendar,
-    canWriteDocs,
+    canAccessMail,
     canReadJobs,
     canManageUsers,
     canManageGroups,
@@ -739,13 +743,13 @@ export default function App() {
             />
           )}
 
-          {activeNav === 'mail' && canWriteDocs && (
+          {activeNav === 'mail' && canAccessMail && (
             <MailAccountsView
               currentUser={user}
               users={users}
               tags={tags}
-              canWrite={canWriteDocs}
-              canAssign={canAssignDocs}
+              canSelfConfigure={canSelfConfigureMail}
+              isMailAdmin={canManageSettings}
               aiEnabled={aiEnabled}
               onSelectDocument={(id) => setSelectedDocumentId(id)}
               onWorkspaceRefresh={() => void loadWorkspaceData()}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -7,6 +7,7 @@ import {
   FileText,
   FolderOpen,
   KeyRound,
+  Lock,
   Mail,
   Pause,
   Play,
@@ -14,9 +15,12 @@ import {
   RefreshCw,
   Server,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Tag,
   Trash2,
+  Unlock,
+  Upload,
   UserCheck,
   X,
 } from 'lucide-react';
@@ -29,6 +33,8 @@ import type {
   ImapFolderInfo,
   ImapSecurityMode,
   ImapTestResult,
+  LockableMailField,
+  MailAccountBulkImportResult,
   MailPollResult,
   MailPostAction,
   SecretVaultStatus,
@@ -39,8 +45,8 @@ interface MailAccountsViewProps {
   currentUser: AuthUser;
   users: DirectoryUser[];
   tags: TagItem[];
-  canWrite: boolean;
-  canAssign: boolean;
+  canSelfConfigure: boolean;
+  isMailAdmin: boolean;
   aiEnabled: boolean;
   onSelectDocument: (id: number) => void;
   onWorkspaceRefresh: () => void;
@@ -149,6 +155,18 @@ const POST_ACTION_LABELS: Record<MailPostAction, string> = {
 const DEFAULT_EMAIL_PDF_KEYWORDS =
   'Rechnung, Invoice, Beleg, Quittung, Gutschrift, Zahlungsbeleg, Bestellbestätigung, Abrechnung, Mahnung, Zahlungserinnerung';
 
+const DEFAULT_PARTIAL_LOCKED_FIELDS: LockableMailField[] = [
+  'name',
+  'imap_host',
+  'imap_port',
+  'imap_security',
+  'folder',
+  'post_action',
+  'auto_poll_minutes',
+];
+
+type AdminLockMode = 'full' | 'partial' | 'none';
+
 interface AccountFormState {
   id: number | null;
   name: string;
@@ -172,6 +190,251 @@ interface AccountFormState {
   default_tag_id: number | null;
   enabled: boolean;
   owner_id: number;
+  lockMode: AdminLockMode;
+  lockedFields: LockableMailField[];
+}
+
+interface ParsedBulkAccount {
+  owner_username?: string;
+  owner_id?: number;
+  name: string;
+  email_address?: string;
+  imap_host?: string;
+  imap_port?: number;
+  imap_security?: ImapSecurityMode;
+  imap_username?: string;
+  password?: string;
+  folder?: string;
+  post_action?: MailPostAction;
+  move_to_folder?: string;
+  auto_poll_minutes?: number;
+  only_unread?: boolean;
+  run_ai_pipeline?: boolean;
+  enabled?: boolean;
+}
+
+const SAMPLE_CSV_IMPORT = `owner_username,name,email_address,imap_host,imap_port,imap_security,imap_username,password,folder,auto_poll_minutes,post_action
+max,Firmenpostfach Max,max@firma.de,imap.firma.de,993,tls,max@firma.de,,INBOX,15,mark_read
+anna,Rechnungen Anna,anna@firma.de,imap.firma.de,993,tls,,,INBOX,15,mark_read`;
+
+const SAMPLE_JSON_IMPORT = JSON.stringify(
+  [
+    {
+      owner_username: 'max',
+      name: 'Firmenpostfach Max',
+      email_address: 'max@firma.de',
+      imap_host: 'imap.firma.de',
+      imap_port: 993,
+      imap_security: 'tls',
+      imap_username: 'max@firma.de',
+      folder: 'INBOX',
+      auto_poll_minutes: 15,
+      post_action: 'mark_read',
+    },
+  ],
+  null,
+  2
+);
+
+function parseCsvLine(line: string, delimiter: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      result.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  result.push(current.trim());
+  return result;
+}
+
+function parseBoolOptional(raw: unknown): boolean | undefined {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'number') return raw !== 0;
+  if (typeof raw === 'string') {
+    const v = raw.trim().toLowerCase();
+    if (!v) return undefined;
+    if (v === 'true' || v === '1' || v === 'ja' || v === 'yes') return true;
+    if (v === 'false' || v === '0' || v === 'nein' || v === 'no') return false;
+  }
+  return undefined;
+}
+
+function parseBulkMailboxInput(rawText: string): {
+  accounts: ParsedBulkAccount[];
+  error: string | null;
+} {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { accounts: [], error: null };
+  }
+
+  // Try JSON first if it starts with [ or {
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.accounts)
+          ? parsed.accounts
+          : [parsed];
+      const accounts: ParsedBulkAccount[] = [];
+      for (const row of list) {
+        if (!row || typeof row !== 'object') continue;
+        const r = row as Record<string, unknown>;
+        const name = String(r.name || r.bezeichnung || '').trim();
+        if (!name) continue;
+        const secRaw = String(r.imap_security || r.security || '').trim().toLowerCase();
+        const postRaw = String(r.post_action || '').trim().toLowerCase();
+        const item: ParsedBulkAccount = { name };
+        if (r.owner_id !== undefined && String(r.owner_id).trim()) {
+          const n = Number(r.owner_id);
+          if (Number.isInteger(n) && n > 0) item.owner_id = n;
+        }
+        if (r.owner_username || r.username || r.besitzer) {
+          item.owner_username = String(r.owner_username || r.username || r.besitzer).trim();
+        }
+        if (r.email_address || r.email) {
+          item.email_address = String(r.email_address || r.email).trim();
+        }
+        if (r.imap_host || r.host) {
+          item.imap_host = String(r.imap_host || r.host).trim();
+        }
+        if (r.imap_port !== undefined && String(r.imap_port).trim()) {
+          const p = Number(r.imap_port);
+          if (Number.isInteger(p) && p >= 1 && p <= 65535) item.imap_port = p;
+        }
+        if (secRaw === 'tls' || secRaw === 'starttls' || secRaw === 'none') {
+          item.imap_security = secRaw;
+        }
+        if (r.imap_username) {
+          item.imap_username = String(r.imap_username).trim();
+        }
+        if (r.password) {
+          item.password = String(r.password);
+        }
+        if (r.folder) {
+          item.folder = String(r.folder).trim();
+        }
+        if (
+          postRaw === 'mark_read' ||
+          postRaw === 'none' ||
+          postRaw === 'move_folder' ||
+          postRaw === 'delete'
+        ) {
+          item.post_action = postRaw;
+        }
+        if (r.move_to_folder) {
+          item.move_to_folder = String(r.move_to_folder).trim();
+        }
+        if (r.auto_poll_minutes !== undefined && String(r.auto_poll_minutes).trim()) {
+          const m = Number(r.auto_poll_minutes);
+          if (Number.isInteger(m) && m >= 0) item.auto_poll_minutes = m;
+        }
+        const onlyUnread = parseBoolOptional(r.only_unread);
+        if (onlyUnread !== undefined) item.only_unread = onlyUnread;
+        const runAi = parseBoolOptional(r.run_ai_pipeline);
+        if (runAi !== undefined) item.run_ai_pipeline = runAi;
+        const enabled = parseBoolOptional(r.enabled);
+        if (enabled !== undefined) item.enabled = enabled;
+        accounts.push(item);
+      }
+      if (accounts.length === 0) {
+        return {
+          accounts: [],
+          error: 'JSON enthält keine gültigen Postfach-Einträge (Mindestfeld: „name“).',
+        };
+      }
+      return { accounts, error: null };
+    } catch {
+      return { accounts: [], error: 'Ungültiges JSON-Format.' };
+    }
+  }
+
+  // Otherwise parse as CSV (comma or semicolon separated)
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#'));
+  if (lines.length < 2) {
+    return {
+      accounts: [],
+      error: 'CSV benötigt eine Kopfzeile (z. B. name,imap_host,...) und mindestens eine Datenzeile.',
+    };
+  }
+  const delimiter = lines[0].includes(';') && !lines[0].includes(',') ? ';' : ',';
+  const headers = parseCsvLine(lines[0], delimiter).map((h) => h.toLowerCase());
+  if (!headers.includes('name') && !headers.includes('bezeichnung')) {
+    return {
+      accounts: [],
+      error: 'CSV-Kopfzeile muss mindestens die Spalte „name“ enthalten.',
+    };
+  }
+
+  const accounts: ParsedBulkAccount[] = [];
+  for (let i = 1; i < lines.length; i += 1) {
+    const cols = parseCsvLine(lines[i], delimiter);
+    const map: Record<string, string> = {};
+    headers.forEach((h, idx) => {
+      map[h] = cols[idx] ?? '';
+    });
+    const name = (map.name || map.bezeichnung || '').trim();
+    if (!name) continue;
+    const item: ParsedBulkAccount = { name };
+    if (map.owner_id) {
+      const n = Number(map.owner_id);
+      if (Number.isInteger(n) && n > 0) item.owner_id = n;
+    }
+    if (map.owner_username || map.besitzer) {
+      item.owner_username = (map.owner_username || map.besitzer).trim();
+    }
+    if (map.email_address || map.email) item.email_address = (map.email_address || map.email).trim();
+    if (map.imap_host || map.host) item.imap_host = (map.imap_host || map.host).trim();
+    if (map.imap_port || map.port) {
+      const p = Number(map.imap_port || map.port);
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) item.imap_port = p;
+    }
+    const sec = (map.imap_security || map.security || '').toLowerCase();
+    if (sec === 'tls' || sec === 'starttls' || sec === 'none') {
+      item.imap_security = sec;
+    }
+    if (map.imap_username) item.imap_username = map.imap_username.trim();
+    if (map.password) item.password = map.password;
+    if (map.folder) item.folder = map.folder.trim();
+    const post = (map.post_action || '').toLowerCase();
+    if (post === 'mark_read' || post === 'none' || post === 'move_folder' || post === 'delete') {
+      item.post_action = post;
+    }
+    if (map.move_to_folder) item.move_to_folder = map.move_to_folder.trim();
+    if (map.auto_poll_minutes) {
+      const m = Number(map.auto_poll_minutes);
+      if (Number.isInteger(m) && m >= 0) item.auto_poll_minutes = m;
+    }
+    const onlyUnread = parseBoolOptional(map.only_unread);
+    if (onlyUnread !== undefined) item.only_unread = onlyUnread;
+    const runAi = parseBoolOptional(map.run_ai_pipeline);
+    if (runAi !== undefined) item.run_ai_pipeline = runAi;
+    const enabled = parseBoolOptional(map.enabled);
+    if (enabled !== undefined) item.enabled = enabled;
+    accounts.push(item);
+  }
+
+  if (accounts.length === 0) {
+    return { accounts: [], error: 'Keine gültigen Datenzeilen in der CSV gefunden.' };
+  }
+  return { accounts, error: null };
 }
 
 function formatDateTime(iso: string | null): string {
@@ -194,12 +457,17 @@ function formatPollInterval(minutes: number): string {
   return `Alle ${Math.round(minutes / 60)} Std.`;
 }
 
+function isFieldLockedOnAccount(account: EmailAccountRecord, field: LockableMailField): boolean {
+  if (!account.managed_by_admin) return false;
+  return account.locked_fields.includes('*') || account.locked_fields.includes(field);
+}
+
 export function MailAccountsView({
   currentUser,
   users,
   tags,
-  canWrite,
-  canAssign,
+  canSelfConfigure,
+  isMailAdmin,
   aiEnabled,
   onSelectDocument,
   onWorkspaceRefresh,
@@ -207,22 +475,27 @@ export function MailAccountsView({
   const [accounts, setAccounts] = useState<EmailAccountRecord[]>([]);
   const [logs, setLogs] = useState<EmailImportLogRecord[]>([]);
   const [secretVault, setSecretVault] = useState<SecretVaultStatus | null>(null);
+  const [serverCanSelfConfig, setServerCanSelfConfig] = useState(canSelfConfigure);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  const [ownerFilter, setOwnerFilter] = useState<string>('all');
   const [pollingId, setPollingId] = useState<number | null>(null);
   const [pollingAll, setPollingAll] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
-  // Inline password prompt for accounts whose runtime password was cleared after restart
+  // Inline password prompt for accounts whose password is missing & editable
   const [quickPwAccountId, setQuickPwAccountId] = useState<number | null>(null);
   const [quickPwValue, setQuickPwValue] = useState('');
 
-  // Modal state
+  // Create / Edit Modal state
   const [modalOpen, setModalOpen] = useState(false);
+  const [editingAccount, setEditingAccount] = useState<EmailAccountRecord | null>(null);
   const [selectedPresetHint, setSelectedPresetHint] = useState<string | null>(null);
-  const [form, setForm] = useState<AccountFormState>(() => createEmptyForm(currentUser, aiEnabled));
+  const [form, setForm] = useState<AccountFormState>(() =>
+    createEmptyForm(currentUser, aiEnabled, isMailAdmin)
+  );
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -231,15 +504,38 @@ export function MailAccountsView({
   const [testResult, setTestResult] = useState<ImapTestResult | null>(null);
   const [discoveredFolders, setDiscoveredFolders] = useState<ImapFolderInfo[]>([]);
 
-  function createEmptyForm(user: AuthUser, aiOn: boolean, preset?: ProviderPreset): AccountFormState {
+  // Admin Bulk Import Modal state
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importRawText, setImportRawText] = useState('');
+  const [importDefaultOwnerId, setImportDefaultOwnerId] = useState<string>('');
+  const [importLockMode, setImportLockMode] = useState<'full' | 'configured'>('full');
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importResult, setImportResult] = useState<MailAccountBulkImportResult | null>(null);
+
+  const activeUsers = useMemo(() => users.filter((u) => Boolean(u.is_active)), [users]);
+  const effectiveCanSelfConfigure = canSelfConfigure || serverCanSelfConfig;
+
+  useEffect(() => {
+    if (!importDefaultOwnerId && activeUsers.length > 0) {
+      setImportDefaultOwnerId(String(activeUsers[0].id));
+    }
+  }, [importDefaultOwnerId, activeUsers]);
+
+  function createEmptyForm(
+    user: AuthUser,
+    aiOn: boolean,
+    adminMode: boolean,
+    preset?: ProviderPreset
+  ): AccountFormState {
     return {
       id: null,
       name: preset && preset.id !== 'custom' ? `${preset.label} Postfach` : '',
-      email_address: user.email || '',
+      email_address: adminMode ? '' : user.email || '',
       imap_host: preset?.imap_host || '',
       imap_port: preset?.imap_port || 993,
       imap_security: preset?.imap_security || 'tls',
-      imap_username: user.email || '',
+      imap_username: adminMode ? '' : user.email || '',
       password: '',
       folder: 'INBOX',
       only_unread: true,
@@ -255,6 +551,8 @@ export function MailAccountsView({
       default_tag_id: null,
       enabled: true,
       owner_id: user.id,
+      lockMode: adminMode ? 'full' : 'none',
+      lockedFields: [...DEFAULT_PARTIAL_LOCKED_FIELDS],
     };
   }
 
@@ -266,14 +564,20 @@ export function MailAccountsView({
         accounts: EmailAccountRecord[];
         logs: EmailImportLogRecord[];
         secretVault?: SecretVaultStatus;
+        canSelfConfigure?: boolean;
       }>('/api/v1/mail-accounts');
       setAccounts(data.accounts);
       setLogs(data.logs);
       if (data.secretVault) {
         setSecretVault(data.secretVault);
       }
+      if (typeof data.canSelfConfigure === 'boolean') {
+        setServerCanSelfConfig(data.canSelfConfigure);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'E-Mail-Postfächer konnten nicht geladen werden.');
+      setError(
+        err instanceof Error ? err.message : 'E-Mail-Postfächer konnten nicht geladen werden.'
+      );
     } finally {
       setLoading(false);
     }
@@ -284,7 +588,9 @@ export function MailAccountsView({
   }, [loadMailData]);
 
   function openCreateModal(preset?: ProviderPreset) {
-    setForm(createEmptyForm(currentUser, aiEnabled, preset));
+    const nextForm = createEmptyForm(currentUser, aiEnabled, isMailAdmin, preset);
+    setEditingAccount(null);
+    setForm(nextForm);
     setSelectedPresetHint(preset?.hint || null);
     setFormError(null);
     setTestResult(null);
@@ -293,6 +599,16 @@ export function MailAccountsView({
   }
 
   function openEditModal(account: EmailAccountRecord) {
+    const lockMode: AdminLockMode = !account.managed_by_admin
+      ? 'none'
+      : account.is_fully_locked
+        ? 'full'
+        : 'partial';
+    const lockedFields = account.locked_fields.filter(
+      (f): f is LockableMailField => f !== '*'
+    );
+
+    setEditingAccount(account);
     setForm({
       id: account.id,
       name: account.name,
@@ -316,6 +632,8 @@ export function MailAccountsView({
       default_tag_id: account.default_tag_id,
       enabled: account.enabled,
       owner_id: account.owner_id,
+      lockMode,
+      lockedFields: lockedFields.length > 0 ? lockedFields : [...DEFAULT_PARTIAL_LOCKED_FIELDS],
     });
     setSelectedPresetHint(null);
     setFormError(null);
@@ -333,6 +651,126 @@ export function MailAccountsView({
       imap_security: preset.imap_security,
     }));
     setSelectedPresetHint(preset.hint);
+  }
+
+  function toggleAdminFieldLock(field: LockableMailField) {
+    setForm((prev) => {
+      const exists = prev.lockedFields.includes(field);
+      return {
+        ...prev,
+        lockMode: 'partial',
+        lockedFields: exists
+          ? prev.lockedFields.filter((f) => f !== field)
+          : [...prev.lockedFields, field],
+      };
+    });
+  }
+
+  function lockConfiguredFieldsAutomatically() {
+    const nextLocked: LockableMailField[] = [];
+    if (form.name.trim()) nextLocked.push('name');
+    if (form.email_address.trim()) nextLocked.push('email_address');
+    if (form.imap_host.trim()) {
+      nextLocked.push('imap_host', 'imap_port', 'imap_security');
+    }
+    if (form.imap_username.trim()) nextLocked.push('imap_username');
+    if (form.password.length > 0 || editingAccount?.has_password) nextLocked.push('password');
+    if (form.folder.trim()) nextLocked.push('folder');
+    if (form.sender_filter.trim()) nextLocked.push('sender_filter');
+    if (form.subject_filter.trim()) nextLocked.push('subject_filter');
+    if (form.post_action === 'move_folder' && form.move_to_folder.trim()) {
+      nextLocked.push('post_action', 'move_to_folder');
+    } else {
+      nextLocked.push('post_action');
+    }
+    nextLocked.push('auto_poll_minutes');
+    if (form.default_tag_id) nextLocked.push('default_tag_id');
+    setForm((prev) => ({
+      ...prev,
+      lockMode: 'partial',
+      lockedFields: nextLocked,
+    }));
+  }
+
+  // Whether a field is read-only for the CURRENT editor inside the modal
+  function isFieldDisabledForViewer(field: LockableMailField): boolean {
+    if (isMailAdmin) return false;
+    if (!editingAccount) return false;
+    return isFieldLockedOnAccount(editingAccount, field);
+  }
+
+  function renderFieldLabel(label: string, field: LockableMailField, required = false) {
+    const disabledForUser = isFieldDisabledForViewer(field);
+    const adminPartialMode = isMailAdmin && form.lockMode === 'partial';
+    const isAdminLocked = form.lockedFields.includes(field);
+
+    return (
+      <div className="flex items-center justify-between gap-2 mb-1">
+        <label className="font-medium text-slate-700 dark:text-slate-300">
+          {label}
+          {required ? ' *' : ''}
+        </label>
+        {disabledForUser && (
+          <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400 shrink-0">
+            <Lock className="w-3 h-3" />
+            Gesperrt
+          </span>
+        )}
+        {adminPartialMode && (
+          <button
+            type="button"
+            onClick={() => toggleAdminFieldLock(field)}
+            className={`inline-flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer shrink-0 ${
+              isAdminLocked
+                ? 'text-amber-700 dark:text-amber-400 hover:text-amber-900 dark:hover:text-amber-300'
+                : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+            }`}
+            title={
+              isAdminLocked
+                ? 'Feld ist für den Benutzer gesperrt (klicken zum Freigeben)'
+                : 'Feld ist für den Benutzer bearbeitbar (klicken zum Sperren)'
+            }
+          >
+            {isAdminLocked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+            {isAdminLocked ? 'Gesperrt' : 'Frei'}
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  function renderCheckboxLockToggle(field: LockableMailField) {
+    const disabledForUser = isFieldDisabledForViewer(field);
+    const adminPartialMode = isMailAdmin && form.lockMode === 'partial';
+    const isAdminLocked = form.lockedFields.includes(field);
+
+    if (disabledForUser) {
+      return (
+        <span className="inline-flex items-center gap-1 text-[10px] text-amber-700 dark:text-amber-400 ml-1.5">
+          <Lock className="w-2.5 h-2.5" />
+          Gesperrt
+        </span>
+      );
+    }
+    if (!adminPartialMode) return null;
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleAdminFieldLock(field);
+        }}
+        className={`inline-flex items-center gap-1 text-[10px] font-medium ml-2 cursor-pointer ${
+          isAdminLocked
+            ? 'text-amber-700 dark:text-amber-400'
+            : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+        }`}
+      >
+        {isAdminLocked ? <Lock className="w-2.5 h-2.5" /> : <Unlock className="w-2.5 h-2.5" />}
+        {isAdminLocked ? 'Gesperrt' : 'Frei'}
+      </button>
+    );
   }
 
   async function handleTestConnection() {
@@ -366,7 +804,16 @@ export function MailAccountsView({
     setSaving(true);
     setFormError(null);
     try {
-      const payload = {
+      const managedByAdminPayload = isMailAdmin ? form.lockMode !== 'none' : undefined;
+      const lockedFieldsPayload = isMailAdmin
+        ? form.lockMode === 'full'
+          ? ['*']
+          : form.lockMode === 'partial'
+            ? form.lockedFields
+            : []
+        : undefined;
+
+      const payload: Record<string, unknown> = {
         name: form.name,
         email_address: form.email_address,
         imap_host: form.imap_host,
@@ -387,8 +834,12 @@ export function MailAccountsView({
         run_ai_pipeline: form.run_ai_pipeline,
         default_tag_id: form.default_tag_id,
         enabled: form.enabled,
-        owner_id: canAssign ? form.owner_id : currentUser.id,
+        owner_id: isMailAdmin ? form.owner_id : currentUser.id,
       };
+      if (isMailAdmin) {
+        payload.managed_by_admin = managedByAdminPayload;
+        payload.locked_fields = lockedFieldsPayload;
+      }
 
       if (form.id) {
         await apiRequest(`/api/v1/mail-accounts/${form.id}`, {
@@ -403,12 +854,16 @@ export function MailAccountsView({
         });
         setBanner({
           type: 'success',
-          text: `Postfach „${form.name}“ wurde eingerichtet. Neue Dokumente werden automatisch zugeordnet.`,
+          text:
+            isMailAdmin && form.lockMode === 'partial'
+              ? `Teil-vorkonfiguriertes Postfach „${form.name}“ wurde angelegt. Gesperrte Felder sind geschützt; der Benutzer kann die offenen Felder selbst ergänzen.`
+              : `Postfach „${form.name}“ wurde eingerichtet.`,
         });
       }
 
       setModalOpen(false);
       await loadMailData();
+      onWorkspaceRefresh();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Postfach konnte nicht gespeichert werden.');
     } finally {
@@ -419,30 +874,35 @@ export function MailAccountsView({
   async function handleToggleEnabled(account: EmailAccountRecord) {
     setBanner(null);
     try {
+      const payload: Record<string, unknown> = {
+        name: account.name,
+        email_address: account.email_address,
+        imap_host: account.imap_host,
+        imap_port: account.imap_port,
+        imap_security: account.imap_security,
+        imap_username: account.imap_username,
+        folder: account.folder,
+        only_unread: account.only_unread,
+        sender_filter: account.sender_filter,
+        subject_filter: account.subject_filter,
+        attachment_only: account.attachment_only,
+        save_matching_email_as_pdf: account.save_matching_email_as_pdf,
+        email_pdf_keywords: account.email_pdf_keywords,
+        post_action: account.post_action,
+        move_to_folder: account.move_to_folder,
+        auto_poll_minutes: account.auto_poll_minutes,
+        run_ai_pipeline: account.run_ai_pipeline,
+        default_tag_id: account.default_tag_id,
+        enabled: !account.enabled,
+        owner_id: account.owner_id,
+      };
+      if (isMailAdmin) {
+        payload.managed_by_admin = account.managed_by_admin;
+        payload.locked_fields = account.locked_fields;
+      }
       await apiRequest(`/api/v1/mail-accounts/${account.id}`, {
         method: 'PUT',
-        body: JSON.stringify({
-          name: account.name,
-          email_address: account.email_address,
-          imap_host: account.imap_host,
-          imap_port: account.imap_port,
-          imap_security: account.imap_security,
-          imap_username: account.imap_username,
-          folder: account.folder,
-          only_unread: account.only_unread,
-          sender_filter: account.sender_filter,
-          subject_filter: account.subject_filter,
-          attachment_only: account.attachment_only,
-          save_matching_email_as_pdf: account.save_matching_email_as_pdf,
-          email_pdf_keywords: account.email_pdf_keywords,
-          post_action: account.post_action,
-          move_to_folder: account.move_to_folder,
-          auto_poll_minutes: account.auto_poll_minutes,
-          run_ai_pipeline: account.run_ai_pipeline,
-          default_tag_id: account.default_tag_id,
-          enabled: !account.enabled,
-          owner_id: account.owner_id,
-        }),
+        body: JSON.stringify(payload),
       });
       await loadMailData();
     } catch (err) {
@@ -460,6 +920,7 @@ export function MailAccountsView({
       setConfirmDeleteId(null);
       setBanner({ type: 'success', text: 'E-Mail-Postfach wurde entfernt.' });
       await loadMailData();
+      onWorkspaceRefresh();
     } catch (err) {
       setBanner({
         type: 'error',
@@ -469,7 +930,27 @@ export function MailAccountsView({
   }
 
   async function handlePollSingle(account: EmailAccountRecord, overridePassword?: string) {
+    if (!account.is_complete && !overridePassword) {
+      if (account.can_edit) {
+        openEditModal(account);
+        return;
+      }
+      setBanner({
+        type: 'error',
+        text: 'Dieses Postfach ist noch nicht vollständig konfiguriert. Bitte wenden Sie sich an einen Administrator.',
+      });
+      return;
+    }
+
+    const passwordLockedForViewer = !isMailAdmin && isFieldLockedOnAccount(account, 'password');
     if (!account.has_password && !overridePassword) {
+      if (passwordLockedForViewer) {
+        setBanner({
+          type: 'error',
+          text: 'Das IMAP-Passwort dieses Postfachs wird vom Administrator verwaltet und ist noch nicht hinterlegt.',
+        });
+        return;
+      }
       setQuickPwAccountId(account.id);
       setQuickPwValue('');
       return;
@@ -523,7 +1004,10 @@ export function MailAccountsView({
       const totalImported = data.results.reduce((sum, r) => sum + r.importedDocuments, 0);
       const failures = data.results.filter((r) => !r.ok);
       if (data.results.length === 0) {
-        setBanner({ type: 'error', text: 'Keine aktiven eigenen Postfächer zum Abrufen gefunden.' });
+        setBanner({
+          type: 'error',
+          text: 'Keine aktiven, vollständig eingerichteten eigenen Postfächer zum Abrufen gefunden.',
+        });
       } else if (failures.length > 0) {
         setBanner({
           type: 'error',
@@ -550,7 +1034,98 @@ export function MailAccountsView({
     }
   }
 
-  const ownEnabledAccounts = accounts.filter((a) => a.owner_id === currentUser.id && a.enabled);
+  const parsedBulk = useMemo(() => parseBulkMailboxInput(importRawText), [importRawText]);
+
+  async function handleBulkImportSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isMailAdmin) return;
+    setImportError(null);
+    setImportResult(null);
+
+    if (parsedBulk.error) {
+      setImportError(parsedBulk.error);
+      return;
+    }
+    if (parsedBulk.accounts.length === 0) {
+      setImportError('Bitte geben Sie mindestens ein Postfach als CSV oder JSON ein.');
+      return;
+    }
+
+    setImporting(true);
+    try {
+      const res = await apiRequest<MailAccountBulkImportResult>('/api/v1/mail-accounts/import', {
+        method: 'POST',
+        body: JSON.stringify({
+          accounts: parsedBulk.accounts,
+          defaultOwnerId: importDefaultOwnerId ? Number(importDefaultOwnerId) : undefined,
+          lockMode: importLockMode,
+        }),
+      });
+      setImportResult(res);
+      if (res.importedCount > 0) {
+        setBanner({
+          type: 'success',
+          text: `${res.importedCount} E-Mail-Postfach/Postfächer erfolgreich importiert und Benutzern zugeordnet.`,
+        });
+        await loadMailData();
+        onWorkspaceRefresh();
+      }
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Postfach-Import fehlgeschlagen.');
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  function handleImportFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setImportRawText(reader.result);
+        setImportError(null);
+        setImportResult(null);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  }
+
+  const ownEnabledCompleteAccounts = accounts.filter(
+    (a) => a.owner_id === currentUser.id && a.enabled && a.is_complete
+  );
+
+  const distinctOwners = useMemo(() => {
+    const map = new Map<number, { id: number; name: string; username: string; count: number }>();
+    for (const acc of accounts) {
+      const cur = map.get(acc.owner_id);
+      if (cur) {
+        cur.count += 1;
+      } else {
+        map.set(acc.owner_id, {
+          id: acc.owner_id,
+          name: acc.owner_name,
+          username: acc.owner_username,
+          count: 1,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, 'de'));
+  }, [accounts]);
+
+  const visibleAccounts = useMemo(() => {
+    if (!isMailAdmin || ownerFilter === 'all') return accounts;
+    const targetId = Number(ownerFilter);
+    return accounts.filter((a) => a.owner_id === targetId);
+  }, [accounts, isMailAdmin, ownerFilter]);
+
+  // Required flags inside modal: Admin in partial mode can leave unlocked connection fields empty
+  const isAdminPartialMode = isMailAdmin && form.lockMode === 'partial';
+  const hostRequired = !isAdminPartialMode || form.lockedFields.includes('imap_host');
+  const usernameRequired = !isAdminPartialMode || form.lockedFields.includes('imap_username');
+  const passwordRequired =
+    !form.id && !isAdminPartialMode && !isFieldDisabledForViewer('password');
 
   return (
     <div className="space-y-6">
@@ -561,52 +1136,82 @@ export function MailAccountsView({
             E-Mail-Postfächer (IMAP-Dokumentenabruf)
           </h2>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            Verbinden Sie Ihr IMAP-Postfach, um Rechnungen, PDFs und Belege automatisch abzurufen und direkt Ihrem Benutzerkonto zuzuordnen.
+            {isMailAdmin
+              ? 'Verwalten, importieren und (teil-)vorkonfigurieren Sie IMAP-Postfächer für beliebige Benutzer.'
+              : 'Rufen Sie Rechnungen, PDFs und Belege automatisch aus Ihren zugeordneten IMAP-Postfächern ab.'}
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
-          {canWrite && ownEnabledAccounts.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {ownEnabledCompleteAccounts.length > 0 && (
             <button
               type="button"
               onClick={() => void handlePollAll()}
               disabled={pollingAll}
-              className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-2 cursor-pointer disabled:opacity-50"
+              className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${pollingAll ? 'animate-spin' : ''}`} />
               Alle abrufen
             </button>
           )}
-          {canWrite && (
+          {isMailAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                setImportError(null);
+                setImportResult(null);
+                setImportModalOpen(true);
+              }}
+              className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              Postfächer importieren
+            </button>
+          )}
+          {(effectiveCanSelfConfigure || isMailAdmin) && (
             <button
               type="button"
               onClick={() => openCreateModal()}
-              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center gap-2 cursor-pointer"
+              className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
-              Postfach verbinden
+              {isMailAdmin ? 'Postfach einrichten' : 'Postfach verbinden'}
             </button>
           )}
         </div>
       </div>
 
-      {/* Assignment & Security Info Strip */}
+      {/* Assignment, Permissions & Security Info Strip */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex items-start gap-3">
           <UserCheck className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" />
           <div className="text-xs text-slate-600 dark:text-slate-300 space-y-0.5">
             <p className="font-medium text-slate-900 dark:text-slate-100">
-              Automatische Benutzer-Zuordnung & OCR-Verarbeitung
+              Automatische Benutzer-Zuordnung &amp; Zugriffsregeln
             </p>
             <p>
-              Jedes abgerufene Dokument aus Ihren Postfächern wird automatisch{' '}
-              <span className="font-mono text-slate-900 dark:text-slate-100">@{currentUser.username}</span>{' '}
-              als Eigentümer zugewiesen, über eine interne{' '}
-              <span className="font-medium text-slate-800 dark:text-slate-200">
-                Message-ID- &amp; Fingerabdruck-Merkliste
-              </span>{' '}
-              unabhängig von Gelesen-Status oder Ordner-Verschiebungen nur einmalig verarbeitet und durch die OCR-Pipeline
-              {aiEnabled ? ' sowie KI-Kategorisierung & Kalender-Erkennung' : ''} geschleust.
+              {isMailAdmin ? (
+                <>
+                  Als Administrator können Sie Postfächer vollständig sperren (vom Benutzer nicht
+                  änderbar) oder teil-vorkonfigurieren — offene Felder darf der zugewiesene
+                  Benutzer unabhängig vom Gruppenrecht selbst ausfüllen.
+                </>
+              ) : effectiveCanSelfConfigure ? (
+                <>
+                  Abgerufene Dokumente werden automatisch{' '}
+                  <span className="font-mono text-slate-900 dark:text-slate-100">
+                    @{currentUser.username}
+                  </span>{' '}
+                  zugeordnet. Vom Administrator festgelegte Postfächer oder gesperrte Felder sind
+                  schreibgeschützt.
+                </>
+              ) : (
+                <>
+                  Ihre Benutzergruppe darf keine eigenen Postfächer neu anlegen. Zugewiesene
+                  Postfächer können Sie abrufen; bei teil-vorkonfigurierten Postfächern dürfen Sie
+                  die freigegebenen Felder unabhängig vom Gruppenrecht ergänzen.
+                </>
+              )}
             </p>
           </div>
         </div>
@@ -619,6 +1224,40 @@ export function MailAccountsView({
           </span>
         </div>
       </div>
+
+      {/* Admin Owner Filter Bar */}
+      {isMailAdmin && distinctOwners.length > 1 && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-slate-500 dark:text-slate-400 font-medium">Filter nach Besitzer:</span>
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setOwnerFilter('all')}
+              className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                ownerFilter === 'all'
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              Alle ({accounts.length})
+            </button>
+            {distinctOwners.map((o) => (
+              <button
+                key={o.id}
+                type="button"
+                onClick={() => setOwnerFilter(String(o.id))}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                  ownerFilter === String(o.id)
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                {o.name} ({o.count})
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Status Banner */}
       {banner && (
@@ -659,7 +1298,7 @@ export function MailAccountsView({
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-10 text-center text-sm text-slate-500">
           E-Mail-Postfächer werden geladen…
         </div>
-      ) : accounts.length === 0 ? (
+      ) : visibleAccounts.length === 0 ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
           <div className="max-w-xl">
             <div className="flex items-center gap-2.5 text-slate-900 dark:text-slate-100 font-semibold text-sm">
@@ -667,12 +1306,13 @@ export function MailAccountsView({
               Noch kein E-Mail-Postfach verbunden
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
-              Wählen Sie Ihren E-Mail-Anbieter aus, um die IMAP-Verbindungsdaten direkt vorzubefüllen.
-              Anhänge (PDF, Bilder, Textdateien) werden automatisch abgerufen und ausschließlich Ihrem Konto zugeordnet.
+              {effectiveCanSelfConfigure || isMailAdmin
+                ? 'Wählen Sie einen E-Mail-Anbieter aus, um die IMAP-Verbindungsdaten direkt vorzubefüllen. Anhänge (PDF, Bilder, Textdateien) werden automatisch abgerufen und dem gewählten Konto zugeordnet.'
+                : 'Derzeit wurde Ihrem Konto noch kein E-Mail-Postfach durch einen Administrator zugewiesen.'}
             </p>
           </div>
 
-          {canWrite ? (
+          {effectiveCanSelfConfigure || isMailAdmin ? (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
               {PROVIDER_PRESETS.map((preset) => (
                 <button
@@ -692,13 +1332,14 @@ export function MailAccountsView({
             </div>
           ) : (
             <p className="text-xs text-amber-700 dark:text-amber-400">
-              Sie benötigen die Berechtigung „Dokumente hochladen & bearbeiten“, um ein E-Mail-Postfach einzurichten.
+              Ihre Benutzergruppe hat keine Berechtigung zur eigenständigen Einrichtung von
+              E-Mail-Postfächern. Bitte wenden Sie sich an einen Administrator.
             </p>
           )}
         </div>
       ) : (
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-          {accounts.map((acc) => {
+          {visibleAccounts.map((acc) => {
             const isPolling = pollingId === acc.id;
             const statusColor =
               acc.last_poll_status === 'ok'
@@ -706,6 +1347,11 @@ export function MailAccountsView({
                 : acc.last_poll_status === 'error'
                   ? 'text-red-700 dark:text-red-400'
                   : 'text-slate-500 dark:text-slate-400';
+
+            const canToggleEnabled =
+              isMailAdmin || (acc.can_edit && !isFieldLockedOnAccount(acc, 'enabled'));
+            const passwordLockedForViewer =
+              !isMailAdmin && isFieldLockedOnAccount(acc, 'password');
 
             return (
               <div
@@ -731,8 +1377,30 @@ export function MailAccountsView({
                         )}
                       </div>
                       <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                        {acc.email_address || acc.imap_username}
+                        {acc.email_address || acc.imap_username || 'Noch keine E-Mail-Adresse hinterlegt'}
                       </p>
+                      {/* Clean unboxed governance line */}
+                      {acc.managed_by_admin && (
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px]">
+                          {acc.is_fully_locked ? (
+                            <span className="inline-flex items-center gap-1 font-medium text-amber-700 dark:text-amber-400">
+                              <Lock className="w-3 h-3 shrink-0" />
+                              Vom Admin eingerichtet (nicht änderbar)
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 font-medium text-teal-700 dark:text-teal-400">
+                              <SlidersHorizontal className="w-3 h-3 shrink-0" />
+                              Teil-vorkonfiguriert ({acc.locked_fields.length}{' '}
+                              {acc.locked_fields.length === 1 ? 'Feld' : 'Felder'} gesperrt)
+                            </span>
+                          )}
+                          {!acc.is_complete && (
+                            <span className="text-amber-700 dark:text-amber-400 font-medium">
+                              · Zugangsdaten unvollständig
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div className="text-right shrink-0">
@@ -740,11 +1408,12 @@ export function MailAccountsView({
                         {acc.total_imported_docs}
                       </p>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">Dokumente</p>
-                      {typeof acc.processed_messages_count === 'number' && acc.processed_messages_count > 0 && (
-                        <p className="text-[10px] font-mono text-slate-400 tabular-nums mt-0.5">
-                          {acc.processed_messages_count} Mails gemerkt
-                        </p>
-                      )}
+                      {typeof acc.processed_messages_count === 'number' &&
+                        acc.processed_messages_count > 0 && (
+                          <p className="text-[10px] font-mono text-slate-400 tabular-nums mt-0.5">
+                            {acc.processed_messages_count} Mails gemerkt
+                          </p>
+                        )}
                     </div>
                   </div>
 
@@ -753,7 +1422,9 @@ export function MailAccountsView({
                     <div className="flex items-center gap-2 min-w-0">
                       <Server className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                       <span className="font-mono text-[11px] truncate">
-                        {acc.imap_host}:{acc.imap_port} ({acc.imap_security.toUpperCase()})
+                        {acc.imap_host
+                          ? `${acc.imap_host}:${acc.imap_port} (${acc.imap_security.toUpperCase()})`
+                          : 'IMAP-Server noch offen'}
                       </span>
                     </div>
                     <div className="flex items-center gap-2 min-w-0">
@@ -821,19 +1492,23 @@ export function MailAccountsView({
                     >
                       <KeyRound className="w-3 h-3" />
                       {acc.password_decryption_unavailable
-                        ? 'Passwort nicht entschlüsselbar — neu eingeben'
+                        ? 'Passwort nicht entschlüsselbar'
                         : acc.has_password
                           ? acc.password_from_env
                             ? 'Passwort via ENV'
                             : acc.password_stored_in_db
                               ? 'Verschlüsselt in DB'
                               : 'Passwort aktiv'
-                          : 'Passwort eingeben'}
+                          : passwordLockedForViewer
+                            ? 'Passwort durch Admin ausstehend'
+                            : 'Passwort fehlt'}
                     </span>
                   </div>
 
                   {/* Filters Summary */}
-                  {(acc.sender_filter || acc.subject_filter || (acc.attachment_only && acc.save_matching_email_as_pdf)) && (
+                  {(acc.sender_filter ||
+                    acc.subject_filter ||
+                    (acc.attachment_only && acc.save_matching_email_as_pdf)) && (
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-0.5">
                       {acc.sender_filter && (
                         <p className="truncate">
@@ -860,11 +1535,13 @@ export function MailAccountsView({
                   <div className="text-xs border-t border-slate-100 dark:border-slate-800/80 pt-2.5 flex items-start justify-between gap-3">
                     <div className="min-w-0">
                       <p className={`font-medium ${statusColor}`}>
-                        {acc.last_poll_status === 'ok'
-                          ? 'Letzter Abruf erfolgreich'
-                          : acc.last_poll_status === 'error'
-                            ? 'Abruf-Fehler'
-                            : 'Bereit für ersten Abruf'}
+                        {!acc.is_complete
+                          ? 'Wartet auf Vervollständigung der Zugangsdaten'
+                          : acc.last_poll_status === 'ok'
+                            ? 'Letzter Abruf erfolgreich'
+                            : acc.last_poll_status === 'error'
+                              ? 'Abruf-Fehler'
+                              : 'Bereit für ersten Abruf'}
                       </p>
                       {acc.last_poll_message && (
                         <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 break-words">
@@ -872,16 +1549,17 @@ export function MailAccountsView({
                         </p>
                       )}
                     </div>
-                    <span className="text-[11px] font-mono text-slate-400 shrink-0">
+                    <span className="text-[11px] font-mono text-slate-400 shrink-0 tabular-nums">
                       {formatDateTime(acc.last_polled_at)}
                     </span>
                   </div>
 
-                  {/* Inline Quick Password Prompt if RAM password is missing */}
-                  {quickPwAccountId === acc.id && (
+                  {/* Inline Quick Password Prompt (only if password is NOT admin-locked) */}
+                  {quickPwAccountId === acc.id && !passwordLockedForViewer && (
                     <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-lg p-3 space-y-2">
                       <p className="text-xs text-amber-800 dark:text-amber-300">
-                        Bitte IMAP-Passwort eingeben, um dieses Postfach jetzt abzurufen (wird AES-256-GCM verschlüsselt in der Datenbank gespeichert):
+                        Bitte IMAP-Passwort eingeben, um dieses Postfach jetzt abzurufen (wird
+                        AES-256-GCM verschlüsselt in der Datenbank gespeichert):
                       </p>
                       <div className="flex items-center gap-2">
                         <input
@@ -915,37 +1593,71 @@ export function MailAccountsView({
                 </div>
 
                 {/* Action Footer */}
-                {canWrite && (
-                  <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                  {!acc.is_complete && acc.can_edit ? (
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(acc)}
+                      className="px-3 py-1.5 text-xs font-medium text-white bg-amber-600 hover:bg-amber-700 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                      Zugangsdaten ergänzen
+                    </button>
+                  ) : (
                     <button
                       type="button"
                       onClick={() => void handlePollSingle(acc)}
-                      disabled={isPolling}
-                      className="px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      disabled={isPolling || (!acc.is_complete && !acc.can_edit)}
+                      className="px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${isPolling ? 'animate-spin' : ''}`} />
                       {isPolling ? 'Rufe ab…' : 'Jetzt abrufen'}
                     </button>
+                  )}
 
-                    <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1">
+                    {canToggleEnabled && (
                       <button
                         type="button"
                         onClick={() => void handleToggleEnabled(acc)}
-                        title={acc.enabled ? 'Automatischen Abruf pausieren' : 'Postfach aktivieren'}
+                        title={
+                          acc.enabled ? 'Automatischen Abruf pausieren' : 'Postfach aktivieren'
+                        }
                         className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
                       >
-                        {acc.enabled ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                        {acc.enabled ? (
+                          <Pause className="w-3.5 h-3.5" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5" />
+                        )}
                       </button>
+                    )}
+
+                    {acc.can_edit ? (
                       <button
                         type="button"
                         onClick={() => openEditModal(acc)}
-                        title="Postfach bearbeiten"
+                        title={
+                          !isMailAdmin && acc.is_partially_preconfigured
+                            ? 'Freigegebene Felder bearbeiten'
+                            : 'Postfach bearbeiten'
+                        }
                         className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
                       >
                         <Edit3 className="w-3.5 h-3.5" />
                       </button>
+                    ) : (
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] text-slate-400 dark:text-slate-500"
+                        title="Vom Administrator gesperrt — Änderungen sind nicht zulässig"
+                      >
+                        <Lock className="w-3 h-3" />
+                        Gesperrt
+                      </span>
+                    )}
 
-                      {confirmDeleteId === acc.id ? (
+                    {acc.can_delete &&
+                      (confirmDeleteId === acc.id ? (
                         <div className="flex items-center gap-1 ml-1">
                           <button
                             type="button"
@@ -971,10 +1683,9 @@ export function MailAccountsView({
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
-                      )}
-                    </div>
+                      ))}
                   </div>
-                )}
+                </div>
               </div>
             );
           })}
@@ -986,18 +1697,21 @@ export function MailAccountsView({
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div>
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Abruf- & Importprotokoll
+              Abruf- &amp; Importprotokoll
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Zuletzt geprüfte E-Mails, übersprungene Duplikate und automatisch erzeugte Dokumente
             </p>
           </div>
-          <span className="text-xs font-mono text-slate-400 tabular-nums">{logs.length} Einträge</span>
+          <span className="text-xs font-mono text-slate-400 tabular-nums">
+            {logs.length} Einträge
+          </span>
         </div>
 
         {logs.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-            Noch keine E-Mails abgerufen. Sobald ein Postfach geprüft wurde, erscheinen hier alle importierten Dokumente.
+            Noch keine E-Mails abgerufen. Sobald ein Postfach geprüft wurde, erscheinen hier alle
+            importierten Dokumente.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -1006,7 +1720,7 @@ export function MailAccountsView({
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-950/40">
                   <th className="py-2.5 px-4 font-medium">Zeitpunkt</th>
                   <th className="py-2.5 px-4 font-medium">Postfach</th>
-                  <th className="py-2.5 px-4 font-medium">Absender & Betreff</th>
+                  <th className="py-2.5 px-4 font-medium">Absender &amp; Betreff</th>
                   <th className="py-2.5 px-4 font-medium">Status</th>
                   <th className="py-2.5 px-4 font-medium">Dokumente / Hinweis</th>
                 </tr>
@@ -1014,7 +1728,7 @@ export function MailAccountsView({
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-xs">
                 {logs.map((log) => (
                   <tr key={log.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
-                    <td className="py-3 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                    <td className="py-3 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap tabular-nums">
                       {formatDateTime(log.created_at)}
                     </td>
                     <td className="py-3 px-4 font-medium text-slate-800 dark:text-slate-200 whitespace-nowrap">
@@ -1080,10 +1794,17 @@ export function MailAccountsView({
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  {form.id ? 'E-Mail-Postfach bearbeiten' : 'Neues E-Mail-Postfach verbinden (IMAP)'}
+                  {form.id
+                    ? !isMailAdmin && editingAccount?.is_partially_preconfigured
+                      ? 'Teil-vorkonfiguriertes Postfach vervollständigen'
+                      : 'E-Mail-Postfach bearbeiten'
+                    : isMailAdmin
+                      ? 'E-Mail-Postfach einrichten oder vorkonfigurieren'
+                      : 'Neues E-Mail-Postfach verbinden (IMAP)'}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Dokumente aus diesem Postfach werden automatisch dem zugewiesenen Benutzerkonto zugeordnet.
+                  Dokumente aus diesem Postfach werden automatisch dem zugewiesenen Benutzerkonto
+                  zugeordnet.
                 </p>
               </div>
               <button
@@ -1097,6 +1818,135 @@ export function MailAccountsView({
             </div>
 
             <form onSubmit={handleSaveAccount} className="overflow-y-auto p-5 space-y-5 text-xs">
+              {/* Partial Pre-Config Notice for Non-Admin Users */}
+              {!isMailAdmin && editingAccount?.is_partially_preconfigured && (
+                <div className="rounded-lg border border-teal-200 dark:border-teal-900 bg-teal-50 dark:bg-teal-950/30 p-3.5 text-teal-900 dark:text-teal-200 space-y-1">
+                  <p className="font-semibold flex items-center gap-1.5">
+                    <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                    Vom Administrator teil-vorkonfiguriert
+                  </p>
+                  <p className="text-[11px] leading-relaxed">
+                    Mit einem Schloss markierte Felder wurden fest vorgegeben und können nicht
+                    geändert werden. Alle übrigen Felder können Sie unabhängig von Ihren
+                    Gruppenrechten selbst ausfüllen und speichern.
+                  </p>
+                </div>
+              )}
+
+              {/* Admin Governance & Partial Pre-Configuration Controls */}
+              {isMailAdmin && (
+                <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <div>
+                      <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Zugeordneter Besitzer *
+                      </label>
+                      <select
+                        value={form.owner_id}
+                        onChange={(e) => setForm({ ...form, owner_id: Number(e.target.value) })}
+                        className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                      >
+                        {activeUsers.map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.display_name} (@{u.username})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Admin-Sperrmodus für den Benutzer
+                      </label>
+                      <div className="grid grid-cols-3 gap-1 p-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg">
+                        {(
+                          [
+                            ['full', 'Komplett'],
+                            ['partial', 'Teilweise'],
+                            ['none', 'Frei'],
+                          ] as const
+                        ).map(([mode, label]) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            onClick={() =>
+                              setForm((prev) => ({
+                                ...prev,
+                                lockMode: mode,
+                                lockedFields:
+                                  mode === 'partial' && prev.lockedFields.length === 0
+                                    ? [...DEFAULT_PARTIAL_LOCKED_FIELDS]
+                                    : prev.lockedFields,
+                              }))
+                            }
+                            className={`py-1.5 px-2 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                              form.lockMode === mode
+                                ? 'bg-teal-700 text-white'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                    {form.lockMode === 'full' ? (
+                      <>
+                        <span className="font-medium text-amber-700 dark:text-amber-400">
+                          Komplett gesperrt:
+                        </span>{' '}
+                        Der Benutzer sieht dieses Postfach und kann den Abruf auslösen, darf aber
+                        keinerlei Einstellungen ändern oder das Postfach löschen.
+                      </>
+                    ) : form.lockMode === 'partial' ? (
+                      <>
+                        <span className="font-medium text-teal-700 dark:text-teal-400">
+                          Teil-Vorkonfiguration:
+                        </span>{' '}
+                        Markieren Sie unten per Schloss-Symbol genau die Felder, die gesperrt sein
+                        sollen. Unmarkierte Felder bleiben für den Benutzer unabhängig vom
+                        Gruppenrecht bearbeitbar (und dürfen hier noch leer bleiben).
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-medium text-slate-800 dark:text-slate-200">
+                          Ohne Admin-Sperre:
+                        </span>{' '}
+                        Normales Postfach — der Benutzer darf es bearbeiten, sofern seine Gruppe
+                        das Recht „E-Mail-Abruf selbst einrichten &amp; verwalten“ besitzt.
+                      </>
+                    )}
+                  </p>
+
+                  {form.lockMode === 'partial' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                      <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        Aktuell gesperrt: {form.lockedFields.length} Felder
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={lockConfiguredFieldsAutomatically}
+                          className="px-2.5 py-1 text-[11px] font-medium text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 hover:bg-teal-100 dark:hover:bg-teal-900/50 rounded-md cursor-pointer"
+                        >
+                          Ausgefüllte Felder sperren
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setForm((prev) => ({ ...prev, lockedFields: [] }))}
+                          className="px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                        >
+                          Alle entsperren
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Quick Provider Presets */}
               {!form.id && (
                 <div className="space-y-2">
@@ -1126,81 +1976,85 @@ export function MailAccountsView({
               {/* Connection Details */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Bezeichnung *
-                  </label>
+                  {renderFieldLabel('Bezeichnung', 'name', true)}
                   <input
                     type="text"
                     required
+                    disabled={isFieldDisabledForViewer('name')}
                     value={form.name}
                     onChange={(e) => setForm({ ...form, name: e.target.value })}
                     placeholder="z. B. Rechnungen Privat"
-                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                   />
                 </div>
                 <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    E-Mail-Adresse
-                  </label>
+                  {renderFieldLabel('E-Mail-Adresse', 'email_address')}
                   <input
                     type="email"
+                    disabled={isFieldDisabledForViewer('email_address')}
                     value={form.email_address}
                     onChange={(e) =>
                       setForm((prev) => ({
                         ...prev,
                         email_address: e.target.value,
-                        imap_username: prev.imap_username || e.target.value,
+                        imap_username:
+                          !isFieldDisabledForViewer('imap_username') && !prev.imap_username
+                            ? e.target.value
+                            : prev.imap_username,
                       }))
                     }
                     placeholder="name@beispiel.de"
-                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                   />
                 </div>
 
                 <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    IMAP-Server (Host) *
-                  </label>
+                  {renderFieldLabel('IMAP-Server (Host)', 'imap_host', hostRequired)}
                   <input
                     type="text"
-                    required
+                    required={hostRequired}
+                    disabled={isFieldDisabledForViewer('imap_host')}
                     value={form.imap_host}
                     onChange={(e) => setForm({ ...form, imap_host: e.target.value })}
                     placeholder="imap.gmx.net"
-                    className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                    className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                   />
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Port *
-                    </label>
+                    {renderFieldLabel('Port', 'imap_port', true)}
                     <input
                       type="number"
                       min={1}
                       max={65535}
                       required
+                      disabled={isFieldDisabledForViewer('imap_port')}
                       value={form.imap_port}
-                      onChange={(e) => setForm({ ...form, imap_port: Number(e.target.value) || 993 })}
-                      className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                      onChange={(e) =>
+                        setForm({ ...form, imap_port: Number(e.target.value) || 993 })
+                      }
+                      className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                     />
                   </div>
                   <div>
-                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Verschlüsselung
-                    </label>
+                    {renderFieldLabel('Verschlüsselung', 'imap_security')}
                     <select
+                      disabled={isFieldDisabledForViewer('imap_security')}
                       value={form.imap_security}
                       onChange={(e) => {
                         const sec = e.target.value as ImapSecurityMode;
                         setForm((prev) => ({
                           ...prev,
                           imap_security: sec,
-                          imap_port: sec === 'tls' ? 993 : 143,
+                          imap_port: isFieldDisabledForViewer('imap_port')
+                            ? prev.imap_port
+                            : sec === 'tls'
+                              ? 993
+                              : 143,
                         }));
                       }}
-                      className="w-full px-2.5 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                      className="w-full px-2.5 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                     >
                       <option value="tls">SSL / TLS (993)</option>
                       <option value="starttls">STARTTLS (143)</option>
@@ -1210,30 +2064,46 @@ export function MailAccountsView({
                 </div>
 
                 <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    IMAP-Benutzername *
-                  </label>
+                  {renderFieldLabel('IMAP-Benutzername', 'imap_username', usernameRequired)}
                   <input
                     type="text"
-                    required
+                    required={usernameRequired}
+                    disabled={isFieldDisabledForViewer('imap_username')}
                     value={form.imap_username}
                     onChange={(e) => setForm({ ...form, imap_username: e.target.value })}
-                    placeholder="name@beispiel.de"
-                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                    placeholder={
+                      isAdminPartialMode && !form.lockedFields.includes('imap_username')
+                        ? 'Leer lassen (Benutzer trägt selbst ein)'
+                        : 'name@beispiel.de'
+                    }
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                   />
                 </div>
 
                 <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    IMAP-Passwort / App-Passwort {form.id ? '(leer = unverändert)' : '*'}
-                  </label>
+                  {renderFieldLabel(
+                    form.id
+                      ? 'IMAP-Passwort (leer = unverändert)'
+                      : 'IMAP-Passwort / App-Passwort',
+                    'password',
+                    passwordRequired
+                  )}
                   <input
                     type="password"
-                    required={!form.id}
+                    required={passwordRequired}
+                    disabled={isFieldDisabledForViewer('password')}
                     value={form.password}
                     onChange={(e) => setForm({ ...form, password: e.target.value })}
-                    placeholder={form.id ? 'Neues Passwort (optional)' : 'Passwort oder App-Passwort'}
-                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                    placeholder={
+                      isFieldDisabledForViewer('password')
+                        ? 'Vom Administrator festgelegt'
+                        : isAdminPartialMode && !form.lockedFields.includes('password')
+                          ? 'Leer lassen (Benutzer trägt selbst ein)'
+                          : form.id
+                            ? 'Neues Passwort (optional)'
+                            : 'Passwort oder App-Passwort'
+                    }
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                   />
                 </div>
               </div>
@@ -1243,10 +2113,10 @@ export function MailAccountsView({
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
                     <p className="font-medium text-slate-800 dark:text-slate-200">
-                      IMAP-Verbindung prüfen & Ordner laden
+                      IMAP-Verbindung prüfen &amp; Ordner laden
                     </p>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Testet Anmeldung & Verschlüsselung und liest Ihre verfügbaren IMAP-Ordner aus.
+                      Testet Anmeldung &amp; Verschlüsselung und liest verfügbare IMAP-Ordner aus.
                     </p>
                   </div>
                   <button
@@ -1264,20 +2134,19 @@ export function MailAccountsView({
                   <div className="text-[11px] text-emerald-700 dark:text-emerald-400 flex items-center gap-2">
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                     <span>
-                      Verbunden in {testResult.latencyMs} ms · {testResult.folders.length} Ordner gefunden ·{' '}
-                      Ordner „{testResult.selectedFolder}“: {testResult.totalMessages} E-Mails ({testResult.unseenMessages} ungelesen)
+                      Verbunden in {testResult.latencyMs} ms · {testResult.folders.length} Ordner
+                      gefunden · Ordner „{testResult.selectedFolder}“: {testResult.totalMessages}{' '}
+                      E-Mails ({testResult.unseenMessages} ungelesen)
                     </span>
                   </div>
                 )}
               </div>
 
-              {/* Folder, Polling & Ownership */}
+              {/* Folder, Polling & Actions */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Überwachter IMAP-Ordner
-                  </label>
-                  {discoveredFolders.length > 0 ? (
+                  {renderFieldLabel('Überwachter IMAP-Ordner', 'folder')}
+                  {discoveredFolders.length > 0 && !isFieldDisabledForViewer('folder') ? (
                     <select
                       value={form.folder}
                       onChange={(e) => setForm({ ...form, folder: e.target.value })}
@@ -1292,22 +2161,24 @@ export function MailAccountsView({
                   ) : (
                     <input
                       type="text"
+                      disabled={isFieldDisabledForViewer('folder')}
                       value={form.folder}
                       onChange={(e) => setForm({ ...form, folder: e.target.value })}
                       placeholder="INBOX"
-                      className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                      className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                     />
                   )}
                 </div>
 
                 <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Automatischer Abruf
-                  </label>
+                  {renderFieldLabel('Automatischer Abruf', 'auto_poll_minutes')}
                   <select
+                    disabled={isFieldDisabledForViewer('auto_poll_minutes')}
                     value={form.auto_poll_minutes}
-                    onChange={(e) => setForm({ ...form, auto_poll_minutes: Number(e.target.value) })}
-                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                    onChange={(e) =>
+                      setForm({ ...form, auto_poll_minutes: Number(e.target.value) })
+                    }
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                   >
                     {POLL_INTERVAL_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -1318,13 +2189,14 @@ export function MailAccountsView({
                 </div>
 
                 <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Aktion nach erfolgreichem Import
-                  </label>
+                  {renderFieldLabel('Aktion nach erfolgreichem Import', 'post_action')}
                   <select
+                    disabled={isFieldDisabledForViewer('post_action')}
                     value={form.post_action}
-                    onChange={(e) => setForm({ ...form, post_action: e.target.value as MailPostAction })}
-                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                    onChange={(e) =>
+                      setForm({ ...form, post_action: e.target.value as MailPostAction })
+                    }
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                   >
                     <option value="mark_read">Als gelesen markieren</option>
                     <option value="move_folder">In Zielordner verschieben</option>
@@ -1333,118 +2205,83 @@ export function MailAccountsView({
                   </select>
                 </div>
 
-                {form.post_action === 'move_folder' ? (
+                {form.post_action === 'move_folder' && (
                   <div>
-                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Zielordner *
-                    </label>
+                    {renderFieldLabel(
+                      'Zielordner',
+                      'move_to_folder',
+                      !isAdminPartialMode || form.lockedFields.includes('move_to_folder')
+                    )}
                     <input
                       type="text"
-                      required
+                      required={
+                        !isAdminPartialMode || form.lockedFields.includes('move_to_folder')
+                      }
+                      disabled={isFieldDisabledForViewer('move_to_folder')}
                       value={form.move_to_folder}
                       onChange={(e) => setForm({ ...form, move_to_folder: e.target.value })}
                       placeholder="z. B. Archivium oder INBOX/Archiviert"
-                      className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                      className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                     />
-                  </div>
-                ) : (
-                  <div>
-                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Standard-Tag für importierte Dokumente
-                    </label>
-                    <select
-                      value={form.default_tag_id ?? ''}
-                      onChange={(e) =>
-                        setForm({
-                          ...form,
-                          default_tag_id: e.target.value ? Number(e.target.value) : null,
-                        })
-                      }
-                      className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
-                    >
-                      <option value="">Kein Standard-Tag</option>
-                      {tags.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                {form.post_action === 'move_folder' && (
-                  <div>
-                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Standard-Tag für importierte Dokumente
-                    </label>
-                    <select
-                      value={form.default_tag_id ?? ''}
-                      onChange={(e) =>
-                        setForm({
-                          ...form,
-                          default_tag_id: e.target.value ? Number(e.target.value) : null,
-                        })
-                      }
-                      className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
-                    >
-                      <option value="">Kein Standard-Tag</option>
-                      {tags.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.name}
-                        </option>
-                      ))}
-                    </select>
                   </div>
                 )}
 
                 <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Automatische Dokument-Zuordnung (Eigentümer)
-                  </label>
-                  {canAssign ? (
-                    <select
-                      value={form.owner_id}
-                      onChange={(e) => setForm({ ...form, owner_id: Number(e.target.value) })}
-                      className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
-                    >
-                      {users.map((u) => (
-                        <option key={u.id} value={u.id}>
-                          {u.display_name} (@{u.username})
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
+                  {renderFieldLabel('Standard-Tag für importierte Dokumente', 'default_tag_id')}
+                  <select
+                    disabled={isFieldDisabledForViewer('default_tag_id')}
+                    value={form.default_tag_id ?? ''}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        default_tag_id: e.target.value ? Number(e.target.value) : null,
+                      })
+                    }
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
+                  >
+                    <option value="">Kein Standard-Tag</option>
+                    {tags.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {!isMailAdmin && (
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Automatische Dokument-Zuordnung (Eigentümer)
+                    </label>
                     <div className="px-3 py-2 bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-700 dark:text-slate-300">
                       {currentUser.display_name} (@{currentUser.username})
                     </div>
-                  )}
-                </div>
+                  </div>
+                )}
               </div>
 
               {/* Optional Filters */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Absender-Filter (optional, kommagetrennt)
-                  </label>
+                  {renderFieldLabel('Absender-Filter (optional, kommagetrennt)', 'sender_filter')}
                   <input
                     type="text"
+                    disabled={isFieldDisabledForViewer('sender_filter')}
                     value={form.sender_filter}
                     onChange={(e) => setForm({ ...form, sender_filter: e.target.value })}
                     placeholder="z. B. rechnung@, @telekom.de"
-                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                   />
                 </div>
                 <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Betreff-Filter (optional, kommagetrennt)
-                  </label>
+                  {renderFieldLabel('Betreff-Filter (optional, kommagetrennt)', 'subject_filter')}
                   <input
                     type="text"
+                    disabled={isFieldDisabledForViewer('subject_filter')}
                     value={form.subject_filter}
                     onChange={(e) => setForm({ ...form, subject_filter: e.target.value })}
                     placeholder="z. B. Rechnung, Vertrag, Bescheid"
-                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                   />
                 </div>
               </div>
@@ -1454,15 +2291,17 @@ export function MailAccountsView({
                 <label className="flex items-start gap-2.5 cursor-pointer">
                   <input
                     type="checkbox"
+                    disabled={isFieldDisabledForViewer('only_unread')}
                     checked={form.only_unread}
                     onChange={(e) => setForm({ ...form, only_unread: e.target.checked })}
-                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600 disabled:opacity-50"
                   />
                   <span>
-                    <span className="font-medium text-slate-800 dark:text-slate-200 block">
+                    <span className="font-medium text-slate-800 dark:text-slate-200 inline-flex items-center flex-wrap">
                       Nur ungelesene E-Mails abrufen
+                      {renderCheckboxLockToggle('only_unread')}
                     </span>
-                    <span className="text-[11px] text-slate-500">
+                    <span className="text-[11px] text-slate-500 block">
                       Empfohlen, um gezielt neue Eingänge zu erfassen.
                     </span>
                   </span>
@@ -1471,15 +2310,17 @@ export function MailAccountsView({
                 <label className="flex items-start gap-2.5 cursor-pointer">
                   <input
                     type="checkbox"
+                    disabled={isFieldDisabledForViewer('attachment_only')}
                     checked={form.attachment_only}
                     onChange={(e) => setForm({ ...form, attachment_only: e.target.checked })}
-                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600 disabled:opacity-50"
                   />
                   <span>
-                    <span className="font-medium text-slate-800 dark:text-slate-200 block">
-                      Standardmäßig nur E-Mails mit Anhängen importieren
+                    <span className="font-medium text-slate-800 dark:text-slate-200 inline-flex items-center flex-wrap">
+                      Standardmäßig nur E-Mails mit Anhängen
+                      {renderCheckboxLockToggle('attachment_only')}
                     </span>
-                    <span className="text-[11px] text-slate-500">
+                    <span className="text-[11px] text-slate-500 block">
                       Deaktivieren, um jede E-Mail ohne Anhang als PDF zu archivieren.
                     </span>
                   </span>
@@ -1488,18 +2329,20 @@ export function MailAccountsView({
                 <label className="flex items-start gap-2.5 cursor-pointer">
                   <input
                     type="checkbox"
+                    disabled={isFieldDisabledForViewer('save_matching_email_as_pdf')}
                     checked={form.save_matching_email_as_pdf}
                     onChange={(e) =>
                       setForm({ ...form, save_matching_email_as_pdf: e.target.checked })
                     }
-                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600 disabled:opacity-50"
                   />
                   <span>
-                    <span className="font-medium text-slate-800 dark:text-slate-200 block">
-                      Rechnungs-E-Mails ohne PDF-Anhang als PDF sichern
+                    <span className="font-medium text-slate-800 dark:text-slate-200 inline-flex items-center flex-wrap">
+                      Rechnungs-E-Mails als PDF sichern
+                      {renderCheckboxLockToggle('save_matching_email_as_pdf')}
                     </span>
-                    <span className="text-[11px] text-slate-500">
-                      Erkennt Schlagwörter (z. B. „Rechnung“) in Betreff oder Text und erstellt automatisch eine PDF.
+                    <span className="text-[11px] text-slate-500 block">
+                      Erkennt Schlagwörter (z. B. „Rechnung“) und erzeugt automatisch eine PDF.
                     </span>
                   </span>
                 </label>
@@ -1507,15 +2350,17 @@ export function MailAccountsView({
                 <label className="flex items-start gap-2.5 cursor-pointer">
                   <input
                     type="checkbox"
+                    disabled={isFieldDisabledForViewer('run_ai_pipeline')}
                     checked={form.run_ai_pipeline}
                     onChange={(e) => setForm({ ...form, run_ai_pipeline: e.target.checked })}
-                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600 disabled:opacity-50"
                   />
                   <span>
-                    <span className="font-medium text-slate-800 dark:text-slate-200 block">
+                    <span className="font-medium text-slate-800 dark:text-slate-200 inline-flex items-center flex-wrap">
                       KI-Analyse automatisch ausführen
+                      {renderCheckboxLockToggle('run_ai_pipeline')}
                     </span>
-                    <span className="text-[11px] text-slate-500">
+                    <span className="text-[11px] text-slate-500 block">
                       {aiEnabled
                         ? 'Kategorisierung, Vektor-Suche & Kalender-Erkennung.'
                         : 'Wird aktiv, sobald eine KI-API konfiguriert ist.'}
@@ -1526,15 +2371,17 @@ export function MailAccountsView({
                 <label className="flex items-start gap-2.5 cursor-pointer">
                   <input
                     type="checkbox"
+                    disabled={isFieldDisabledForViewer('enabled')}
                     checked={form.enabled}
                     onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
-                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600 disabled:opacity-50"
                   />
                   <span>
-                    <span className="font-medium text-slate-800 dark:text-slate-200 block">
+                    <span className="font-medium text-slate-800 dark:text-slate-200 inline-flex items-center flex-wrap">
                       Postfach aktiviert
+                      {renderCheckboxLockToggle('enabled')}
                     </span>
-                    <span className="text-[11px] text-slate-500">
+                    <span className="text-[11px] text-slate-500 block">
                       Nimmt am automatischen Hintergrundabruf teil.
                     </span>
                   </span>
@@ -1544,29 +2391,30 @@ export function MailAccountsView({
               {form.save_matching_email_as_pdf && (
                 <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <label className="font-medium text-slate-700 dark:text-slate-300">
-                      Schlagwörter für E-Mail-als-PDF (Betreff oder Text, kommagetrennt)
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setForm({ ...form, email_pdf_keywords: DEFAULT_EMAIL_PDF_KEYWORDS })
-                      }
-                      className="text-[11px] text-teal-700 dark:text-teal-400 hover:underline cursor-pointer shrink-0"
-                    >
-                      Standard wiederherstellen
-                    </button>
+                    {renderFieldLabel(
+                      'Schlagwörter für E-Mail-als-PDF (kommagetrennt)',
+                      'email_pdf_keywords'
+                    )}
+                    {!isFieldDisabledForViewer('email_pdf_keywords') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setForm({ ...form, email_pdf_keywords: DEFAULT_EMAIL_PDF_KEYWORDS })
+                        }
+                        className="text-[11px] text-teal-700 dark:text-teal-400 hover:underline cursor-pointer shrink-0 mb-1"
+                      >
+                        Standard wiederherstellen
+                      </button>
+                    )}
                   </div>
                   <input
                     type="text"
+                    disabled={isFieldDisabledForViewer('email_pdf_keywords')}
                     value={form.email_pdf_keywords}
                     onChange={(e) => setForm({ ...form, email_pdf_keywords: e.target.value })}
                     placeholder={DEFAULT_EMAIL_PDF_KEYWORDS}
-                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                   />
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Hat eine E-Mail keinen PDF- oder Dokument-Anhang, aber eines dieser Wörter im Betreff oder Text, wird die gesamte E-Mail automatisch als durchsuchbare A4-PDF archiviert.
-                  </p>
                 </div>
               )}
 
@@ -1590,7 +2438,189 @@ export function MailAccountsView({
                   disabled={saving}
                   className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
                 >
-                  {saving ? 'Speichere…' : form.id ? 'Änderungen speichern' : 'Postfach speichern'}
+                  {saving
+                    ? 'Speichere…'
+                    : form.id
+                      ? 'Änderungen speichern'
+                      : 'Postfach speichern'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Bulk Mailbox Import Modal (CSV / JSON) */}
+      {importModalOpen && isMailAdmin && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-2xl max-h-[92vh] flex flex-col shadow-2xl">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  E-Mail-Postfächer importieren &amp; Benutzern zuordnen (Admin)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Importieren Sie ein oder mehrere Postfächer per CSV oder JSON — wahlweise
+                  komplett gesperrt oder als Teil-Vorkonfiguration.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setImportModalOpen(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                aria-label="Schließen"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleBulkImportSubmit(e)}
+              className="overflow-y-auto p-5 space-y-4 text-xs"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Standard-Besitzer (falls nicht pro Zeile angegeben)
+                  </label>
+                  <select
+                    value={importDefaultOwnerId}
+                    onChange={(e) => setImportDefaultOwnerId(e.target.value)}
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  >
+                    {activeUsers.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.display_name} (@{u.username})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Sperrmodus beim Import
+                  </label>
+                  <select
+                    value={importLockMode}
+                    onChange={(e) =>
+                      setImportLockMode(e.target.value as 'full' | 'configured')
+                    }
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  >
+                    <option value="full">
+                      Komplett gesperrt (Benutzer darf nichts ändern)
+                    </option>
+                    <option value="configured">
+                      Teil-Vorkonfiguration (nur ausgefüllte Felder sperren)
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="font-medium text-slate-700 dark:text-slate-300">
+                    CSV- oder JSON-Daten
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md cursor-pointer">
+                      Datei laden (.csv / .json)
+                      <input
+                        type="file"
+                        accept=".csv,.json,text/csv,application/json"
+                        onChange={handleImportFileChange}
+                        className="hidden"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setImportRawText(SAMPLE_CSV_IMPORT);
+                        setImportLockMode('configured');
+                        setImportError(null);
+                      }}
+                      className="text-[11px] text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                    >
+                      CSV-Beispiel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setImportRawText(SAMPLE_JSON_IMPORT);
+                        setImportLockMode('configured');
+                        setImportError(null);
+                      }}
+                      className="text-[11px] text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                    >
+                      JSON-Beispiel
+                    </button>
+                  </div>
+                </div>
+
+                <textarea
+                  rows={8}
+                  value={importRawText}
+                  onChange={(e) => {
+                    setImportRawText(e.target.value);
+                    setImportError(null);
+                  }}
+                  placeholder="CSV mit Kopfzeile (z. B. owner_username,name,imap_host,imap_port,imap_security,imap_username,password) oder JSON-Array einfügen…"
+                  className="w-full px-3 py-2 font-mono text-[11px] bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                />
+
+                <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                  <span>
+                    {parsedBulk.error ? (
+                      <span className="text-red-600 dark:text-red-400">{parsedBulk.error}</span>
+                    ) : parsedBulk.accounts.length > 0 ? (
+                      <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                        {parsedBulk.accounts.length} Postfach/Postfächer erkannt
+                      </span>
+                    ) : (
+                      'Spalte „owner_username“ ordnet jede Zeile direkt dem jeweiligen Benutzer zu.'
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              {importError && (
+                <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 p-3 text-red-700 dark:text-red-300 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{importError}</span>
+                </div>
+              )}
+
+              {importResult && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 space-y-2">
+                  <p className="font-semibold text-slate-900 dark:text-slate-100">
+                    Import abgeschlossen: {importResult.importedCount} Postfach/Postfächer angelegt
+                  </p>
+                  {importResult.errors.length > 0 && (
+                    <ul className="list-disc pl-4 text-red-600 dark:text-red-400 space-y-0.5">
+                      {importResult.errors.map((errLine, idx) => (
+                        <li key={idx}>{errLine}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setImportModalOpen(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                >
+                  Schließen
+                </button>
+                <button
+                  type="submit"
+                  disabled={importing || parsedBulk.accounts.length === 0 || Boolean(parsedBulk.error)}
+                  className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {importing
+                    ? 'Importiert…'
+                    : `${parsedBulk.accounts.length} Postfach/Postfächer importieren`}
                 </button>
               </div>
             </form>

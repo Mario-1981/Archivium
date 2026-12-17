@@ -38,6 +38,7 @@ export async function seedInitialWorkspaceData(db: DbAdapter, adminUserId: numbe
         'documents.manage_all',
         'calendar.read',
         'calendar.write',
+        'mail.configure',
         'users.manage',
         'groups.manage',
         'ai.manage',

@@ -138,11 +138,18 @@ import {
 } from './server/services/ics.ts';
 import {
   DEFAULT_EMAIL_PDF_KEYWORDS,
+  LOCKABLE_MAIL_FIELDS,
+  LOCKABLE_MAIL_FIELD_SET,
+  MAIL_FIELD_LABELS_DE,
   assertSafeImapHost,
   clearRuntimeMailPassword,
   getEmailLedgerStats,
   hasMailAccountPassword,
+  isMailAccountConnectionComplete,
+  isMailAccountFullyLocked,
+  isMailFieldLocked,
   parseEmailLedgerRetentionDays,
+  parseLockedMailFields,
   pollEmailAccount,
   purgeExpiredEmailLedgerEntries,
   runDueEmailPolls,
@@ -152,6 +159,7 @@ import {
   type EmailAccountRow,
   type EmailImportLogRow,
   type ImapSecurityMode,
+  type LockableMailField,
   type MailPostAction,
 } from './server/services/mail.ts';
 import {
@@ -6091,6 +6099,7 @@ async function startServer(): Promise<void> {
       'documents.share',
       'documents.assign',
       'documents.manage_all',
+      'settings.manage',
     ]),
     async (req: AuthedRequest, res) => {
       const canManageUsers = hasPermission(req.user!, 'users.manage');
@@ -7676,10 +7685,10 @@ async function startServer(): Promise<void> {
   const mailAccountSchema = z.object({
     name: z.string().trim().min(1, 'Bitte einen Namen für das Postfach angeben.').max(120),
     email_address: z.string().trim().max(255).optional().default(''),
-    imap_host: z.string().trim().min(3, 'Bitte einen IMAP-Server angeben.').max(253),
+    imap_host: z.string().trim().max(253).optional().default(''),
     imap_port: z.coerce.number().int().min(1).max(65535).default(993),
     imap_security: z.enum(['tls', 'starttls', 'none']).default('tls'),
-    imap_username: z.string().trim().min(1, 'Bitte einen IMAP-Benutzernamen angeben.').max(255),
+    imap_username: z.string().trim().max(255).optional().default(''),
     password: z.string().max(512).optional(),
     folder: z.string().trim().min(1).max(255).default('INBOX'),
     only_unread: z.boolean().default(true),
@@ -7700,10 +7709,100 @@ async function startServer(): Promise<void> {
     default_tag_id: z.number().int().positive().nullable().optional().default(null),
     enabled: z.boolean().default(true),
     owner_id: z.number().int().positive().optional(),
+    managed_by_admin: z.boolean().optional(),
+    locked_fields: z.array(z.string().max(64)).max(30).optional(),
   });
 
+  function isMailAdmin(user: AuthUser): boolean {
+    return hasPermission(user, 'settings.manage');
+  }
+
+  function canSelfConfigureMail(user: AuthUser): boolean {
+    return hasPermission(user, 'mail.configure') || isMailAdmin(user);
+  }
+
+  function sanitizeLockedFieldsInput(raw: string[] | undefined, managedByAdmin: boolean): string[] {
+    if (!managedByAdmin) return [];
+    if (!raw) return ['*'];
+    if (raw.includes('*')) return ['*'];
+    const result: string[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+      if (LOCKABLE_MAIL_FIELD_SET.has(item) && !seen.has(item)) {
+        seen.add(item);
+        result.push(item);
+      }
+    }
+    return result;
+  }
+
+  function findModifiedLockedMailField(
+    existing: EmailAccountRow,
+    incoming: z.infer<typeof mailAccountSchema>,
+    lockedFields: string[],
+    managedByAdmin: boolean
+  ): string | null {
+    if (!managedByAdmin || lockedFields.length === 0) return null;
+
+    const checkField = (field: LockableMailField, changed: boolean): string | null => {
+      if (isMailFieldLocked(lockedFields, managedByAdmin, field) && changed) {
+        return MAIL_FIELD_LABELS_DE[field];
+      }
+      return null;
+    };
+
+    const checks: Array<string | null> = [
+      checkField('name', incoming.name !== existing.name),
+      checkField('email_address', (incoming.email_address || '') !== (existing.email_address || '')),
+      checkField(
+        'imap_host',
+        (incoming.imap_host || '').toLowerCase() !== (existing.imap_host || '').toLowerCase()
+      ),
+      checkField('imap_port', Number(incoming.imap_port) !== Number(existing.imap_port)),
+      checkField('imap_security', incoming.imap_security !== existing.imap_security),
+      checkField('imap_username', (incoming.imap_username || '') !== (existing.imap_username || '')),
+      checkField('password', typeof incoming.password === 'string' && incoming.password.length > 0),
+      checkField('folder', incoming.folder !== existing.folder),
+      checkField('only_unread', Boolean(incoming.only_unread) !== Boolean(existing.only_unread)),
+      checkField('sender_filter', (incoming.sender_filter || '') !== (existing.sender_filter || '')),
+      checkField('subject_filter', (incoming.subject_filter || '') !== (existing.subject_filter || '')),
+      checkField(
+        'attachment_only',
+        Boolean(incoming.attachment_only) !== Boolean(existing.attachment_only)
+      ),
+      checkField(
+        'save_matching_email_as_pdf',
+        Boolean(incoming.save_matching_email_as_pdf) !== (existing.save_matching_email_as_pdf !== 0)
+      ),
+      checkField(
+        'email_pdf_keywords',
+        (incoming.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS) !==
+          (existing.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS)
+      ),
+      checkField('post_action', incoming.post_action !== existing.post_action),
+      checkField('move_to_folder', (incoming.move_to_folder || '') !== (existing.move_to_folder || '')),
+      checkField(
+        'auto_poll_minutes',
+        Number(incoming.auto_poll_minutes) !== Number(existing.auto_poll_minutes)
+      ),
+      checkField(
+        'run_ai_pipeline',
+        Boolean(incoming.run_ai_pipeline) !== Boolean(existing.run_ai_pipeline)
+      ),
+      checkField(
+        'default_tag_id',
+        (incoming.default_tag_id ?? null) !==
+          (existing.default_tag_id ? Number(existing.default_tag_id) : null)
+      ),
+      checkField('enabled', Boolean(incoming.enabled) !== Boolean(existing.enabled)),
+    ];
+
+    return checks.find((label): label is string => Boolean(label)) ?? null;
+  }
+
   async function enrichMailAccounts(
-    accounts: EmailAccountRow[]
+    accounts: EmailAccountRow[],
+    viewer: AuthUser
   ): Promise<Array<Record<string, unknown>>> {
     if (accounts.length === 0) return [];
     const ownerRows = await db.query<{
@@ -7725,10 +7824,33 @@ async function startServer(): Promise<void> {
     const globalDbImap = await getDbEncryptedAppSecret(db, 'IMAP_PASSWORD');
     const globalDbImapSet = Boolean(globalDbImap.value);
 
+    const viewerIsAdmin = isMailAdmin(viewer);
+    const viewerCanSelfConfig = canSelfConfigureMail(viewer);
+
     return accounts.map((acc) => {
       const pwState = hasMailAccountPassword(acc, globalDbImapSet);
       const owner = ownerMap.get(acc.owner_id);
+      const createdByAdmin = acc.created_by_admin_id ? ownerMap.get(acc.created_by_admin_id) : null;
       const tag = acc.default_tag_id ? tagMap.get(acc.default_tag_id) : null;
+
+      const managedByAdmin = Boolean(acc.managed_by_admin);
+      const lockedFields = parseLockedMailFields(acc.locked_fields_json, managedByAdmin);
+      const fullyLocked = isMailAccountFullyLocked(lockedFields, managedByAdmin);
+      const partiallyPreconfigured = managedByAdmin && !fullyLocked;
+      const isComplete = isMailAccountConnectionComplete(acc, pwState.hasPassword);
+
+      const isOwner = acc.owner_id === viewer.id;
+      const canEdit = viewerIsAdmin
+        ? true
+        : isOwner
+          ? managedByAdmin
+            ? !fullyLocked
+            : viewerCanSelfConfig
+          : false;
+      const canDelete = viewerIsAdmin
+        ? true
+        : isOwner && !managedByAdmin && viewerCanSelfConfig;
+
       return {
         id: acc.id,
         owner_id: acc.owner_id,
@@ -7755,6 +7877,14 @@ async function startServer(): Promise<void> {
         default_tag_name: tag?.name || null,
         default_tag_color: tag?.color || null,
         enabled: Boolean(acc.enabled),
+        managed_by_admin: managedByAdmin,
+        locked_fields: lockedFields,
+        is_fully_locked: fullyLocked,
+        is_partially_preconfigured: partiallyPreconfigured,
+        is_complete: isComplete,
+        created_by_admin_name: createdByAdmin?.display_name || null,
+        can_edit: canEdit,
+        can_delete: canDelete,
         last_polled_at: acc.last_polled_at,
         last_poll_status: acc.last_poll_status,
         last_poll_message: acc.last_poll_message,
@@ -7770,76 +7900,78 @@ async function startServer(): Promise<void> {
   }
 
   function canAccessMailAccount(user: AuthUser, accountOwnerId: number): boolean {
-    return (
-      accountOwnerId === user.id ||
-      hasPermission(user, 'documents.manage_all') ||
-      hasPermission(user, 'users.manage')
-    );
+    return accountOwnerId === user.id || isMailAdmin(user);
   }
 
-  app.get(
-    '/api/v1/mail-accounts',
-    requireAuth,
-    requireAnyPermission(['documents.write', 'documents.manage_all']),
-    async (req: AuthedRequest, res) => {
-    const canSeeAll =
-      hasPermission(req.user!, 'documents.manage_all') ||
-      hasPermission(req.user!, 'users.manage');
+  app.get('/api/v1/mail-accounts', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const canSeeAll = isMailAdmin(req.user!);
 
-    const accountRows = canSeeAll
-      ? await db.query<EmailAccountRow>('SELECT * FROM email_accounts ORDER BY id DESC')
-      : await db.query<EmailAccountRow>(
-          'SELECT * FROM email_accounts WHERE owner_id = ? ORDER BY id DESC',
-          [req.user!.id]
-        );
+      const accountRows = canSeeAll
+        ? await db.query<EmailAccountRow>('SELECT * FROM email_accounts ORDER BY id DESC')
+        : await db.query<EmailAccountRow>(
+            'SELECT * FROM email_accounts WHERE owner_id = ? ORDER BY id DESC',
+            [req.user!.id]
+          );
 
-    const logRows = canSeeAll
-      ? await db.query<EmailImportLogRow>(
-          'SELECT * FROM email_import_logs ORDER BY id DESC LIMIT 40'
-        )
-      : await db.query<EmailImportLogRow>(
-          'SELECT * FROM email_import_logs WHERE owner_id = ? ORDER BY id DESC LIMIT 40',
-          [req.user!.id]
-        );
+      const logRows = canSeeAll
+        ? await db.query<EmailImportLogRow>(
+            'SELECT * FROM email_import_logs ORDER BY id DESC LIMIT 40'
+          )
+        : await db.query<EmailImportLogRow>(
+            'SELECT * FROM email_import_logs WHERE owner_id = ? ORDER BY id DESC LIMIT 40',
+            [req.user!.id]
+          );
 
-    const accounts = await enrichMailAccounts(accountRows);
-    const accountNameById = new Map(accountRows.map((a) => [a.id, a.name]));
+      const accounts = await enrichMailAccounts(accountRows, req.user!);
+      const accountNameById = new Map(accountRows.map((a) => [a.id, a.name]));
 
-    const logs = logRows.map((row) => {
-      let documentIds: number[] = [];
-      try {
-        const parsed = JSON.parse(row.document_ids_json || '[]');
-        if (Array.isArray(parsed)) {
-          documentIds = parsed.map((n) => Number(n)).filter((n) => Number.isInteger(n));
+      const logs = logRows.map((row) => {
+        let documentIds: number[] = [];
+        try {
+          const parsed = JSON.parse(row.document_ids_json || '[]');
+          if (Array.isArray(parsed)) {
+            documentIds = parsed.map((n) => Number(n)).filter((n) => Number.isInteger(n));
+          }
+        } catch {
+          // ignore malformed json
         }
-      } catch {
-        // ignore malformed json
-      }
-      return {
-        id: row.id,
-        account_id: row.account_id,
-        account_name: accountNameById.get(row.account_id) || `Postfach #${row.account_id}`,
-        owner_id: row.owner_id,
-        message_uid: row.message_uid,
-        message_subject: row.message_subject,
-        message_from: row.message_from,
-        message_date: row.message_date,
-        attachments_imported: Number(row.attachments_imported || 0),
-        document_ids: documentIds,
-        status: row.status,
-        notes: row.notes,
-        created_at: row.created_at,
-      };
-    });
+        return {
+          id: row.id,
+          account_id: row.account_id,
+          account_name: accountNameById.get(row.account_id) || `Postfach #${row.account_id}`,
+          owner_id: row.owner_id,
+          message_uid: row.message_uid,
+          message_subject: row.message_subject,
+          message_from: row.message_from,
+          message_date: row.message_date,
+          attachments_imported: Number(row.attachments_imported || 0),
+          document_ids: documentIds,
+          status: row.status,
+          notes: row.notes,
+          created_at: row.created_at,
+        };
+      });
 
-    res.json({ accounts, logs, secretVault: getSecretVaultStatus() });
+      res.json({
+        accounts,
+        logs,
+        secretVault: getSecretVaultStatus(),
+        canSelfConfigure: canSelfConfigureMail(req.user!),
+        isMailAdmin: canSeeAll,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'E-Mail-Postfächer konnten nicht geladen werden.',
+      });
+    }
   });
 
-  app.post(
-    '/api/v1/mail-accounts/test',
-    requireAuth,
-    requirePermission('documents.write'),
-    async (req: AuthedRequest, res) => {
+  app.post('/api/v1/mail-accounts/test', requireAuth, async (req: AuthedRequest, res) => {
+    try {
       const schema = z.object({
         account_id: z.number().int().positive().optional(),
         imap_host: z.string().trim().min(3).max(253),
@@ -7855,7 +7987,15 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const admin = isMailAdmin(req.user!);
       let verifiedAccount: EmailAccountRow | undefined;
+      let effectiveHost = parsed.data.imap_host;
+      let effectivePort = parsed.data.imap_port;
+      let effectiveSecurity = parsed.data.imap_security as ImapSecurityMode;
+      let effectiveUsername = parsed.data.imap_username;
+      let effectivePassword = parsed.data.password;
+      let effectiveFolder = parsed.data.folder;
+
       if (parsed.data.account_id) {
         const existing = await db.get<EmailAccountRow>(
           'SELECT * FROM email_accounts WHERE id = ?',
@@ -7866,131 +8006,401 @@ async function startServer(): Promise<void> {
           return;
         }
         verifiedAccount = existing;
+        if (!admin) {
+          const managedByAdmin = Boolean(existing.managed_by_admin);
+          const lockedFields = parseLockedMailFields(existing.locked_fields_json, managedByAdmin);
+          if (managedByAdmin && isMailAccountFullyLocked(lockedFields, managedByAdmin)) {
+            res.status(403).json({
+              error: 'Dieses Postfach wird vollständig vom Administrator verwaltet.',
+            });
+            return;
+          }
+          if (!managedByAdmin && !canSelfConfigureMail(req.user!)) {
+            res.status(403).json({
+              error: 'Ihre Benutzergruppe besitzt keine Berechtigung zur E-Mail-Konfiguration.',
+            });
+            return;
+          }
+          // Enforce locked connection parameters from DB so stored credentials cannot be redirected
+          if (isMailFieldLocked(lockedFields, managedByAdmin, 'imap_host') && existing.imap_host) {
+            effectiveHost = existing.imap_host;
+          }
+          if (isMailFieldLocked(lockedFields, managedByAdmin, 'imap_port')) {
+            effectivePort = Number(existing.imap_port);
+          }
+          if (isMailFieldLocked(lockedFields, managedByAdmin, 'imap_security')) {
+            effectiveSecurity = existing.imap_security;
+          }
+          if (
+            isMailFieldLocked(lockedFields, managedByAdmin, 'imap_username') &&
+            existing.imap_username
+          ) {
+            effectiveUsername = existing.imap_username;
+          }
+          if (isMailFieldLocked(lockedFields, managedByAdmin, 'folder') && existing.folder) {
+            effectiveFolder = existing.folder;
+          }
+          if (isMailFieldLocked(lockedFields, managedByAdmin, 'password')) {
+            effectivePassword = undefined;
+          }
+        }
+      } else if (!canSelfConfigureMail(req.user!)) {
+        res.status(403).json({
+          error:
+            'Ihre Benutzergruppe besitzt keine Berechtigung, den E-Mail-Abruf selbst einzurichten.',
+        });
+        return;
       }
 
-      try {
-        const result = await testImapConnectionAndListFolders({
-          db,
-          account: verifiedAccount,
-          accountId: verifiedAccount?.id,
-          imap_host: parsed.data.imap_host,
-          imap_port: parsed.data.imap_port,
-          imap_security: parsed.data.imap_security as ImapSecurityMode,
-          imap_username: parsed.data.imap_username,
-          password: parsed.data.password,
-          folder: parsed.data.folder,
-        });
-        res.json(result);
-      } catch (err) {
-        res.status(400).json({
-          error: err instanceof Error ? err.message : 'IMAP-Verbindungstest fehlgeschlagen.',
-        });
-      }
+      const result = await testImapConnectionAndListFolders({
+        db,
+        account: verifiedAccount,
+        accountId: verifiedAccount?.id,
+        imap_host: effectiveHost,
+        imap_port: effectivePort,
+        imap_security: effectiveSecurity,
+        imap_username: effectiveUsername,
+        password: effectivePassword,
+        folder: effectiveFolder,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'IMAP-Verbindungstest fehlgeschlagen.',
+      });
     }
-  );
+  });
 
+  app.post('/api/v1/mail-accounts', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const admin = isMailAdmin(req.user!);
+      if (!admin && !canSelfConfigureMail(req.user!)) {
+        res.status(403).json({
+          error:
+            'Ihre Benutzergruppe besitzt keine Berechtigung, den E-Mail-Abruf selbst einzurichten.',
+        });
+        return;
+      }
+
+      const parsed = mailAccountSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Ungültige Postfach-Daten.' });
+        return;
+      }
+
+      const d = parsed.data;
+
+      let targetOwnerId = req.user!.id;
+      if (admin && d.owner_id && d.owner_id !== req.user!.id) {
+        const targetUser = await db.get<{ id: number }>(
+          'SELECT id FROM users WHERE id = ? AND is_active = 1',
+          [d.owner_id]
+        );
+        if (!targetUser) {
+          res.status(400).json({ error: 'Der gewählte Zielbenutzer existiert nicht oder ist inaktiv.' });
+          return;
+        }
+        targetOwnerId = targetUser.id;
+      } else if (!admin && d.owner_id && d.owner_id !== req.user!.id) {
+        res.status(403).json({
+          error: 'Nur Administratoren dürfen E-Mail-Postfächer für andere Benutzer einrichten.',
+        });
+        return;
+      }
+
+      const managedByAdmin = admin
+        ? Boolean(
+            d.managed_by_admin ??
+              (targetOwnerId !== req.user!.id || (d.locked_fields && d.locked_fields.length > 0))
+          )
+        : false;
+      const lockedFields = sanitizeLockedFieldsInput(d.locked_fields, managedByAdmin);
+      const isPartialPreconfig =
+        managedByAdmin && !isMailAccountFullyLocked(lockedFields, managedByAdmin);
+
+      // Require complete connection details unless admin is creating a partial pre-configuration with those fields unlocked
+      if (
+        (!isPartialPreconfig || isMailFieldLocked(lockedFields, managedByAdmin, 'imap_host')) &&
+        d.imap_host.length < 3
+      ) {
+        res.status(400).json({ error: 'Bitte einen IMAP-Server angeben.' });
+        return;
+      }
+      if (
+        (!isPartialPreconfig || isMailFieldLocked(lockedFields, managedByAdmin, 'imap_username')) &&
+        d.imap_username.length < 1
+      ) {
+        res.status(400).json({ error: 'Bitte einen IMAP-Benutzernamen angeben.' });
+        return;
+      }
+      if (
+        d.post_action === 'move_folder' &&
+        (!isPartialPreconfig || isMailFieldLocked(lockedFields, managedByAdmin, 'move_to_folder')) &&
+        !d.move_to_folder.trim()
+      ) {
+        res.status(400).json({ error: 'Bitte einen Zielordner für die Aktion „Verschieben“ angeben.' });
+        return;
+      }
+
+      const safeHost = d.imap_host.trim() ? await assertSafeImapHost(d.imap_host) : '';
+
+      if (d.default_tag_id) {
+        const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
+        if (!visibleTax.tagIds.has(d.default_tag_id)) {
+          res.status(400).json({ error: 'Das gewählte Standard-Tag ist ungültig oder nicht verfügbar.' });
+          return;
+        }
+      }
+
+      const inserted = await db.run(
+        `INSERT INTO email_accounts (
+          owner_id, name, email_address, imap_host, imap_port, imap_security,
+          imap_username, folder, only_unread, sender_filter, subject_filter,
+          attachment_only, save_matching_email_as_pdf, email_pdf_keywords,
+          post_action, move_to_folder, auto_poll_minutes,
+          run_ai_pipeline, default_tag_id, enabled,
+          managed_by_admin, locked_fields_json, created_by_admin_id, last_poll_message
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
+        [
+          targetOwnerId,
+          d.name,
+          d.email_address || (isPartialPreconfig ? '' : d.imap_username),
+          safeHost,
+          d.imap_port,
+          d.imap_security,
+          d.imap_username,
+          d.folder,
+          d.only_unread ? 1 : 0,
+          d.sender_filter,
+          d.subject_filter,
+          d.attachment_only ? 1 : 0,
+          d.save_matching_email_as_pdf ? 1 : 0,
+          d.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS,
+          d.post_action as MailPostAction,
+          d.move_to_folder,
+          d.auto_poll_minutes,
+          d.run_ai_pipeline ? 1 : 0,
+          d.default_tag_id,
+          d.enabled ? 1 : 0,
+          managedByAdmin ? 1 : 0,
+          JSON.stringify(lockedFields),
+          managedByAdmin ? req.user!.id : null,
+        ]
+      );
+
+      const accountId = inserted.lastInsertRowid;
+      if (d.password && d.password.length > 0) {
+        await saveMailAccountPassword(db, accountId, d.password);
+      }
+
+      const createdRow = await db.get<EmailAccountRow>(
+        'SELECT * FROM email_accounts WHERE id = ?',
+        [accountId]
+      );
+      const [account] = createdRow ? await enrichMailAccounts([createdRow], req.user!) : [];
+      res.status(201).json({ account });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'E-Mail-Postfach konnte nicht gespeichert werden.',
+      });
+    }
+  });
+
+  // Admin-only bulk import of mailboxes (assign to users with full or partial pre-configuration)
   app.post(
-    '/api/v1/mail-accounts',
+    '/api/v1/mail-accounts/import',
     requireAuth,
-    requirePermission('documents.write'),
+    requirePermission('settings.manage'),
     async (req: AuthedRequest, res) => {
-      const parsed = mailAccountSchema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Ungültige Postfach-Daten.' });
-        return;
-      }
-
-      const d = parsed.data;
-      if (d.post_action === 'move_folder' && !d.move_to_folder.trim()) {
-        res.status(400).json({ error: 'Bitte einen Zielordner für die Aktion „Verschieben“ angeben.' });
-        return;
-      }
-
       try {
-        const safeHost = await assertSafeImapHost(d.imap_host);
+        const importItemSchema = z.object({
+          owner_id: z.coerce.number().int().positive().optional(),
+          owner_username: z.string().trim().max(120).optional(),
+          name: z.string().trim().min(1).max(120),
+          email_address: z.string().trim().max(255).optional().default(''),
+          imap_host: z.string().trim().max(253).optional().default(''),
+          imap_port: z.coerce.number().int().min(1).max(65535).optional(),
+          imap_security: z.enum(['tls', 'starttls', 'none']).optional(),
+          imap_username: z.string().trim().max(255).optional().default(''),
+          password: z.string().max(512).optional(),
+          folder: z.string().trim().max(255).optional(),
+          only_unread: z.boolean().optional(),
+          sender_filter: z.string().trim().max(1000).optional(),
+          subject_filter: z.string().trim().max(1000).optional(),
+          attachment_only: z.boolean().optional(),
+          save_matching_email_as_pdf: z.boolean().optional(),
+          email_pdf_keywords: z.string().trim().max(1000).optional(),
+          post_action: z.enum(['mark_read', 'none', 'move_folder', 'delete']).optional(),
+          move_to_folder: z.string().trim().max(255).optional(),
+          auto_poll_minutes: z.coerce.number().int().min(0).max(10080).optional(),
+          run_ai_pipeline: z.boolean().optional(),
+          enabled: z.boolean().optional(),
+          locked_fields: z.array(z.string().max(64)).max(30).optional(),
+        });
 
-        let targetOwnerId = req.user!.id;
-        if (
-          d.owner_id &&
-          d.owner_id !== req.user!.id &&
-          (hasPermission(req.user!, 'documents.assign') ||
-            hasPermission(req.user!, 'documents.manage_all'))
-        ) {
-          const targetUser = await db.get<{ id: number }>(
-            'SELECT id FROM users WHERE id = ? AND is_active = 1',
-            [d.owner_id]
-          );
-          if (!targetUser) {
-            res.status(400).json({ error: 'Der gewählte Zielbenutzer existiert nicht oder ist inaktiv.' });
-            return;
-          }
-          targetOwnerId = targetUser.id;
+        const batchSchema = z.object({
+          accounts: z.array(importItemSchema).min(1).max(100),
+          defaultOwnerId: z.coerce.number().int().positive().optional(),
+          lockMode: z.enum(['full', 'configured', 'custom']).optional().default('full'),
+          customLockedFields: z.array(z.string().max(64)).max(30).optional(),
+        });
+
+        const parsed = batchSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({
+            error: parsed.error.issues[0]?.message || 'Ungültige Import-Daten für E-Mail-Postfächer.',
+          });
+          return;
         }
 
-        if (d.default_tag_id) {
-          const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
-          if (!visibleTax.tagIds.has(d.default_tag_id)) {
-            res.status(400).json({ error: 'Das gewählte Standard-Tag ist ungültig oder nicht verfügbar.' });
-            return;
-          }
-        }
-
-        const inserted = await db.run(
-          `INSERT INTO email_accounts (
-            owner_id, name, email_address, imap_host, imap_port, imap_security,
-            imap_username, folder, only_unread, sender_filter, subject_filter,
-            attachment_only, save_matching_email_as_pdf, email_pdf_keywords,
-            post_action, move_to_folder, auto_poll_minutes,
-            run_ai_pipeline, default_tag_id, enabled, last_poll_message
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
-          [
-            targetOwnerId,
-            d.name,
-            d.email_address || d.imap_username,
-            safeHost,
-            d.imap_port,
-            d.imap_security,
-            d.imap_username,
-            d.folder,
-            d.only_unread ? 1 : 0,
-            d.sender_filter,
-            d.subject_filter,
-            d.attachment_only ? 1 : 0,
-            d.save_matching_email_as_pdf ? 1 : 0,
-            d.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS,
-            d.post_action as MailPostAction,
-            d.move_to_folder,
-            d.auto_poll_minutes,
-            d.run_ai_pipeline ? 1 : 0,
-            d.default_tag_id,
-            d.enabled ? 1 : 0,
-          ]
+        const activeUsers = await db.query<{ id: number; username: string }>(
+          'SELECT id, username FROM users WHERE is_active = 1'
         );
+        const userById = new Map(activeUsers.map((u) => [u.id, u]));
+        const userByName = new Map(activeUsers.map((u) => [u.username.toLowerCase(), u]));
 
-        const accountId = inserted.lastInsertRowid;
-        if (d.password && d.password.length > 0) {
-          await saveMailAccountPassword(db, accountId, d.password);
+        const createdIds: number[] = [];
+        const errors: string[] = [];
+
+        for (let i = 0; i < parsed.data.accounts.length; i += 1) {
+          const item = parsed.data.accounts[i];
+          const rowLabel = `Eintrag #${i + 1} (${item.name})`;
+          try {
+            let owner = item.owner_id ? userById.get(item.owner_id) : undefined;
+            if (!owner && item.owner_username) {
+              owner = userByName.get(item.owner_username.toLowerCase());
+            }
+            if (!owner && parsed.data.defaultOwnerId) {
+              owner = userById.get(parsed.data.defaultOwnerId);
+            }
+            if (!owner) {
+              errors.push(`${rowLabel}: Kein gültiger aktiver Benutzer gefunden.`);
+              continue;
+            }
+
+            let lockedFields: string[];
+            if (item.locked_fields && item.locked_fields.length > 0) {
+              lockedFields = sanitizeLockedFieldsInput(item.locked_fields, true);
+            } else if (parsed.data.lockMode === 'full') {
+              lockedFields = ['*'];
+            } else if (parsed.data.lockMode === 'custom') {
+              lockedFields = sanitizeLockedFieldsInput(parsed.data.customLockedFields || [], true);
+            } else {
+              // 'configured': lock only fields explicitly provided in this import row
+              const autoLocked: LockableMailField[] = ['name'];
+              if (item.email_address) autoLocked.push('email_address');
+              if (item.imap_host) autoLocked.push('imap_host');
+              if (item.imap_port !== undefined) autoLocked.push('imap_port');
+              if (item.imap_security !== undefined) autoLocked.push('imap_security');
+              if (item.imap_username) autoLocked.push('imap_username');
+              if (item.password) autoLocked.push('password');
+              if (item.folder) autoLocked.push('folder');
+              if (item.only_unread !== undefined) autoLocked.push('only_unread');
+              if (item.sender_filter) autoLocked.push('sender_filter');
+              if (item.subject_filter) autoLocked.push('subject_filter');
+              if (item.attachment_only !== undefined) autoLocked.push('attachment_only');
+              if (item.save_matching_email_as_pdf !== undefined) {
+                autoLocked.push('save_matching_email_as_pdf');
+              }
+              if (item.email_pdf_keywords) autoLocked.push('email_pdf_keywords');
+              if (item.post_action !== undefined) autoLocked.push('post_action');
+              if (item.move_to_folder) autoLocked.push('move_to_folder');
+              if (item.auto_poll_minutes !== undefined) autoLocked.push('auto_poll_minutes');
+              if (item.run_ai_pipeline !== undefined) autoLocked.push('run_ai_pipeline');
+              if (item.enabled !== undefined) autoLocked.push('enabled');
+              lockedFields = autoLocked;
+            }
+
+            const fullyLocked = isMailAccountFullyLocked(lockedFields, true);
+            const hostRaw = item.imap_host.trim();
+            if (fullyLocked && hostRaw.length < 3) {
+              errors.push(`${rowLabel}: Vollständig gesperrtes Postfach benötigt einen IMAP-Server.`);
+              continue;
+            }
+            if (fullyLocked && !item.imap_username.trim()) {
+              errors.push(`${rowLabel}: Vollständig gesperrtes Postfach benötigt einen IMAP-Benutzernamen.`);
+              continue;
+            }
+
+            const safeHost = hostRaw ? await assertSafeImapHost(hostRaw) : '';
+            const postAction: MailPostAction = item.post_action ?? 'mark_read';
+            const moveToFolder = item.move_to_folder ?? '';
+            if (postAction === 'move_folder' && fullyLocked && !moveToFolder.trim()) {
+              errors.push(`${rowLabel}: Aktion „Verschieben“ benötigt einen Zielordner.`);
+              continue;
+            }
+
+            const inserted = await db.run(
+              `INSERT INTO email_accounts (
+                owner_id, name, email_address, imap_host, imap_port, imap_security,
+                imap_username, folder, only_unread, sender_filter, subject_filter,
+                attachment_only, save_matching_email_as_pdf, email_pdf_keywords,
+                post_action, move_to_folder, auto_poll_minutes,
+                run_ai_pipeline, default_tag_id, enabled,
+                managed_by_admin, locked_fields_json, created_by_admin_id, last_poll_message
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, '')`,
+              [
+                owner.id,
+                item.name,
+                item.email_address || (fullyLocked ? item.imap_username : ''),
+                safeHost,
+                item.imap_port ?? 993,
+                item.imap_security ?? 'tls',
+                item.imap_username,
+                item.folder?.trim() || 'INBOX',
+                item.only_unread === false ? 0 : 1,
+                item.sender_filter ?? '',
+                item.subject_filter ?? '',
+                item.attachment_only === false ? 0 : 1,
+                item.save_matching_email_as_pdf === false ? 0 : 1,
+                item.email_pdf_keywords?.trim() || DEFAULT_EMAIL_PDF_KEYWORDS,
+                postAction,
+                moveToFolder,
+                item.auto_poll_minutes ?? 15,
+                item.run_ai_pipeline === false ? 0 : 1,
+                item.enabled === false ? 0 : 1,
+                JSON.stringify(lockedFields),
+                req.user!.id,
+              ]
+            );
+
+            const accountId = inserted.lastInsertRowid;
+            if (item.password && item.password.length > 0) {
+              await saveMailAccountPassword(db, accountId, item.password);
+            }
+            createdIds.push(accountId);
+          } catch (rowErr) {
+            errors.push(
+              `${rowLabel}: ${rowErr instanceof Error ? rowErr.message : 'Import fehlgeschlagen.'}`
+            );
+          }
         }
 
-        const createdRow = await db.get<EmailAccountRow>(
-          'SELECT * FROM email_accounts WHERE id = ?',
-          [accountId]
-        );
-        const [account] = createdRow ? await enrichMailAccounts([createdRow]) : [];
-        res.status(201).json({ account });
+        const createdRows: EmailAccountRow[] = [];
+        for (const cid of createdIds) {
+          const r = await db.get<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = ?', [cid]);
+          if (r) createdRows.push(r);
+        }
+        const accounts = await enrichMailAccounts(createdRows, req.user!);
+        res.status(201).json({
+          ok: true,
+          importedCount: accounts.length,
+          errors,
+          accounts,
+        });
       } catch (err) {
-        res.status(400).json({
-          error: err instanceof Error ? err.message : 'E-Mail-Postfach konnte nicht gespeichert werden.',
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Import der E-Mail-Postfächer ist fehlgeschlagen.',
         });
       }
     }
   );
 
-  app.put(
-    '/api/v1/mail-accounts/:id',
-    requireAuth,
-    requirePermission('documents.write'),
-    async (req: AuthedRequest, res) => {
+  app.put('/api/v1/mail-accounts/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
       const id = Number(req.params.id);
       if (!Number.isInteger(id)) {
         res.status(400).json({ error: 'Ungültige Postfach-ID.' });
@@ -8012,97 +8422,178 @@ async function startServer(): Promise<void> {
       }
 
       const d = parsed.data;
-      if (d.post_action === 'move_folder' && !d.move_to_folder.trim()) {
+      const admin = isMailAdmin(req.user!);
+      const existingManagedByAdmin = Boolean(existing.managed_by_admin);
+      const existingLockedFields = parseLockedMailFields(
+        existing.locked_fields_json,
+        existingManagedByAdmin
+      );
+      const existingFullyLocked = isMailAccountFullyLocked(
+        existingLockedFields,
+        existingManagedByAdmin
+      );
+
+      if (!admin) {
+        if (existingManagedByAdmin) {
+          if (existingFullyLocked) {
+            res.status(403).json({
+              error:
+                'Dieses E-Mail-Postfach wurde vom Administrator eingerichtet und kann vom Benutzer nicht geändert werden.',
+            });
+            return;
+          }
+          // Partial pre-configuration: editable independent of mail.configure group permission,
+          // ONLY unlocked fields may be modified!
+          const modifiedLockedLabel = findModifiedLockedMailField(
+            existing,
+            d,
+            existingLockedFields,
+            existingManagedByAdmin
+          );
+          if (modifiedLockedLabel) {
+            res.status(403).json({
+              error: `Das Feld „${modifiedLockedLabel}“ wurde vom Administrator vorkonfiguriert und ist gesperrt.`,
+            });
+            return;
+          }
+        } else if (!canSelfConfigureMail(req.user!)) {
+          res.status(403).json({
+            error:
+              'Ihre Benutzergruppe besitzt keine Berechtigung, den E-Mail-Abruf selbst zu bearbeiten.',
+          });
+          return;
+        }
+      }
+
+      let targetOwnerId = existing.owner_id;
+      if (admin && d.owner_id && d.owner_id !== existing.owner_id) {
+        const targetUser = await db.get<{ id: number }>(
+          'SELECT id FROM users WHERE id = ? AND is_active = 1',
+          [d.owner_id]
+        );
+        if (!targetUser) {
+          res.status(400).json({ error: 'Der gewählte Zielbenutzer existiert nicht oder ist inaktiv.' });
+          return;
+        }
+        targetOwnerId = targetUser.id;
+      }
+
+      const nextManagedByAdmin = admin
+        ? d.managed_by_admin !== undefined
+          ? d.managed_by_admin
+          : existingManagedByAdmin || targetOwnerId !== req.user!.id
+        : existingManagedByAdmin;
+      const nextLockedFields = admin
+        ? d.locked_fields !== undefined
+          ? sanitizeLockedFieldsInput(d.locked_fields, nextManagedByAdmin)
+          : nextManagedByAdmin
+            ? existingLockedFields.length > 0
+              ? existingLockedFields
+              : ['*']
+            : []
+        : existingLockedFields;
+      const nextCreatedByAdminId = admin
+        ? nextManagedByAdmin
+          ? existing.created_by_admin_id ?? req.user!.id
+          : null
+        : existing.created_by_admin_id ?? null;
+
+      const isPartialPreconfig =
+        nextManagedByAdmin && !isMailAccountFullyLocked(nextLockedFields, nextManagedByAdmin);
+
+      // Non-admins finishing a partial pre-config (or editing self-config) should provide valid host/user once unlocked
+      if (
+        (!admin || !isPartialPreconfig || isMailFieldLocked(nextLockedFields, nextManagedByAdmin, 'imap_host')) &&
+        d.imap_host.length < 3
+      ) {
+        res.status(400).json({ error: 'Bitte einen IMAP-Server angeben.' });
+        return;
+      }
+      if (
+        (!admin || !isPartialPreconfig || isMailFieldLocked(nextLockedFields, nextManagedByAdmin, 'imap_username')) &&
+        d.imap_username.length < 1
+      ) {
+        res.status(400).json({ error: 'Bitte einen IMAP-Benutzernamen angeben.' });
+        return;
+      }
+      if (
+        d.post_action === 'move_folder' &&
+        (!admin || !isPartialPreconfig || isMailFieldLocked(nextLockedFields, nextManagedByAdmin, 'move_to_folder')) &&
+        !d.move_to_folder.trim()
+      ) {
         res.status(400).json({ error: 'Bitte einen Zielordner für die Aktion „Verschieben“ angeben.' });
         return;
       }
 
-      try {
-        const safeHost = await assertSafeImapHost(d.imap_host);
+      const safeHost = d.imap_host.trim() ? await assertSafeImapHost(d.imap_host) : '';
 
-        let targetOwnerId = existing.owner_id;
-        if (
-          d.owner_id &&
-          d.owner_id !== existing.owner_id &&
-          (hasPermission(req.user!, 'documents.assign') ||
-            hasPermission(req.user!, 'documents.manage_all'))
-        ) {
-          const targetUser = await db.get<{ id: number }>(
-            'SELECT id FROM users WHERE id = ? AND is_active = 1',
-            [d.owner_id]
-          );
-          if (!targetUser) {
-            res.status(400).json({ error: 'Der gewählte Zielbenutzer existiert nicht oder ist inaktiv.' });
-            return;
-          }
-          targetOwnerId = targetUser.id;
+      if (d.default_tag_id && d.default_tag_id !== existing.default_tag_id) {
+        const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
+        if (!visibleTax.tagIds.has(d.default_tag_id)) {
+          res.status(400).json({ error: 'Das gewählte Standard-Tag ist ungültig oder nicht verfügbar.' });
+          return;
         }
-
-        if (d.default_tag_id && d.default_tag_id !== existing.default_tag_id) {
-          const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
-          if (!visibleTax.tagIds.has(d.default_tag_id)) {
-            res.status(400).json({ error: 'Das gewählte Standard-Tag ist ungültig oder nicht verfügbar.' });
-            return;
-          }
-        }
-
-        await db.run(
-          `UPDATE email_accounts
-           SET owner_id = ?, name = ?, email_address = ?, imap_host = ?, imap_port = ?,
-               imap_security = ?, imap_username = ?, folder = ?, only_unread = ?,
-               sender_filter = ?, subject_filter = ?, attachment_only = ?,
-               save_matching_email_as_pdf = ?, email_pdf_keywords = ?,
-               post_action = ?, move_to_folder = ?, auto_poll_minutes = ?,
-               run_ai_pipeline = ?, default_tag_id = ?, enabled = ?
-           WHERE id = ?`,
-          [
-            targetOwnerId,
-            d.name,
-            d.email_address || d.imap_username,
-            safeHost,
-            d.imap_port,
-            d.imap_security,
-            d.imap_username,
-            d.folder,
-            d.only_unread ? 1 : 0,
-            d.sender_filter,
-            d.subject_filter,
-            d.attachment_only ? 1 : 0,
-            d.save_matching_email_as_pdf ? 1 : 0,
-            d.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS,
-            d.post_action as MailPostAction,
-            d.move_to_folder,
-            d.auto_poll_minutes,
-            d.run_ai_pipeline ? 1 : 0,
-            d.default_tag_id,
-            d.enabled ? 1 : 0,
-            id,
-          ]
-        );
-
-        if (d.password && d.password.length > 0) {
-          await saveMailAccountPassword(db, id, d.password);
-        }
-
-        const updatedRow = await db.get<EmailAccountRow>(
-          'SELECT * FROM email_accounts WHERE id = ?',
-          [id]
-        );
-        const [account] = updatedRow ? await enrichMailAccounts([updatedRow]) : [];
-        res.json({ account });
-      } catch (err) {
-        res.status(400).json({
-          error: err instanceof Error ? err.message : 'E-Mail-Postfach konnte nicht aktualisiert werden.',
-        });
       }
-    }
-  );
 
-  app.delete(
-    '/api/v1/mail-accounts/:id',
-    requireAuth,
-    requirePermission('documents.write'),
-    async (req: AuthedRequest, res) => {
+      await db.run(
+        `UPDATE email_accounts
+         SET owner_id = ?, name = ?, email_address = ?, imap_host = ?, imap_port = ?,
+             imap_security = ?, imap_username = ?, folder = ?, only_unread = ?,
+             sender_filter = ?, subject_filter = ?, attachment_only = ?,
+             save_matching_email_as_pdf = ?, email_pdf_keywords = ?,
+             post_action = ?, move_to_folder = ?, auto_poll_minutes = ?,
+             run_ai_pipeline = ?, default_tag_id = ?, enabled = ?,
+             managed_by_admin = ?, locked_fields_json = ?, created_by_admin_id = ?
+         WHERE id = ?`,
+        [
+          targetOwnerId,
+          d.name,
+          isMailFieldLocked(nextLockedFields, nextManagedByAdmin, 'email_address')
+            ? d.email_address
+            : d.email_address || (admin && isPartialPreconfig ? '' : d.imap_username),
+          safeHost,
+          d.imap_port,
+          d.imap_security,
+          d.imap_username,
+          d.folder,
+          d.only_unread ? 1 : 0,
+          d.sender_filter,
+          d.subject_filter,
+          d.attachment_only ? 1 : 0,
+          d.save_matching_email_as_pdf ? 1 : 0,
+          d.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS,
+          d.post_action as MailPostAction,
+          d.move_to_folder,
+          d.auto_poll_minutes,
+          d.run_ai_pipeline ? 1 : 0,
+          d.default_tag_id,
+          d.enabled ? 1 : 0,
+          nextManagedByAdmin ? 1 : 0,
+          JSON.stringify(nextLockedFields),
+          nextCreatedByAdminId,
+          id,
+        ]
+      );
+
+      if (d.password && d.password.length > 0) {
+        await saveMailAccountPassword(db, id, d.password);
+      }
+
+      const updatedRow = await db.get<EmailAccountRow>(
+        'SELECT * FROM email_accounts WHERE id = ?',
+        [id]
+      );
+      const [account] = updatedRow ? await enrichMailAccounts([updatedRow], req.user!) : [];
+      res.json({ account });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'E-Mail-Postfach konnte nicht aktualisiert werden.',
+      });
+    }
+  });
+
+  app.delete('/api/v1/mail-accounts/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
       const id = Number(req.params.id);
       if (!Number.isInteger(id)) {
         res.status(400).json({ error: 'Ungültige Postfach-ID.' });
@@ -8115,19 +8606,38 @@ async function startServer(): Promise<void> {
       if (!existing || !canAccessMailAccount(req.user!, existing.owner_id)) {
         res.status(404).json({ error: 'E-Mail-Postfach nicht gefunden.' });
         return;
+      }
+
+      const admin = isMailAdmin(req.user!);
+      if (!admin) {
+        if (existing.managed_by_admin) {
+          res.status(403).json({
+            error:
+              'Vom Administrator eingerichtete oder vorkonfigurierte Postfächer können nicht gelöscht werden.',
+          });
+          return;
+        }
+        if (!canSelfConfigureMail(req.user!)) {
+          res.status(403).json({
+            error:
+              'Ihre Benutzergruppe besitzt keine Berechtigung, E-Mail-Postfächer zu löschen.',
+          });
+          return;
+        }
       }
 
       clearRuntimeMailPassword(id);
       await db.run('DELETE FROM email_accounts WHERE id = ?', [id]);
       res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'E-Mail-Postfach konnte nicht gelöscht werden.',
+      });
     }
-  );
+  });
 
-  app.post(
-    '/api/v1/mail-accounts/:id/poll',
-    requireAuth,
-    requirePermission('documents.write'),
-    async (req: AuthedRequest, res) => {
+  app.post('/api/v1/mail-accounts/:id/poll', requireAuth, async (req: AuthedRequest, res) => {
+    try {
       const id = Number(req.params.id);
       if (!Number.isInteger(id)) {
         res.status(400).json({ error: 'Ungültige Postfach-ID.' });
@@ -8146,6 +8656,18 @@ async function startServer(): Promise<void> {
         typeof req.body?.password === 'string' && req.body.password.length > 0
           ? req.body.password
           : undefined;
+      if (overridePassword && !isMailAdmin(req.user!)) {
+        const managedByAdmin = Boolean(existing.managed_by_admin);
+        const lockedFields = parseLockedMailFields(existing.locked_fields_json, managedByAdmin);
+        if (isMailFieldLocked(lockedFields, managedByAdmin, 'password')) {
+          res.status(403).json({
+            error:
+              'Das Passwort dieses Postfachs wird vom Administrator verwaltet und kann nicht geändert werden.',
+          });
+          return;
+        }
+      }
+
       let pollAccountRow = existing;
       if (overridePassword) {
         await saveMailAccountPassword(db, id, overridePassword);
@@ -8154,27 +8676,22 @@ async function startServer(): Promise<void> {
           existing;
       }
 
-      try {
-        const result = await pollEmailAccount(db, pollAccountRow, { overridePassword });
-        const refreshed = await db.get<EmailAccountRow>(
-          'SELECT * FROM email_accounts WHERE id = ?',
-          [id]
-        );
-        const [account] = refreshed ? await enrichMailAccounts([refreshed]) : [];
-        res.json({ result, account });
-      } catch (err) {
-        res.status(400).json({
-          error: err instanceof Error ? err.message : 'E-Mail-Abruf fehlgeschlagen.',
-        });
-      }
+      const result = await pollEmailAccount(db, pollAccountRow, { overridePassword });
+      const refreshed = await db.get<EmailAccountRow>(
+        'SELECT * FROM email_accounts WHERE id = ?',
+        [id]
+      );
+      const [account] = refreshed ? await enrichMailAccounts([refreshed], req.user!) : [];
+      res.json({ result, account });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'E-Mail-Abruf fehlgeschlagen.',
+      });
     }
-  );
+  });
 
-  app.post(
-    '/api/v1/mail-accounts/poll-all',
-    requireAuth,
-    requirePermission('documents.write'),
-    async (req: AuthedRequest, res) => {
+  app.post('/api/v1/mail-accounts/poll-all', requireAuth, async (req: AuthedRequest, res) => {
+    try {
       const accounts = await db.query<EmailAccountRow>(
         'SELECT * FROM email_accounts WHERE owner_id = ? AND enabled = 1 ORDER BY id ASC',
         [req.user!.id]
@@ -8188,6 +8705,9 @@ async function startServer(): Promise<void> {
       }> = [];
 
       for (const acc of accounts) {
+        if (!acc.imap_host?.trim() || !acc.imap_username?.trim()) {
+          continue;
+        }
         try {
           const r = await pollEmailAccount(db, acc);
           results.push({
@@ -8209,8 +8729,12 @@ async function startServer(): Promise<void> {
       }
 
       res.json({ results });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gesamtabruf fehlgeschlagen.',
+      });
     }
-  );
+  });
 
   // =========================================================================
   // Frontend Serving (Vite Dev Middleware or Static Production Build)
