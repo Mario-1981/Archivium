@@ -5,10 +5,18 @@ import {
   GlobalWorkerOptions,
   getDocument,
   type PDFDocumentProxy,
-} from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+} from 'pdfjs-dist/legacy/build/pdf.mjs';
+import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 
-GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+if (typeof window !== 'undefined') {
+  try {
+    GlobalWorkerOptions.workerSrc = new URL(pdfWorkerUrl, window.location.href).href;
+  } catch {
+    GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+  }
+} else {
+  GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+}
 
 interface PdfCanvasPreviewProps {
   data: Uint8Array;
@@ -42,9 +50,9 @@ function PdfPageCanvas({
   useEffect(() => {
     let cancelled = false;
     let activeRenderTask: { cancel: () => void; promise: Promise<void> } | null = null;
+    const canvas = canvasRef.current;
 
     async function renderPage() {
-      const canvas = canvasRef.current;
       if (!canvas) return;
 
       setRendering(true);
@@ -56,16 +64,25 @@ function PdfPageCanvas({
 
         const effectiveRotation = ((page.rotate || 0) + rotation) % 360;
         const baseViewport = page.getViewport({ scale: 1, rotation: effectiveRotation });
-        const availableWidth = Math.max(260, containerWidth - 32);
+        const availableWidth = Math.max(240, containerWidth - 24);
         const fitScale = Math.min(2.0, availableWidth / Math.max(1, baseViewport.width));
         const effectiveScale = Math.max(0.25, fitScale * (zoom / 100));
         const viewport = page.getViewport({ scale: effectiveScale, rotation: effectiveRotation });
 
-        const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-        canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
-        canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
-        canvas.style.width = `${Math.max(1, Math.floor(viewport.width))}px`;
-        canvas.style.height = `${Math.max(1, Math.floor(viewport.height))}px`;
+        // Stay well within iOS Safari / WebKit per-canvas & total GPU memory limits
+        const isCompactViewport = typeof window !== 'undefined' && window.innerWidth < 768;
+        const maxPixels = isCompactViewport ? 4_200_000 : 12_000_000;
+        let dpr = Math.min(window.devicePixelRatio || 1, isCompactViewport ? 2 : 2.25);
+        const cssW = Math.max(1, Math.floor(viewport.width));
+        const cssH = Math.max(1, Math.floor(viewport.height));
+        if (cssW * cssH * dpr * dpr > maxPixels) {
+          dpr = Math.max(1, Math.sqrt(maxPixels / Math.max(1, cssW * cssH)));
+        }
+
+        canvas.width = Math.max(1, Math.floor(cssW * dpr));
+        canvas.height = Math.max(1, Math.floor(cssH * dpr));
+        canvas.style.width = `${cssW}px`;
+        canvas.style.height = `${cssH}px`;
 
         const renderTask = page.render({
           canvas,
@@ -81,7 +98,10 @@ function PdfPageCanvas({
         }
       } catch (err: unknown) {
         if (cancelled) return;
-        const name = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : '';
+        const name =
+          err && typeof err === 'object' && 'name' in err
+            ? String((err as { name?: unknown }).name)
+            : '';
         if (name === 'RenderingCancelledException') return;
         setPageError(
           err instanceof Error ? err.message : `Seite ${pageNumber} konnte nicht gerendert werden.`
@@ -100,6 +120,11 @@ function PdfPageCanvas({
         } catch {
           // ignore cancellation errors
         }
+      }
+      if (canvas) {
+        // Release WebKit / iOS Safari canvas backing memory on unmount/re-render
+        canvas.width = 0;
+        canvas.height = 0;
       }
     };
   }, [pdfDoc, pageNumber, containerWidth, zoom, rotation]);
@@ -144,9 +169,11 @@ export function PdfCanvasPreview({
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [loadingDoc, setLoadingDoc] = useState<boolean>(true);
   const [vectorFontMode, setVectorFontMode] = useState<boolean>(false);
-  const [docError, setDocError] = useState<{ type: 'password' | 'generic'; message: string } | null>(
-    null
-  );
+  const [docError, setDocError] = useState<{
+    type: 'password' | 'generic';
+    message: string;
+    detail?: string;
+  } | null>(null);
 
   useEffect(() => {
     const el = scrollContainerRef.current;
@@ -169,28 +196,55 @@ export function PdfCanvasPreview({
 
   useEffect(() => {
     let cancelled = false;
+    let activeTask: ReturnType<typeof getDocument> | null = null;
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    const loadingTask = getDocument({
-      data: data.slice(),
-      cMapUrl: `${origin}/pdfjs/cmaps/`,
-      cMapPacked: true,
-      standardFontDataUrl: `${origin}/pdfjs/standard_fonts/`,
-      wasmUrl: `${origin}/pdfjs/wasm/`,
-      iccUrl: `${origin}/pdfjs/iccs/`,
-      useSystemFonts: !vectorFontMode,
-      disableFontFace: vectorFontMode,
-      useWasm: true,
-    });
 
-    setLoadingDoc(true);
-    setDocError(null);
-    setPdfDoc(null);
-    setNumPages(0);
-    setCurrentPage(1);
-    pageRefs.current = [];
+    async function openPdfDocument() {
+      setLoadingDoc(true);
+      setDocError(null);
+      setPdfDoc(null);
+      setNumPages(0);
+      setCurrentPage(1);
+      pageRefs.current = [];
 
-    loadingTask.promise
-      .then((docProxy) => {
+      const loadWithOptions = async (compatMode: boolean): Promise<PDFDocumentProxy> => {
+        const task = getDocument({
+          data: data.slice(),
+          cMapUrl: `${origin}/pdfjs/cmaps/`,
+          cMapPacked: true,
+          standardFontDataUrl: `${origin}/pdfjs/standard_fonts/`,
+          wasmUrl: compatMode ? undefined : `${origin}/pdfjs/wasm/`,
+          iccUrl: compatMode ? undefined : `${origin}/pdfjs/iccs/`,
+          useSystemFonts: compatMode ? true : !vectorFontMode,
+          disableFontFace: compatMode ? true : vectorFontMode,
+          useWasm: !compatMode,
+        });
+        activeTask = task;
+        return task.promise;
+      };
+
+      try {
+        let docProxy: PDFDocumentProxy;
+        try {
+          docProxy = await loadWithOptions(false);
+        } catch (primaryErr: unknown) {
+          if (cancelled) return;
+          const primaryName =
+            primaryErr && typeof primaryErr === 'object' && 'name' in primaryErr
+              ? String((primaryErr as { name?: unknown }).name)
+              : '';
+          const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr || '');
+          if (primaryName === 'PasswordException' || /password|encrypted/i.test(primaryMsg)) {
+            throw primaryErr;
+          }
+          // Retry in compatibility mode (e.g. iOS Lockdown Mode / restricted WASM)
+          console.warn('[PdfCanvasPreview] Primary load failed, retrying in compatibility mode:', primaryErr);
+          if (activeTask) {
+            void activeTask.destroy().catch(() => {});
+          }
+          docProxy = await loadWithOptions(true);
+        }
+
         if (cancelled) {
           void docProxy.cleanup().catch(() => {});
           return;
@@ -198,8 +252,7 @@ export function PdfCanvasPreview({
         setPdfDoc(docProxy);
         setNumPages(docProxy.numPages);
         setLoadingDoc(false);
-      })
-      .catch((err: unknown) => {
+      } catch (err: unknown) {
         if (cancelled) return;
         const name =
           err && typeof err === 'object' && 'name' in err
@@ -213,18 +266,25 @@ export function PdfCanvasPreview({
               'Dieses PDF ist noch passwortgeschützt und kann erst nach dem Entsperren in der Vorschau angezeigt werden.',
           });
         } else {
+          console.error('[PdfCanvasPreview] PDF render error:', err);
           setDocError({
             type: 'generic',
             message:
               'Die PDF-Datei konnte in der integrierten Vorschau nicht gerendert werden. Sie können das Dokument direkt herunterladen.',
+            detail: msg ? msg.slice(0, 180) : undefined,
           });
         }
         setLoadingDoc(false);
-      });
+      }
+    }
+
+    void openPdfDocument();
 
     return () => {
       cancelled = true;
-      void loadingTask.destroy().catch(() => {});
+      if (activeTask) {
+        void activeTask.destroy().catch(() => {});
+      }
     };
   }, [data, vectorFontMode]);
 
@@ -322,6 +382,11 @@ export function PdfCanvasPreview({
                 <Lock className="w-7 h-7 text-amber-600 dark:text-amber-400 mx-auto" />
               )}
               <p className="text-sm text-slate-700 dark:text-slate-200">{docError.message}</p>
+              {docError.detail && (
+                <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 break-words">
+                  {docError.detail}
+                </p>
+              )}
               {onDownload && (
                 <button
                   type="button"

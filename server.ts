@@ -9792,11 +9792,17 @@ async function startServer(): Promise<void> {
           } else if (filePath.endsWith('.webmanifest')) {
             res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
             res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.endsWith('.mjs')) {
+            res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
           }
         },
       })
     );
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/assets/') || req.path.startsWith('/pdfjs/')) {
+        res.status(404).end();
+        return;
+      }
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
