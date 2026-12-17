@@ -123,6 +123,13 @@ function formatDirectionLabel(dir: CalendarSyncSource['sync_direction'], type: C
 const RECENT_AI_CLEARED_STORAGE_KEY = 'archivium_cleared_recent_ai_event_ids';
 const RECENT_AI_LEGACY_STORAGE_KEY = 'archivium_hidden_recent_ai_event_ids';
 const RECENT_AI_MAX_ITEMS = 10;
+const UPCOMING_WINDOW_DAYS = 7;
+
+function toLocalIsoDate(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+    d.getDate()
+  ).padStart(2, '0')}`;
+}
 
 function loadClearedRecentAiIds(): number[] {
   try {
@@ -148,6 +155,10 @@ export function CalendarView({
   onOpenCategoryManager,
 }: CalendarViewProps) {
   const today = new Date();
+  const todayIso = toLocalIsoDate(today);
+  const upcomingEndIso = toLocalIsoDate(
+    new Date(today.getFullYear(), today.getMonth(), today.getDate() + UPCOMING_WINDOW_DAYS)
+  );
   const [viewYear, setViewYear] = useState(today.getFullYear());
   const [viewMonth, setViewMonth] = useState(today.getMonth());
   const [showCreate, setShowCreate] = useState(false);
@@ -311,6 +322,18 @@ export function CalendarView({
         return true;
       }),
     [events, sourceFilter]
+  );
+
+  const upcomingEvents = useMemo(
+    () =>
+      activeEvents
+        .filter((e) => e.event_date >= todayIso && e.event_date <= upcomingEndIso)
+        .sort((a, b) => {
+          const cmp = a.event_date.localeCompare(b.event_date);
+          if (cmp !== 0) return cmp;
+          return (a.event_time || '').localeCompare(b.event_time || '');
+        }),
+    [activeEvents, todayIso, upcomingEndIso]
   );
 
   const recentAiEvents = useMemo(
@@ -904,8 +927,6 @@ export function CalendarView({
   const fullWebcalFeedUrl = fullHttpsFeedUrl
     ? fullHttpsFeedUrl.replace(/^https:\/\//i, 'webcals://').replace(/^http:\/\//i, 'webcal://')
     : null;
-
-  const todayIso = today.toISOString().slice(0, 10);
 
   return (
     <div className="space-y-6">
@@ -2126,12 +2147,17 @@ export function CalendarView({
           </div>
         </div>
 
-        {/* Upcoming Agenda List */}
+        {/* Upcoming Agenda List (Next 7 Days) */}
         <div className="xl:col-span-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
           <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Anstehende Fristen &amp; Termine ({activeEvents.length})
-            </h3>
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Anstehende Fristen &amp; Termine ({upcomingEvents.length})
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Nächste {UPCOMING_WINDOW_DAYS} Tage (ab heute)
+              </p>
+            </div>
             {canWrite && syncSources.length > 0 && (
               <button
                 type="button"
@@ -2147,13 +2173,13 @@ export function CalendarView({
               </button>
             )}
           </div>
-          {activeEvents.length === 0 ? (
-            <div className="p-8 text-center text-xs text-slate-500">
-              Keine anstehenden Termine im Kalender eingetragen.
+          {upcomingEvents.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+              Keine anstehenden Termine in den nächsten {UPCOMING_WINDOW_DAYS} Tagen.
             </div>
           ) : (
             <div className="divide-y divide-slate-200 dark:divide-slate-800">
-              {activeEvents.map((ev) => {
+              {upcomingEvents.map((ev) => {
                 const isExternal =
                   ev.sync_source_id !== null && ev.sync_source_id !== undefined;
                 const extColor = isExternal ? getSourceColorMeta(ev.sync_source_color) : null;
