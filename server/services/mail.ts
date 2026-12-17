@@ -188,6 +188,14 @@ export interface ImapFolderInfo {
   path: string;
   name: string;
   specialUse: string | null;
+  selectable?: boolean;
+}
+
+export interface ImapSelectedFolderStatus {
+  path: string;
+  exists: boolean;
+  totalMessages: number;
+  unseenMessages: number;
 }
 
 export interface ImapTestResult {
@@ -195,8 +203,33 @@ export interface ImapTestResult {
   latencyMs: number;
   folders: ImapFolderInfo[];
   selectedFolder: string;
+  selectedFolders: ImapSelectedFolderStatus[];
   totalMessages: number;
   unseenMessages: number;
+}
+
+export function parseImapFolders(raw: string | string[] | null | undefined): string[] {
+  const parts = Array.isArray(raw)
+    ? raw.flatMap((entry) => String(entry || '').split(/[,;\r\n]+/))
+    : String(raw || '').split(/[,;\r\n]+/);
+
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const normalized = trimmed.toUpperCase() === 'INBOX' ? 'INBOX' : trimmed;
+    const dedupKey = normalized === 'INBOX' ? 'INBOX' : normalized;
+    if (!seen.has(dedupKey)) {
+      seen.add(dedupKey);
+      result.push(normalized);
+    }
+  }
+  return result.length > 0 ? result : ['INBOX'];
+}
+
+export function serializeImapFolders(raw: string | string[] | null | undefined): string {
+  return parseImapFolders(raw).join(', ');
 }
 
 export interface MailPollResult {
@@ -506,28 +539,64 @@ export async function testImapConnectionAndListFolders(params: {
     await client.connect();
     const rawMailboxes = await client.list();
     const folders: ImapFolderInfo[] = rawMailboxes
-      .map((mb) => ({
-        path: mb.path,
-        name: mb.name,
-        specialUse: mb.specialUse || null,
-      }))
+      .map((mb) => {
+        const flags = mb.flags;
+        const isNoSelect = Boolean(
+          flags &&
+            (typeof flags.has === 'function'
+              ? flags.has('\\Noselect') || flags.has('\\NonExistent')
+              : Array.isArray(flags)
+                ? flags.includes('\\Noselect') || flags.includes('\\NonExistent')
+                : false)
+        );
+        return {
+          path: mb.path,
+          name: mb.name,
+          specialUse: mb.specialUse || null,
+          selectable: !isNoSelect,
+        };
+      })
       .sort((a, b) => {
         if (a.path.toUpperCase() === 'INBOX') return -1;
         if (b.path.toUpperCase() === 'INBOX') return 1;
         return a.path.localeCompare(b.path, 'de');
       });
 
-    const selectedFolder = (params.folder || 'INBOX').trim() || 'INBOX';
+    const requestedFolders = parseImapFolders(params.folder);
+    const selectedFolders: ImapSelectedFolderStatus[] = [];
     let totalMessages = 0;
     let unseenMessages = 0;
-    try {
-      const status = await client.status(selectedFolder, { messages: true, unseen: true });
-      if (status) {
-        totalMessages = Number(status.messages || 0);
-        unseenMessages = Number(status.unseen || 0);
+
+    for (const folderPath of requestedFolders) {
+      try {
+        const status = await client.status(folderPath, { messages: true, unseen: true });
+        if (status) {
+          const total = Number(status.messages || 0);
+          const unseen = Number(status.unseen || 0);
+          selectedFolders.push({
+            path: folderPath,
+            exists: true,
+            totalMessages: total,
+            unseenMessages: unseen,
+          });
+          totalMessages += total;
+          unseenMessages += unseen;
+        } else {
+          selectedFolders.push({
+            path: folderPath,
+            exists: false,
+            totalMessages: 0,
+            unseenMessages: 0,
+          });
+        }
+      } catch {
+        selectedFolders.push({
+          path: folderPath,
+          exists: false,
+          totalMessages: 0,
+          unseenMessages: 0,
+        });
       }
-    } catch {
-      // Folder may not exist yet; return list so user can pick one
     }
 
     await client.logout().catch(() => {});
@@ -535,7 +604,8 @@ export async function testImapConnectionAndListFolders(params: {
       ok: true,
       latencyMs: Date.now() - startMs,
       folders,
-      selectedFolder,
+      selectedFolder: requestedFolders.join(', '),
+      selectedFolders,
       totalMessages,
       unseenMessages,
     };
@@ -1549,148 +1619,80 @@ export async function pollEmailAccount(
 
   try {
     await client.connect();
-    const folderPath = (account.folder || 'INBOX').trim() || 'INBOX';
-    const lock = await client.getMailboxLock(folderPath);
+    const folderPaths = parseImapFolders(account.folder);
+    // Layer 1 (Zero-fetch): load all UIDs already remembered in Archivium's database once across all folders
+    const knownUidKeys = await loadKnownUidKeys(db, account.id);
+    const MAX_TOTAL_MESSAGES_PER_POLL = 150;
+    const folderErrors: string[] = [];
+    let foldersPolled = 0;
 
-    try {
-      const mailboxObj = client.mailbox && typeof client.mailbox === 'object' ? client.mailbox : null;
-      const uidValidity =
-        mailboxObj && 'uidValidity' in mailboxObj && mailboxObj.uidValidity != null
-          ? String(mailboxObj.uidValidity)
-          : '0';
+    for (const folderPath of folderPaths) {
+      if (scannedMessages >= MAX_TOTAL_MESSAGES_PER_POLL) break;
 
-      // Layer 1 (Zero-fetch): load all UIDs already remembered in Archivium's database
-      const knownUidKeys = await loadKnownUidKeys(db, account.id);
-
-      const searchCriteria = account.only_unread ? { seen: false } : { all: true };
-      const matchedUidsRaw = await client.search(searchCriteria, { uid: true });
-      const unseenUids = (Array.isArray(matchedUidsRaw) ? matchedUidsRaw : []).filter((uid) => {
-        const uidKey = `${folderPath}:${uidValidity}:${uid}`;
-        const legacyUidKey = `${folderPath}:${uid}`;
-        return !knownUidKeys.has(uidKey) && !knownUidKeys.has(legacyUidKey);
-      });
-
-      const candidateUids = unseenUids.slice(-MAX_MESSAGES_PER_POLL);
-
-      for (const uid of candidateUids) {
-        const uidKey = `${folderPath}:${uidValidity}:${uid}`;
-        const legacyUidKey = `${folderPath}:${uid}`;
-
-        // Layer 2 (Lightweight Envelope check): verify immutable RFC 5322 Message-ID / envelope
-        // fingerprint BEFORE downloading full email source & attachments.
-        // Protects against user marking unread, moving folders, or IMAP UID changes.
-        const envMsg = await client.fetchOne(
-          String(uid),
-          { uid: true, envelope: true },
-          { uid: true }
+      let lock: Awaited<ReturnType<typeof client.getMailboxLock>>;
+      try {
+        lock = await client.getMailboxLock(folderPath);
+      } catch (folderErr) {
+        folderErrors.push(
+          `Ordner „${folderPath}“ nicht erreichbar (${formatImapError(folderErr)})`
         );
-        if (!envMsg) {
-          continue;
-        }
+        continue;
+      }
 
-        const envFromAddr = envMsg.envelope?.from?.[0]?.address || '';
-        const envSubject = envMsg.envelope?.subject || '';
-        const envDate = envMsg.envelope?.date ?? null;
-        const envFingerprint = computeMessageFingerprint({
-          messageId: envMsg.envelope?.messageId,
-          from: envFromAddr,
-          subject: envSubject,
-          date: envDate,
+      foldersPolled += 1;
+      try {
+        const mailboxObj =
+          client.mailbox && typeof client.mailbox === 'object' ? client.mailbox : null;
+        const uidValidity =
+          mailboxObj && 'uidValidity' in mailboxObj && mailboxObj.uidValidity != null
+            ? String(mailboxObj.uidValidity)
+            : '0';
+
+        const searchCriteria = account.only_unread ? { seen: false } : { all: true };
+        const matchedUidsRaw = await client.search(searchCriteria, { uid: true });
+        const unseenUids = (Array.isArray(matchedUidsRaw) ? matchedUidsRaw : []).filter((uid) => {
+          const uidKey = `${folderPath}:${uidValidity}:${uid}`;
+          const legacyUidKey = `${folderPath}:${uid}`;
+          return !knownUidKeys.has(uidKey) && !knownUidKeys.has(legacyUidKey);
         });
 
-        const alreadyRemembered = await findProcessedEmailByFingerprint(
-          db,
-          account.id,
-          envFingerprint.fingerprint
-        );
-        if (alreadyRemembered) {
-          // Bind new UID to existing Archivium ledger entry so next poll skips at Layer 1 with zero fetch
-          await recordProcessedEmail(db, {
-            accountId: account.id,
-            ownerId: account.owner_id,
-            fingerprint: envFingerprint.fingerprint,
-            messageIdHeader: envFingerprint.messageIdHeader,
-            uidKey,
-            legacyUidKey,
-            status: 'skipped',
+        const remainingTotalBudget = Math.max(0, MAX_TOTAL_MESSAGES_PER_POLL - scannedMessages);
+        const perFolderLimit = Math.min(MAX_MESSAGES_PER_POLL, remainingTotalBudget);
+        const candidateUids = unseenUids.slice(-perFolderLimit);
+
+        for (const uid of candidateUids) {
+          const uidKey = `${folderPath}:${uidValidity}:${uid}`;
+          const legacyUidKey = `${folderPath}:${uid}`;
+
+          // Layer 2 (Lightweight Envelope check): verify immutable RFC 5322 Message-ID / envelope
+          // fingerprint BEFORE downloading full email source & attachments.
+          // Protects against user marking unread, moving folders, or IMAP UID changes.
+          const envMsg = await client.fetchOne(
+            String(uid),
+            { uid: true, envelope: true },
+            { uid: true }
+          );
+          if (!envMsg) {
+            continue;
+          }
+
+          const envFromAddr = envMsg.envelope?.from?.[0]?.address || '';
+          const envSubject = envMsg.envelope?.subject || '';
+          const envDate = envMsg.envelope?.date ?? null;
+          const envFingerprint = computeMessageFingerprint({
+            messageId: envMsg.envelope?.messageId,
+            from: envFromAddr,
+            subject: envSubject,
+            date: envDate,
           });
-          knownUidKeys.add(uidKey);
-          knownUidKeys.add(legacyUidKey);
-          continue;
-        }
 
-        // Layer 3: Truly unseen email — download full source once and permanently record in Archivium
-        scannedMessages += 1;
-        const msg = await client.fetchOne(
-          String(uid),
-          { uid: true, source: true },
-          { uid: true }
-        );
-        if (!msg || !msg.source) {
-          skippedMessages += 1;
-          continue;
-        }
-
-        let parsed: ParsedMail;
-        try {
-          parsed = await simpleParser(msg.source);
-        } catch (parseErr) {
-          skippedMessages += 1;
-          await recordProcessedEmail(db, {
-            accountId: account.id,
-            ownerId: account.owner_id,
-            fingerprint: envFingerprint.fingerprint,
-            messageIdHeader: envFingerprint.messageIdHeader,
-            uidKey,
-            legacyUidKey,
-            status: 'parse_error',
-          });
-          await insertImportLogSafe(db, {
-            accountId: account.id,
-            ownerId: account.owner_id,
-            uidKey,
-            subject: envSubject || 'Unlesbare E-Mail',
-            fromDisplay: envFromAddr || 'Unbekannt',
-            mailDate: null,
-            attachmentsImported: 0,
-            documentIds: [],
-            status: 'error',
-            notes:
-              parseErr instanceof Error ? parseErr.message : 'MIME-Parsing fehlgeschlagen',
-          });
-          continue;
-        }
-
-        const subject = (parsed.subject || '').trim() || '(Kein Betreff)';
-        const fromDisplay =
-          parsed.from?.text?.trim() || parsed.from?.value?.[0]?.address || envFromAddr || 'Unbekannt';
-        const fromAddrParsed = parsed.from?.value?.[0]?.address || envFromAddr;
-        const mailDate = formatDateIso(parsed.date);
-
-        const parsedFingerprint = computeMessageFingerprint({
-          messageId: parsed.messageId || envMsg.envelope?.messageId,
-          from: fromAddrParsed,
-          subject,
-          date: parsed.date || envDate,
-        });
-
-        // Double-check parsed Message-ID fingerprint in case envelope omitted Message-ID header
-        if (parsedFingerprint.fingerprint !== envFingerprint.fingerprint) {
-          const alreadyByParsedMid = await findProcessedEmailByFingerprint(
+          const alreadyRemembered = await findProcessedEmailByFingerprint(
             db,
             account.id,
-            parsedFingerprint.fingerprint
+            envFingerprint.fingerprint
           );
-          if (alreadyByParsedMid) {
-            await recordProcessedEmail(db, {
-              accountId: account.id,
-              ownerId: account.owner_id,
-              fingerprint: parsedFingerprint.fingerprint,
-              messageIdHeader: parsedFingerprint.messageIdHeader,
-              uidKey,
-              legacyUidKey,
-              status: 'skipped',
-            });
+          if (alreadyRemembered) {
+            // Bind new UID to existing Archivium ledger entry so next poll skips at Layer 1 with zero fetch
             await recordProcessedEmail(db, {
               accountId: account.id,
               ownerId: account.owner_id,
@@ -1700,107 +1702,209 @@ export async function pollEmailAccount(
               legacyUidKey,
               status: 'skipped',
             });
-            scannedMessages = Math.max(0, scannedMessages - 1);
+            knownUidKeys.add(uidKey);
+            knownUidKeys.add(legacyUidKey);
             continue;
           }
-        }
 
-        const ingestRes = await ingestMailItemAsDocuments(db, account, parsed);
-        duplicateAttachments += ingestRes.duplicateCount;
+          // Layer 3: Truly unseen email — download full source once and permanently record in Archivium
+          scannedMessages += 1;
+          const msg = await client.fetchOne(
+            String(uid),
+            { uid: true, source: true },
+            { uid: true }
+          );
+          if (!msg || !msg.source) {
+            skippedMessages += 1;
+            continue;
+          }
 
-        const outcomeStatus: 'imported' | 'skipped' =
-          ingestRes.createdDocIds.length > 0 ? 'imported' : 'skipped';
+          let parsed: ParsedMail;
+          try {
+            parsed = await simpleParser(msg.source);
+          } catch (parseErr) {
+            skippedMessages += 1;
+            await recordProcessedEmail(db, {
+              accountId: account.id,
+              ownerId: account.owner_id,
+              fingerprint: envFingerprint.fingerprint,
+              messageIdHeader: envFingerprint.messageIdHeader,
+              uidKey,
+              legacyUidKey,
+              status: 'parse_error',
+            });
+            await insertImportLogSafe(db, {
+              accountId: account.id,
+              ownerId: account.owner_id,
+              uidKey,
+              subject: envSubject || 'Unlesbare E-Mail',
+              fromDisplay: envFromAddr || 'Unbekannt',
+              mailDate: null,
+              attachmentsImported: 0,
+              documentIds: [],
+              status: 'error',
+              notes:
+                parseErr instanceof Error ? parseErr.message : 'MIME-Parsing fehlgeschlagen',
+            });
+            continue;
+          }
 
-        // Permanently remember in Archivium DB (independent of user's mailbox state)
-        await recordProcessedEmail(db, {
-          accountId: account.id,
-          ownerId: account.owner_id,
-          fingerprint: parsedFingerprint.fingerprint,
-          messageIdHeader: parsedFingerprint.messageIdHeader,
-          uidKey,
-          legacyUidKey,
-          status: outcomeStatus,
-        });
-        if (envFingerprint.fingerprint !== parsedFingerprint.fingerprint) {
+          const subject = (parsed.subject || '').trim() || '(Kein Betreff)';
+          const fromDisplay =
+            parsed.from?.text?.trim() ||
+            parsed.from?.value?.[0]?.address ||
+            envFromAddr ||
+            'Unbekannt';
+          const fromAddrParsed = parsed.from?.value?.[0]?.address || envFromAddr;
+          const mailDate = formatDateIso(parsed.date);
+
+          const parsedFingerprint = computeMessageFingerprint({
+            messageId: parsed.messageId || envMsg.envelope?.messageId,
+            from: fromAddrParsed,
+            subject,
+            date: parsed.date || envDate,
+          });
+
+          // Double-check parsed Message-ID fingerprint in case envelope omitted Message-ID header
+          if (parsedFingerprint.fingerprint !== envFingerprint.fingerprint) {
+            const alreadyByParsedMid = await findProcessedEmailByFingerprint(
+              db,
+              account.id,
+              parsedFingerprint.fingerprint
+            );
+            if (alreadyByParsedMid) {
+              await recordProcessedEmail(db, {
+                accountId: account.id,
+                ownerId: account.owner_id,
+                fingerprint: parsedFingerprint.fingerprint,
+                messageIdHeader: parsedFingerprint.messageIdHeader,
+                uidKey,
+                legacyUidKey,
+                status: 'skipped',
+              });
+              await recordProcessedEmail(db, {
+                accountId: account.id,
+                ownerId: account.owner_id,
+                fingerprint: envFingerprint.fingerprint,
+                messageIdHeader: envFingerprint.messageIdHeader,
+                uidKey,
+                legacyUidKey,
+                status: 'skipped',
+              });
+              scannedMessages = Math.max(0, scannedMessages - 1);
+              continue;
+            }
+          }
+
+          const ingestRes = await ingestMailItemAsDocuments(db, account, parsed);
+          duplicateAttachments += ingestRes.duplicateCount;
+
+          const outcomeStatus: 'imported' | 'skipped' =
+            ingestRes.createdDocIds.length > 0 ? 'imported' : 'skipped';
+
+          // Permanently remember in Archivium DB (independent of user's mailbox state)
           await recordProcessedEmail(db, {
             accountId: account.id,
             ownerId: account.owner_id,
-            fingerprint: envFingerprint.fingerprint,
-            messageIdHeader: envFingerprint.messageIdHeader,
+            fingerprint: parsedFingerprint.fingerprint,
+            messageIdHeader: parsedFingerprint.messageIdHeader,
             uidKey,
             legacyUidKey,
             status: outcomeStatus,
           });
-        }
-        knownUidKeys.add(uidKey);
-        knownUidKeys.add(legacyUidKey);
-
-        if (ingestRes.createdDocIds.length > 0) {
-          importedDocuments += ingestRes.createdDocIds.length;
-          createdDocumentIds.push(...ingestRes.createdDocIds);
-
-          // Apply optional post-processing action on IMAP server after successful import
-          try {
-            if (account.post_action === 'mark_read') {
-              await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
-            } else if (account.post_action === 'move_folder' && account.move_to_folder.trim()) {
-              const targetFolder = account.move_to_folder.trim();
-              await client.mailboxCreate(targetFolder).catch(() => {});
-              await client.messageMove(String(uid), targetFolder, { uid: true });
-            } else if (account.post_action === 'delete') {
-              await client.messageDelete(String(uid), { uid: true });
-            }
-          } catch (postErr) {
-            console.warn(
-              `IMAP post-action (${account.post_action}) failed for UID ${uid}:`,
-              postErr instanceof Error ? postErr.message : postErr
-            );
+          if (envFingerprint.fingerprint !== parsedFingerprint.fingerprint) {
+            await recordProcessedEmail(db, {
+              accountId: account.id,
+              ownerId: account.owner_id,
+              fingerprint: envFingerprint.fingerprint,
+              messageIdHeader: envFingerprint.messageIdHeader,
+              uidKey,
+              legacyUidKey,
+              status: outcomeStatus,
+            });
           }
+          knownUidKeys.add(uidKey);
+          knownUidKeys.add(legacyUidKey);
 
-          await insertImportLogSafe(db, {
-            accountId: account.id,
-            ownerId: account.owner_id,
-            uidKey,
-            subject,
-            fromDisplay,
-            mailDate,
-            attachmentsImported: ingestRes.createdDocIds.length,
-            documentIds: ingestRes.createdDocIds,
-            status: 'imported',
-            notes:
-              ingestRes.importSummary ||
-              `${ingestRes.createdDocIds.length} Dokument(e) importiert & Benutzer zugewiesen`,
-          });
-        } else {
-          skippedMessages += 1;
-          await insertImportLogSafe(db, {
-            accountId: account.id,
-            ownerId: account.owner_id,
-            uidKey,
-            subject,
-            fromDisplay,
-            mailDate,
-            attachmentsImported: 0,
-            documentIds: [],
-            status: 'skipped',
-            notes: ingestRes.skippedReason || 'Übersprungen',
-          });
+          if (ingestRes.createdDocIds.length > 0) {
+            importedDocuments += ingestRes.createdDocIds.length;
+            createdDocumentIds.push(...ingestRes.createdDocIds);
+
+            // Apply optional post-processing action on IMAP server after successful import
+            try {
+              if (account.post_action === 'mark_read') {
+                await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
+              } else if (account.post_action === 'move_folder' && account.move_to_folder.trim()) {
+                const targetFolder = account.move_to_folder.trim();
+                if (targetFolder.toLowerCase() !== folderPath.toLowerCase()) {
+                  await client.mailboxCreate(targetFolder).catch(() => {});
+                  await client.messageMove(String(uid), targetFolder, { uid: true });
+                }
+              } else if (account.post_action === 'delete') {
+                await client.messageDelete(String(uid), { uid: true });
+              }
+            } catch (postErr) {
+              console.warn(
+                `IMAP post-action (${account.post_action}) failed for UID ${uid}:`,
+                postErr instanceof Error ? postErr.message : postErr
+              );
+            }
+
+            await insertImportLogSafe(db, {
+              accountId: account.id,
+              ownerId: account.owner_id,
+              uidKey,
+              subject,
+              fromDisplay,
+              mailDate,
+              attachmentsImported: ingestRes.createdDocIds.length,
+              documentIds: ingestRes.createdDocIds,
+              status: 'imported',
+              notes:
+                ingestRes.importSummary ||
+                `${ingestRes.createdDocIds.length} Dokument(e) aus „${folderPath}“ importiert & Benutzer zugewiesen`,
+            });
+          } else {
+            skippedMessages += 1;
+            await insertImportLogSafe(db, {
+              accountId: account.id,
+              ownerId: account.owner_id,
+              uidKey,
+              subject,
+              fromDisplay,
+              mailDate,
+              attachmentsImported: 0,
+              documentIds: [],
+              status: 'skipped',
+              notes: ingestRes.skippedReason || 'Übersprungen',
+            });
+          }
         }
+      } finally {
+        lock.release();
       }
-    } finally {
-      lock.release();
     }
 
     await client.logout().catch(() => {});
 
-    const message =
+    if (foldersPolled === 0 && folderErrors.length > 0) {
+      throw new Error(folderErrors.join(' · '));
+    }
+
+    const folderScopeLabel =
+      folderPaths.length > 1 ? ` in ${foldersPolled} Ordnern` : ` im Ordner „${folderPaths[0]}“`;
+
+    const baseMessage =
       scannedMessages === 0
-        ? 'Keine neuen E-Mails im Ordner gefunden'
+        ? `Keine neuen E-Mails${folderScopeLabel} gefunden`
         : importedDocuments > 0
-          ? `${importedDocuments} Dokument(e) aus ${scannedMessages} E-Mail(s) importiert`
-          : `${scannedMessages} E-Mail(s) geprüft, keine neuen Dokumente importiert${
+          ? `${importedDocuments} Dokument(e) aus ${scannedMessages} E-Mail(s)${folderScopeLabel} importiert`
+          : `${scannedMessages} E-Mail(s)${folderScopeLabel} geprüft, keine neuen Dokumente importiert${
               duplicateAttachments > 0 ? ` (${duplicateAttachments} Duplikate übersprungen)` : ''
             }`;
+
+    const message =
+      folderErrors.length > 0 ? `${baseMessage} · Hinweis: ${folderErrors.join('; ')}` : baseMessage;
 
     await db.run(
       `UPDATE email_accounts

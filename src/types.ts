@@ -231,6 +231,7 @@ export interface EmailAccountRecord {
   imap_security: ImapSecurityMode;
   imap_username: string;
   folder: string;
+  folders?: string[];
   only_unread: boolean;
   sender_filter: string;
   subject_filter: string;
@@ -292,6 +293,14 @@ export interface ImapFolderInfo {
   path: string;
   name: string;
   specialUse: string | null;
+  selectable?: boolean;
+}
+
+export interface ImapSelectedFolderStatus {
+  path: string;
+  exists: boolean;
+  totalMessages: number;
+  unseenMessages: number;
 }
 
 export interface ImapTestResult {
@@ -299,6 +308,7 @@ export interface ImapTestResult {
   latencyMs: number;
   folders: ImapFolderInfo[];
   selectedFolder: string;
+  selectedFolders?: ImapSelectedFolderStatus[];
   totalMessages: number;
   unseenMessages: number;
 }

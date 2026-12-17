@@ -620,7 +620,7 @@ CREATE TABLE IF NOT EXISTS email_accounts (
   imap_security VARCHAR(16) NOT NULL DEFAULT 'tls',
   imap_username VARCHAR(255) NOT NULL,
   imap_password_enc TEXT NOT NULL DEFAULT '',
-  folder VARCHAR(255) NOT NULL DEFAULT 'INBOX',
+  folder TEXT NOT NULL DEFAULT 'INBOX',
   only_unread TINYINT(1) NOT NULL DEFAULT 1,
   sender_filter TEXT NOT NULL DEFAULT '',
   subject_filter TEXT NOT NULL DEFAULT '',
@@ -1870,6 +1870,7 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
     { table: 'async_jobs', column: 'result_summary', sqlType: 'TEXT', defaultValue: '' },
     { table: 'async_jobs', column: 'error_message', sqlType: 'TEXT', defaultValue: '' },
     { table: 'email_accounts', column: 'imap_password_enc', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'email_accounts', column: 'folder', sqlType: 'TEXT', defaultValue: 'INBOX' },
     { table: 'email_accounts', column: 'locked_fields_json', sqlType: 'TEXT', defaultValue: '[]' },
     { table: 'email_accounts', column: 'sender_filter', sqlType: 'TEXT', defaultValue: '' },
     { table: 'email_accounts', column: 'subject_filter', sqlType: 'TEXT', defaultValue: '' },
@@ -1883,19 +1884,37 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
   const existingMeta = await adapter.query<{
     TABLE_NAME: string;
     COLUMN_NAME: string;
+    DATA_TYPE: string;
     IS_NULLABLE: string;
     COLUMN_DEFAULT: string | null;
   }>(
-    `SELECT TABLE_NAME, COLUMN_NAME, IS_NULLABLE, COLUMN_DEFAULT
+    `SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT
      FROM INFORMATION_SCHEMA.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE()`
   );
-  const metaMap = new Map<string, { isNullable: boolean; hasDefault: boolean }>();
+  const metaMap = new Map<string, { dataType: string; isNullable: boolean; hasDefault: boolean }>();
   for (const row of existingMeta) {
     metaMap.set(`${String(row.TABLE_NAME).toLowerCase()}.${String(row.COLUMN_NAME).toLowerCase()}`, {
+      dataType: String(row.DATA_TYPE || '').toLowerCase(),
       isNullable: String(row.IS_NULLABLE).toUpperCase() === 'YES',
       hasDefault: row.COLUMN_DEFAULT !== null && row.COLUMN_DEFAULT !== undefined,
     });
+  }
+
+  // Widen legacy VARCHAR(255) email_accounts.folder to TEXT so multiple monitored IMAP folders fit safely
+  const folderMeta = metaMap.get('email_accounts.folder');
+  if (folderMeta && folderMeta.dataType === 'varchar') {
+    try {
+      await adapter.exec(
+        "ALTER TABLE `email_accounts` MODIFY COLUMN `folder` TEXT NOT NULL DEFAULT 'INBOX'"
+      );
+    } catch {
+      try {
+        await adapter.exec('ALTER TABLE `email_accounts` MODIFY COLUMN `folder` TEXT NULL');
+      } catch {
+        // Ignore if database user lacks ALTER permissions
+      }
+    }
   }
 
   for (const fix of textDefaultFixes) {

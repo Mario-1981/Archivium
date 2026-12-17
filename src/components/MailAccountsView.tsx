@@ -167,6 +167,38 @@ const DEFAULT_PARTIAL_LOCKED_FIELDS: LockableMailField[] = [
 
 type AdminLockMode = 'full' | 'partial' | 'none';
 
+const IMAP_SPECIAL_USE_LABELS: Record<string, string> = {
+  '\\Inbox': 'Posteingang',
+  '\\Sent': 'Gesendet',
+  '\\Drafts': 'Entwürfe',
+  '\\Trash': 'Papierkorb',
+  '\\Junk': 'Spam',
+  '\\Archive': 'Archiv',
+  '\\All': 'Alle Nachrichten',
+  '\\Flagged': 'Markiert',
+};
+
+function parseFolderList(raw: string): string[] {
+  const parts = String(raw || '').split(/[,;\r\n]+/);
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const normalized = trimmed.toUpperCase() === 'INBOX' ? 'INBOX' : trimmed;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+
+function serializeFolderList(folders: string[]): string {
+  const cleaned = parseFolderList(folders.join(', '));
+  return cleaned.length > 0 ? cleaned.join(', ') : 'INBOX';
+}
+
 interface AccountFormState {
   id: number | null;
   name: string;
@@ -503,6 +535,8 @@ export function MailAccountsView({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ImapTestResult | null>(null);
   const [discoveredFolders, setDiscoveredFolders] = useState<ImapFolderInfo[]>([]);
+  const [folderSearch, setFolderSearch] = useState('');
+  const [manualFolderDraft, setManualFolderDraft] = useState('');
 
   // Admin Bulk Import Modal state
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -595,6 +629,8 @@ export function MailAccountsView({
     setFormError(null);
     setTestResult(null);
     setDiscoveredFolders([]);
+    setFolderSearch('');
+    setManualFolderDraft('');
     setModalOpen(true);
   }
 
@@ -639,6 +675,8 @@ export function MailAccountsView({
     setFormError(null);
     setTestResult(null);
     setDiscoveredFolders([]);
+    setFolderSearch('');
+    setManualFolderDraft('');
     setModalOpen(true);
   }
 
@@ -773,11 +811,56 @@ export function MailAccountsView({
     );
   }
 
+  const selectedMonitoredFolders = useMemo(() => {
+    const parsed = parseFolderList(form.folder);
+    return parsed.length > 0 ? parsed : ['INBOX'];
+  }, [form.folder]);
+
+  function toggleMonitoredFolder(folderPath: string) {
+    const normalized = folderPath.trim().toUpperCase() === 'INBOX' ? 'INBOX' : folderPath.trim();
+    if (!normalized) return;
+    setForm((prev) => {
+      const current = parseFolderList(prev.folder);
+      const exists = current.includes(normalized);
+      let next: string[];
+      if (exists) {
+        if (current.length <= 1) return prev;
+        next = current.filter((f) => f !== normalized);
+      } else {
+        next = [...current, normalized];
+      }
+      return { ...prev, folder: serializeFolderList(next) };
+    });
+  }
+
+  function addManualFolders() {
+    const incoming = parseFolderList(manualFolderDraft);
+    if (incoming.length === 0) return;
+    setForm((prev) => {
+      const merged = parseFolderList(`${prev.folder}, ${incoming.join(', ')}`);
+      return { ...prev, folder: serializeFolderList(merged) };
+    });
+    setManualFolderDraft('');
+  }
+
+  function removeMonitoredFolder(folderPath: string) {
+    setForm((prev) => {
+      const current = parseFolderList(prev.folder);
+      if (current.length <= 1) return prev;
+      const next = current.filter((f) => f !== folderPath);
+      return { ...prev, folder: serializeFolderList(next) };
+    });
+  }
+
   async function handleTestConnection() {
     setTesting(true);
     setFormError(null);
     setTestResult(null);
     try {
+      const effectiveFolderString = manualFolderDraft.trim()
+        ? serializeFolderList([...selectedMonitoredFolders, ...parseFolderList(manualFolderDraft)])
+        : serializeFolderList(selectedMonitoredFolders);
+
       const res = await apiRequest<ImapTestResult>('/api/v1/mail-accounts/test', {
         method: 'POST',
         body: JSON.stringify({
@@ -787,11 +870,12 @@ export function MailAccountsView({
           imap_security: form.imap_security,
           imap_username: form.imap_username,
           password: form.password || undefined,
-          folder: form.folder,
+          folder: effectiveFolderString,
         }),
       });
       setTestResult(res);
       setDiscoveredFolders(res.folders);
+      setFolderSearch('');
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Verbindungstest fehlgeschlagen.');
     } finally {
@@ -813,6 +897,10 @@ export function MailAccountsView({
             : []
         : undefined;
 
+      const finalFolderString = manualFolderDraft.trim()
+        ? serializeFolderList([...selectedMonitoredFolders, ...parseFolderList(manualFolderDraft)])
+        : serializeFolderList(selectedMonitoredFolders);
+
       const payload: Record<string, unknown> = {
         name: form.name,
         email_address: form.email_address,
@@ -821,7 +909,7 @@ export function MailAccountsView({
         imap_security: form.imap_security,
         imap_username: form.imap_username,
         password: form.password.length > 0 ? form.password : undefined,
-        folder: form.folder,
+        folder: finalFolderString,
         only_unread: form.only_unread,
         sender_filter: form.sender_filter,
         subject_filter: form.subject_filter,
@@ -1429,9 +1517,18 @@ export function MailAccountsView({
                     </div>
                     <div className="flex items-center gap-2 min-w-0">
                       <FolderOpen className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="truncate">
-                        Ordner: <span className="font-mono text-[11px]">{acc.folder}</span>
-                      </span>
+                      {(() => {
+                        const accFolders = acc.folders?.length
+                          ? acc.folders
+                          : parseFolderList(acc.folder);
+                        return (
+                          <span className="truncate" title={accFolders.join(', ')}>
+                            Ordner
+                            {accFolders.length > 1 ? ` (${accFolders.length})` : ''}:{' '}
+                            <span className="font-mono text-[11px]">{accFolders.join(', ')}</span>
+                          </span>
+                        );
+                      })()}
                     </div>
                     <div className="flex items-center gap-2 min-w-0">
                       <UserCheck className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400 shrink-0" />
@@ -2109,14 +2206,14 @@ export function MailAccountsView({
               </div>
 
               {/* Connection Test & Live Folder Discovery */}
-              <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 space-y-2.5">
+              <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
                     <p className="font-medium text-slate-800 dark:text-slate-200">
                       IMAP-Verbindung prüfen &amp; Ordner laden
                     </p>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Testet Anmeldung &amp; Verschlüsselung und liest verfügbare IMAP-Ordner aus.
+                      Testet Anmeldung &amp; Verschlüsselung und zeigt alle verfügbaren IMAP-Ordner zur Auswahl an.
                     </p>
                   </div>
                   <button
@@ -2130,43 +2227,223 @@ export function MailAccountsView({
                   </button>
                 </div>
 
-                {testResult && (
-                  <div className="text-[11px] text-emerald-700 dark:text-emerald-400 flex items-center gap-2">
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    <span>
-                      Verbunden in {testResult.latencyMs} ms · {testResult.folders.length} Ordner
-                      gefunden · Ordner „{testResult.selectedFolder}“: {testResult.totalMessages}{' '}
-                      E-Mails ({testResult.unseenMessages} ungelesen)
-                    </span>
-                  </div>
-                )}
+                {testResult && (() => {
+                  const statusByPath = new Map(
+                    (testResult.selectedFolders || []).map((s) => [s.path, s])
+                  );
+                  const missingFolders = (testResult.selectedFolders || []).filter(
+                    (s) => !s.exists
+                  );
+                  const searchQuery = folderSearch.trim().toLowerCase();
+                  const visibleDiscovered = searchQuery
+                    ? discoveredFolders.filter(
+                        (f) =>
+                          f.path.toLowerCase().includes(searchQuery) ||
+                          f.name.toLowerCase().includes(searchQuery) ||
+                          (f.specialUse &&
+                            (IMAP_SPECIAL_USE_LABELS[f.specialUse] || '')
+                              .toLowerCase()
+                              .includes(searchQuery))
+                      )
+                    : discoveredFolders;
+                  const folderLocked = isFieldDisabledForViewer('folder');
+
+                  return (
+                    <div className="space-y-2.5 pt-1 border-t border-slate-200/80 dark:border-slate-800">
+                      <div className="text-[11px] text-emerald-700 dark:text-emerald-400 flex items-start gap-2">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>
+                          Verbunden in{' '}
+                          <span className="font-mono tabular-nums">{testResult.latencyMs} ms</span> ·{' '}
+                          <span className="font-mono tabular-nums">{testResult.folders.length}</span>{' '}
+                          verfügbare Ordner gefunden · Gewählte Ordner (
+                          <span className="font-mono tabular-nums">
+                            {testResult.selectedFolders?.length || 1}
+                          </span>
+                          ):{' '}
+                          <span className="font-mono tabular-nums">{testResult.totalMessages}</span>{' '}
+                          E-Mails (
+                          <span className="font-mono tabular-nums">
+                            {testResult.unseenMessages}
+                          </span>{' '}
+                          ungelesen)
+                        </span>
+                      </div>
+
+                      {missingFolders.length > 0 && (
+                        <div className="text-[11px] text-amber-700 dark:text-amber-400 flex items-start gap-1.5">
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>
+                            Nicht auf dem Server gefunden:{' '}
+                            <span className="font-mono">
+                              {missingFolders.map((m) => m.path).join(', ')}
+                            </span>
+                            . Wählen Sie den exakten Ordnernamen aus der Liste unten aus.
+                          </span>
+                        </div>
+                      )}
+
+                      {discoveredFolders.length > 0 && (
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                              Verfügbare IMAP-Ordner ({discoveredFolders.length})
+                              {folderLocked
+                                ? ' · Feld vom Administrator gesperrt'
+                                : ' · Zum Überwachen anhaken'}
+                            </p>
+                            {discoveredFolders.length > 6 && (
+                              <input
+                                type="search"
+                                value={folderSearch}
+                                onChange={(e) => setFolderSearch(e.target.value)}
+                                placeholder="Ordner filtern…"
+                                className="w-44 px-2.5 py-1 text-[11px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                              />
+                            )}
+                          </div>
+
+                          <div className="max-h-52 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 divide-y divide-slate-200/80 dark:divide-slate-800">
+                            {visibleDiscovered.length === 0 ? (
+                              <p className="px-3 py-2.5 text-[11px] text-slate-500 dark:text-slate-400">
+                                Kein Ordner passt zu „{folderSearch}“.
+                              </p>
+                            ) : (
+                              visibleDiscovered.map((f) => {
+                                const normalizedPath =
+                                  f.path.toUpperCase() === 'INBOX' ? 'INBOX' : f.path;
+                                const isChecked =
+                                  selectedMonitoredFolders.includes(normalizedPath);
+                                const isSelectable = f.selectable !== false;
+                                const isDisabled =
+                                  folderLocked ||
+                                  !isSelectable ||
+                                  (isChecked && selectedMonitoredFolders.length <= 1);
+                                const status =
+                                  statusByPath.get(f.path) || statusByPath.get(normalizedPath);
+                                const specialLabel = f.specialUse
+                                  ? IMAP_SPECIAL_USE_LABELS[f.specialUse] || null
+                                  : null;
+
+                                return (
+                                  <label
+                                    key={f.path}
+                                    className={`flex items-center justify-between gap-3 px-3 py-2 text-xs transition-colors ${
+                                      isDisabled
+                                        ? 'opacity-65 cursor-not-allowed'
+                                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer'
+                                    } ${isChecked ? 'bg-teal-50/40 dark:bg-teal-950/25' : ''}`}
+                                  >
+                                    <span className="flex items-center gap-2.5 min-w-0">
+                                      <input
+                                        type="checkbox"
+                                        checked={isChecked}
+                                        disabled={isDisabled}
+                                        onChange={() => toggleMonitoredFolder(f.path)}
+                                        className="rounded text-teal-700 shrink-0"
+                                      />
+                                      <span className="font-mono text-[11px] text-slate-900 dark:text-slate-100 truncate">
+                                        {f.path}
+                                      </span>
+                                      {specialLabel && (
+                                        <span className="text-[11px] text-slate-400 dark:text-slate-500 whitespace-nowrap">
+                                          · {specialLabel}
+                                        </span>
+                                      )}
+                                      {!isSelectable && (
+                                        <span className="text-[11px] text-slate-400 dark:text-slate-500 whitespace-nowrap">
+                                          · Nur Oberordner
+                                        </span>
+                                      )}
+                                    </span>
+
+                                    {status && status.exists && (
+                                      <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+                                        {status.totalMessages} ({status.unseenMessages} neu)
+                                      </span>
+                                    )}
+                                  </label>
+                                );
+                              })
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Folder, Polling & Actions */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div>
-                  {renderFieldLabel('Überwachter IMAP-Ordner', 'folder')}
-                  {discoveredFolders.length > 0 && !isFieldDisabledForViewer('folder') ? (
-                    <select
-                      value={form.folder}
-                      onChange={(e) => setForm({ ...form, folder: e.target.value })}
-                      className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
-                    >
-                      {discoveredFolders.map((f) => (
-                        <option key={f.path} value={f.path}>
-                          {f.path}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      type="text"
-                      disabled={isFieldDisabledForViewer('folder')}
-                      value={form.folder}
-                      onChange={(e) => setForm({ ...form, folder: e.target.value })}
-                      placeholder="INBOX"
-                      className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
-                    />
+                <div className="sm:col-span-2 space-y-2">
+                  {renderFieldLabel('Überwachte IMAP-Ordner', 'folder')}
+
+                  {/* Selected monitored folders */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {selectedMonitoredFolders.map((folderPath) => {
+                      const canRemove =
+                        !isFieldDisabledForViewer('folder') && selectedMonitoredFolders.length > 1;
+                      return (
+                        <span
+                          key={folderPath}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md text-slate-800 dark:text-slate-100"
+                        >
+                          <FolderOpen className="w-3 h-3 text-teal-700 dark:text-teal-400 shrink-0" />
+                          <span>{folderPath}</span>
+                          {canRemove && (
+                            <button
+                              type="button"
+                              onClick={() => removeMonitoredFolder(folderPath)}
+                              aria-label={`Ordner ${folderPath} entfernen`}
+                              className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </span>
+                      );
+                    })}
+                  </div>
+
+                  {/* Manual add input (works before and after connection test) */}
+                  {!isFieldDisabledForViewer('folder') && (
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={manualFolderDraft}
+                        onChange={(e) => setManualFolderDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            addManualFolders();
+                          }
+                        }}
+                        list={discoveredFolders.length > 0 ? 'imap-discovered-folders' : undefined}
+                        placeholder="Weiteren Ordner manuell eintragen (z. B. Rechnungen, Verträge/2026)…"
+                        className="flex-1 px-3 py-2 font-mono text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                      />
+                      <button
+                        type="button"
+                        onClick={addManualFolders}
+                        disabled={!manualFolderDraft.trim()}
+                        className="px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        Hinzufügen
+                      </button>
+                    </div>
+                  )}
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Mehrere Ordner können kommagetrennt eingetragen oder nach dem Verbindungstest direkt aus der Server-Liste angehakt werden.
+                  </p>
+                  {discoveredFolders.length > 0 && (
+                    <datalist id="imap-discovered-folders">
+                      {discoveredFolders
+                        .filter((f) => f.selectable !== false)
+                        .map((f) => (
+                          <option key={f.path} value={f.path} />
+                        ))}
+                    </datalist>
                   )}
                 </div>
 
@@ -2220,6 +2497,7 @@ export function MailAccountsView({
                       disabled={isFieldDisabledForViewer('move_to_folder')}
                       value={form.move_to_folder}
                       onChange={(e) => setForm({ ...form, move_to_folder: e.target.value })}
+                      list={discoveredFolders.length > 0 ? 'imap-discovered-folders' : undefined}
                       placeholder="z. B. Archivium oder INBOX/Archiviert"
                       className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
                     />
