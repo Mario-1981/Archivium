@@ -30,8 +30,8 @@ if [ "$(id -u)" -eq 0 ]; then
       ;;
     *)
       if [ -f "/usr/share/zoneinfo/$TZ" ]; then
-        ln -snf "/usr/share/zoneinfo/$TZ" /etc/localtime
-        printf '%s\n' "$TZ" > /etc/timezone
+        ln -snf "/usr/share/zoneinfo/$TZ" /etc/localtime 2>/dev/null || true
+        printf '%s\n' "$TZ" > /etc/timezone 2>/dev/null || true
       else
         echo "[archivium] Warnung: Zeitzone '$TZ' in /usr/share/zoneinfo nicht gefunden." >&2
       fi

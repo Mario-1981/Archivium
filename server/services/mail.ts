@@ -1729,7 +1729,7 @@ export async function recordProcessedEmail(
   if (existing) {
     await db.run(
       `UPDATE email_processed_messages
-       SET last_uid_key = ?, legacy_uid_key = ?, last_seen_at = CURRENT_TIMESTAMP
+       SET last_uid_key = ?, legacy_uid_key = ?, last_seen_at = datetime('now')
        WHERE id = ?`,
       [params.uidKey, params.legacyUidKey, existing.id]
     );
@@ -1756,7 +1756,7 @@ export async function recordProcessedEmail(
     // Handle concurrent insert race cleanly
     await db.run(
       `UPDATE email_processed_messages
-       SET last_uid_key = ?, legacy_uid_key = ?, last_seen_at = CURRENT_TIMESTAMP
+       SET last_uid_key = ?, legacy_uid_key = ?, last_seen_at = datetime('now')
        WHERE account_id = ? AND message_fingerprint = ?`,
       [params.uidKey, params.legacyUidKey, params.accountId, params.fingerprint]
     );

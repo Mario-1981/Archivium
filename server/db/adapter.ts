@@ -1050,6 +1050,20 @@ export class MariaDbAdapter implements DbAdapter {
       timezone: 'Z',
       ssl: config.ssl ? { rejectUnauthorized: false } : undefined,
     });
+    // Ensure MariaDB session time_zone is UTC so DEFAULT CURRENT_TIMESTAMP and
+    // ON UPDATE CURRENT_TIMESTAMP write UTC values matching mysql2 timezone:'Z'
+    // (otherwise a MariaDB server in CET/CEST writes local time which is then
+    // interpreted as UTC and shifted +1h/+2h in the browser).
+    this.pool.on('connection', (conn) => {
+      const rawConn = conn as unknown as {
+        query: (sql: string, cb: (err: Error | null) => void) => void;
+      };
+      rawConn.query("SET time_zone = '+00:00'", (err) => {
+        if (err) {
+          console.warn('[mariadb] Could not set session time_zone to UTC (+00:00):', err.message);
+        }
+      });
+    });
   }
 
   private normalizeSql(sql: string): string {
@@ -1057,6 +1071,7 @@ export class MariaDbAdapter implements DbAdapter {
       .replace(/\bINSERT\s+OR\s+IGNORE\s+INTO\b/gi, 'INSERT IGNORE INTO')
       .replace(/datetime\('now',\s*'-2 hours'\)/gi, 'DATE_SUB(UTC_TIMESTAMP(), INTERVAL 2 HOUR)')
       .replace(/datetime\('now'\)/gi, 'UTC_TIMESTAMP()')
+      .replace(/\bCURRENT_TIMESTAMP\b/gi, 'UTC_TIMESTAMP()')
       .replace(/(?<!`)\bkey\b(?!`)/g, '`key`');
   }
 

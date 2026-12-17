@@ -486,7 +486,8 @@ function parseBulkMailboxInput(rawText: string): {
 
 function formatDateTime(iso: string | null): string {
   if (!iso) return 'Noch nie';
-  const d = new Date(iso);
+  const normalized = iso.includes('T') ? iso : `${iso.replace(' ', 'T')}Z`;
+  const d = new Date(normalized);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString('de-DE', {
     day: '2-digit',

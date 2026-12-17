@@ -51,7 +51,9 @@ LABEL org.opencontainers.image.title="Archivium" \
 WORKDIR /app
 
 # Runtime libraries only: libstdc++ for better-sqlite3/esbuild, tini for PID 1, su-exec & shadow for PUID/PGID
-RUN apk add --no-cache libstdc++ ca-certificates tzdata tini su-exec shadow
+RUN apk add --no-cache libstdc++ ca-certificates tzdata tini su-exec shadow && \
+    ln -snf /usr/share/zoneinfo/Europe/Berlin /etc/localtime && \
+    printf '%s\n' 'Europe/Berlin' > /etc/timezone
 
 ENV NODE_ENV=production \
     PORT=3000 \
