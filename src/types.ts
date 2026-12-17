@@ -117,8 +117,29 @@ export interface DocumentRecord {
   tags: TagItem[];
   permissions: DocumentPermission[];
   access?: DocumentAccess;
+  deleted_at?: string | null;
+  deleted_by?: number | null;
+  deleted_by_name?: string | null;
+  expires_at?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface TrashStats {
+  trashedCount: number;
+  totalSizeBytes: number;
+  oldestDeletedAt: string | null;
+  retentionDays: number;
+  retentionLockedByEnv: boolean;
+  expiredCount: number;
+}
+
+export interface TrashPurgeResult {
+  retentionDays: number;
+  cutoffDate: string | null;
+  deletedCount: number;
+  freedBytes: number;
+  remainingCount: number;
 }
 
 export interface CalendarEventRecord {
@@ -601,6 +622,7 @@ export interface SystemSettingsPayload {
   secretVault?: SecretVaultStatus;
   localLogin?: LocalLoginPolicy;
   emailLedger?: EmailLedgerStats;
+  trash?: TrashStats;
   envLocks?: Record<string, boolean>;
   ai: {
     enabled: boolean;
@@ -666,6 +688,7 @@ export interface SystemSettingsPayload {
     app_url?: string;
     auth_local_login_enabled?: boolean;
     email_ledger_retention_days?: number;
+    trash_retention_days?: number;
   };
 }
 
@@ -708,6 +731,7 @@ export interface LocalImportInspection {
   importableCount: number;
   unsupportedCount: number;
   oversizedCount: number;
+  subdirectoriesScanned: number;
   subdirectoriesIgnored: number;
   maxFileBytes: number;
 }

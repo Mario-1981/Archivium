@@ -170,14 +170,18 @@ async function executeSingleJob(
     ocr_raw_text: string;
     ocr_verified_text: string;
     ai_summary: string;
+    deleted_at: string | null;
   }>(
     `SELECT id, title, original_filename, stored_filename, mime_type, owner_id,
-            ocr_raw_text, ocr_verified_text, ai_summary
+            ocr_raw_text, ocr_verified_text, ai_summary, deleted_at
      FROM documents WHERE id = ?`,
     [documentId]
   );
   if (!doc) {
     throw new Error(`Dokument #${documentId} existiert nicht mehr.`);
+  }
+  if (doc.deleted_at) {
+    return 'Dokument befindet sich im Papierkorb — Verarbeitung übersprungen.';
   }
 
   const aiStatus = await getAiRuntimeStatus(db);

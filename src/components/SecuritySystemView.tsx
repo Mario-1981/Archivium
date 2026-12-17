@@ -41,8 +41,12 @@ import type {
   StorageTestResult,
   SystemSettingsPayload,
   SystemVariableEntry,
+  TrashPurgeResult,
+  TrashStats,
   UserGroup,
 } from '../types';
+
+export type SystemSection = 'ai' | 'sso' | 'database' | 'storage' | 'local_import' | 'variables';
 
 interface SecuritySystemViewProps {
   groups: UserGroup[];
@@ -51,10 +55,10 @@ interface SecuritySystemViewProps {
   canManageSettings: boolean;
   canManageDocuments: boolean;
   systemSettings: SystemSettingsPayload | null;
+  initialSection?: SystemSection | null;
+  onConsumeInitialSection?: () => void;
   onRefreshAll: () => void;
 }
-
-type SystemSection = 'ai' | 'sso' | 'database' | 'storage' | 'local_import' | 'variables';
 
 export function SecuritySystemView({
   groups,
@@ -63,6 +67,8 @@ export function SecuritySystemView({
   canManageSettings,
   canManageDocuments,
   systemSettings,
+  initialSection,
+  onConsumeInitialSection,
   onRefreshAll,
 }: SecuritySystemViewProps) {
   const canEditAi = canManageAi || canManageSettings;
@@ -83,10 +89,20 @@ export function SecuritySystemView({
   ];
 
   const [section, setSection] = useState<SystemSection>(
-    () => availableSections[0]?.key ?? 'ai'
+    () =>
+      initialSection && availableSections.some((s) => s.key === initialSection)
+        ? initialSection
+        : (availableSections[0]?.key ?? 'ai')
   );
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialSection && availableSections.some((s) => s.key === initialSection)) {
+      setSection(initialSection);
+      onConsumeInitialSection?.();
+    }
+  }, [initialSection, canEditAi, canManageSettings, canUseLocalImport]);
 
   useEffect(() => {
     if (!availableSections.some((s) => s.key === section)) {
@@ -259,6 +275,23 @@ export function SecuritySystemView({
   const [ledgerBusy, setLedgerBusy] = useState<'save' | 'purge' | null>(null);
   const [lastPurgeResult, setLastPurgeResult] = useState<EmailLedgerPurgeResult | null>(null);
 
+  // Trash retention policy state
+  const TRASH_RETENTION_PRESET_VALUES = new Set(['0', '7', '14', '30', '60', '90', '180', '365']);
+  const initialTrashRetention = String(
+    systemSettings?.trash?.retentionDays ??
+      systemSettings?.settings?.trash_retention_days ??
+      30
+  );
+  const [trashPreset, setTrashPreset] = useState<string>(
+    TRASH_RETENTION_PRESET_VALUES.has(initialTrashRetention) ? initialTrashRetention : 'custom'
+  );
+  const [trashCustomDays, setTrashCustomDays] = useState<string>(
+    initialTrashRetention === '0' ? '30' : initialTrashRetention
+  );
+  const [trashStats, setTrashStats] = useState<TrashStats | null>(systemSettings?.trash ?? null);
+  const [trashBusy, setTrashBusy] = useState<'save' | 'purge' | null>(null);
+  const [lastTrashPurgeResult, setLastTrashPurgeResult] = useState<TrashPurgeResult | null>(null);
+
   // External encrypted document storage (Local / S3 Hetzner MinIO / WebDAV) state
   const [storageDriver, setStorageDriver] = useState<StorageDriver>(
     systemSettings?.storage?.activeDriver ?? 'local'
@@ -361,6 +394,14 @@ export function SecuritySystemView({
       setLedgerPreset(RETENTION_PRESET_VALUES.has(daysStr) ? daysStr : 'custom');
       if (systemSettings.emailLedger.retentionDays > 0) {
         setLedgerCustomDays(daysStr);
+      }
+    }
+    if (systemSettings?.trash) {
+      setTrashStats(systemSettings.trash);
+      const trashDaysStr = String(systemSettings.trash.retentionDays);
+      setTrashPreset(TRASH_RETENTION_PRESET_VALUES.has(trashDaysStr) ? trashDaysStr : 'custom');
+      if (systemSettings.trash.retentionDays > 0) {
+        setTrashCustomDays(trashDaysStr);
       }
     }
     if (systemSettings?.storage) {
@@ -1101,6 +1142,105 @@ export function SecuritySystemView({
       setError(err instanceof Error ? err.message : 'Bereinigung fehlgeschlagen.');
     } finally {
       setLedgerBusy(null);
+    }
+  }
+
+  function formatTrashRetentionLabel(days: number): string {
+    if (days === 0) return 'Niemals automatisch löschen';
+    if (days === 1) return '1 Tag';
+    if (days === 7) return '7 Tage (1 Woche)';
+    if (days === 14) return '14 Tage (2 Wochen)';
+    if (days === 30) return '30 Tage (1 Monat)';
+    if (days === 60) return '60 Tage (2 Monate)';
+    if (days === 90) return '90 Tage (3 Monate)';
+    if (days === 180) return '180 Tage (6 Monate)';
+    if (days === 365) return '1 Jahr (365 Tage)';
+    return `${days.toLocaleString('de-DE')} Tage`;
+  }
+
+  async function handleSaveTrashRetention(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setLastTrashPurgeResult(null);
+
+    const parsedDays =
+      trashPreset === 'custom' ? Number(trashCustomDays.trim()) : Number(trashPreset);
+    if (!Number.isInteger(parsedDays) || (parsedDays !== 0 && (parsedDays < 1 || parsedDays > 3650))) {
+      setError(
+        'Bitte 0 (niemals automatisch löschen) oder eine ganze Zahl zwischen 1 und 3.650 Tagen angeben.'
+      );
+      return;
+    }
+
+    setTrashBusy('save');
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        trash?: TrashStats;
+        skippedEnvLocked?: string[];
+      }>('/api/v1/system/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ trash_retention_days: parsedDays }),
+      });
+      if (res.trash) {
+        setTrashStats(res.trash);
+      }
+      if (res.skippedEnvLocked && res.skippedEnvLocked.includes('TRASH_RETENTION_DAYS')) {
+        setFeedback(
+          'Die Papierkorb-Aufbewahrungsdauer ist über die Server-Umgebungsvariable TRASH_RETENTION_DAYS schreibgeschützt.'
+        );
+      } else {
+        setFeedback(
+          `Papierkorb-Aufbewahrungsdauer gespeichert: ${formatTrashRetentionLabel(parsedDays)}.`
+        );
+      }
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Papierkorb-Aufbewahrungsdauer konnte nicht gespeichert werden.'
+      );
+    } finally {
+      setTrashBusy(null);
+    }
+  }
+
+  async function handlePurgeExpiredTrash() {
+    setError(null);
+    setFeedback(null);
+    setTrashBusy('purge');
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        result: TrashPurgeResult;
+        trash: TrashStats;
+      }>('/api/v1/system/trash/purge', {
+        method: 'POST',
+      });
+      setTrashStats(res.trash);
+      setLastTrashPurgeResult(res.result);
+      if (res.result.retentionDays === 0) {
+        setFeedback(
+          'Aufbewahrungsdauer steht auf „Niemals automatisch löschen“ — es wurden keine Dokumente entfernt.'
+        );
+      } else if (res.result.deletedCount === 0) {
+        setFeedback(
+          `Bereinigung abgeschlossen: Keine gelöschten Dokumente älter als ${formatTrashRetentionLabel(res.result.retentionDays)} gefunden.`
+        );
+      } else {
+        setFeedback(
+          `Papierkorb bereinigt: ${res.result.deletedCount} abgelaufene(s) Dokument(e) endgültig entfernt (${formatBytes(res.result.freedBytes)} freigegeben).`
+        );
+      }
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Papierkorb-Bereinigung fehlgeschlagen.'
+      );
+    } finally {
+      setTrashBusy(null);
     }
   }
 
@@ -2899,6 +3039,166 @@ export function SecuritySystemView({
             )}
           </div>
 
+          {/* 1a. Papierkorb & Aufbewahrungsdauer */}
+          <form
+            onSubmit={handleSaveTrashRetention}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Trash2 className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                  Papierkorb &amp; Aufbewahrungsdauer
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-2xl">
+                  Gelöschte Dokumente werden nicht sofort vernichtet, sondern in den Papierkorb
+                  verschoben. Legen Sie hier fest, nach wie vielen Tagen abgelaufene Dokumente
+                  inklusive ihrer Dateien und Kalendereinträge automatisch endgültig gelöscht werden.
+                </p>
+              </div>
+              <div className="text-right shrink-0">
+                <p className="text-[11px] text-slate-500">Aktive Frist</p>
+                <p className="font-mono text-sm font-semibold text-teal-700 dark:text-teal-400">
+                  {formatTrashRetentionLabel(trashStats?.retentionDays ?? 30)}
+                </p>
+              </div>
+            </div>
+
+            <dl className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-200 dark:border-slate-800 text-xs">
+              <div>
+                <dt className="text-slate-500">Dokumente im Papierkorb</dt>
+                <dd className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                  {(trashStats?.trashedCount ?? 0).toLocaleString('de-DE')}
+                </dd>
+                <dd className="text-[11px] text-slate-500 mt-0.5">
+                  {(trashStats?.expiredCount ?? 0) > 0
+                    ? `${trashStats?.expiredCount} fällig zur Bereinigung`
+                    : 'Alle innerhalb der Frist'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-500">Belegter Speicher</dt>
+                <dd className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                  {formatBytes(trashStats?.totalSizeBytes ?? 0)}
+                </dd>
+                <dd className="text-[11px] text-slate-500 mt-0.5">
+                  Originaldateien &amp; Archiv-PDFs
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-500">Ältester Papierkorb-Eintrag</dt>
+                <dd className="font-mono text-sm font-medium tabular-nums text-slate-900 dark:text-slate-100 mt-1">
+                  {formatTimestampDe(trashStats?.oldestDeletedAt)}
+                </dd>
+                <dd className="text-[11px] text-slate-500 mt-0.5">
+                  Automatische Prüfung stündlich
+                </dd>
+              </div>
+            </dl>
+
+            <div className="grid grid-cols-1 sm:grid-cols-6 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800 items-end">
+              <div className={trashPreset === 'custom' ? 'sm:col-span-4' : 'sm:col-span-6'}>
+                <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
+                  <span>Aufbewahrungsdauer im Papierkorb</span>
+                  {(trashStats?.retentionLockedByEnv || envLocks.TRASH_RETENTION_DAYS) && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
+                      <Lock className="w-3 h-3" /> ENV · Schreibgeschützt
+                    </span>
+                  )}
+                </label>
+                <select
+                  disabled={
+                    !canManageSettings ||
+                    trashBusy !== null ||
+                    Boolean(trashStats?.retentionLockedByEnv || envLocks.TRASH_RETENTION_DAYS)
+                  }
+                  value={trashPreset}
+                  onChange={(e) => setTrashPreset(e.target.value)}
+                  className={`w-full px-3 py-2 text-sm border rounded-lg ${
+                    trashStats?.retentionLockedByEnv || envLocks.TRASH_RETENTION_DAYS
+                      ? 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                      : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700'
+                  }`}
+                >
+                  <option value="7">7 Tage (1 Woche)</option>
+                  <option value="14">14 Tage (2 Wochen)</option>
+                  <option value="30">30 Tage (1 Monat · Standard)</option>
+                  <option value="60">60 Tage (2 Monate)</option>
+                  <option value="90">90 Tage (3 Monate)</option>
+                  <option value="180">180 Tage (6 Monate)</option>
+                  <option value="365">1 Jahr (365 Tage)</option>
+                  <option value="0">Niemals automatisch löschen (nur manuell leeren)</option>
+                  <option value="custom">Benutzerdefiniert (Anzahl Tage festlegen)</option>
+                </select>
+              </div>
+
+              {trashPreset === 'custom' && (
+                <div className="sm:col-span-2">
+                  <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">
+                    Tage (1–3.650)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={3650}
+                    required
+                    disabled={
+                      !canManageSettings ||
+                      trashBusy !== null ||
+                      Boolean(trashStats?.retentionLockedByEnv || envLocks.TRASH_RETENTION_DAYS)
+                    }
+                    value={trashCustomDays}
+                    onChange={(e) => setTrashCustomDays(e.target.value)}
+                    placeholder="30"
+                    className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+              )}
+            </div>
+
+            {lastTrashPurgeResult && (
+              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                Letzte Papierkorb-Bereinigung: {lastTrashPurgeResult.deletedCount} Dokument(e)
+                endgültig gelöscht ({formatBytes(lastTrashPurgeResult.freedBytes)} freigegeben) ·
+                Verbleibend: {lastTrashPurgeResult.remainingCount}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                type="submit"
+                disabled={
+                  !canManageSettings ||
+                  trashBusy !== null ||
+                  Boolean(trashStats?.retentionLockedByEnv || envLocks.TRASH_RETENTION_DAYS)
+                }
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              >
+                {trashBusy === 'save' ? 'Speichere…' : 'Aufbewahrungsdauer speichern'}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  !canManageSettings ||
+                  trashBusy !== null ||
+                  (trashStats?.retentionDays ?? 30) === 0
+                }
+                onClick={() => void handlePurgeExpiredTrash()}
+                title={
+                  (trashStats?.retentionDays ?? 30) === 0
+                    ? 'Bei „Niemals automatisch löschen“ werden keine Dokumente entfernt'
+                    : 'Jetzt alle abgelaufenen Papierkorb-Dokumente endgültig löschen'
+                }
+                className="px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {trashBusy === 'purge'
+                  ? 'Bereinige…'
+                  : 'Abgelaufene Dokumente jetzt bereinigen'}
+              </button>
+            </div>
+          </form>
+
           {/* 1b. E-Mail-Merkliste & Datenbank-Aufbewahrung */}
           <form
             onSubmit={handleSaveEmailLedgerRetention}
@@ -4591,7 +4891,11 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
               </h4>
               <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                 {localImportInspection
-                  ? `${localImportInspection.importableCount} importierbar / ${localImportInspection.files.length} gesamt`
+                  ? `${localImportInspection.importableCount} importierbar / ${localImportInspection.files.length} gesamt${
+                      localImportInspection.subdirectoriesScanned > 0
+                        ? ` · ${localImportInspection.subdirectoriesScanned} Unterordner`
+                        : ''
+                    }`
                   : '—'}
               </span>
             </div>
@@ -4600,7 +4904,7 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
               <div className="px-6 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
                 {localImportLoading
                   ? 'Import-Ordner wird geprüft…'
-                  : 'Keine Dateien im Import-Ordner gefunden. Legen Sie PDF-, Bild- oder Textdateien im angegebenen Verzeichnis ab und klicken Sie auf „Ordner & Rechte prüfen“.'}
+                  : 'Keine Dateien im Import-Ordner (inkl. Unterordnern) gefunden. Legen Sie PDF-, Bild- oder Textdateien im angegebenen Verzeichnis ab und klicken Sie auf „Ordner & Rechte prüfen“.'}
               </div>
             ) : (
               <div className="overflow-x-auto">

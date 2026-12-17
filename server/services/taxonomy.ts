@@ -59,7 +59,7 @@ export async function getReadableDocumentIdsForUser(
   }
 
   const ownedRows = await db.query<{ id: number }>(
-    'SELECT id FROM documents WHERE owner_id = ?',
+    'SELECT id FROM documents WHERE owner_id = ? AND deleted_at IS NULL',
     [user.id]
   );
   const readableIds = new Set<number>(ownedRows.map((r) => Number(r.id)));
@@ -180,21 +180,22 @@ export async function getScopedTaxonomyForUser(
       db.query<ScopedCorrespondent>(
         `SELECT c.id, c.name, c.match_pattern, c.description, COUNT(d.id) AS usage_count
          FROM correspondents c
-         LEFT JOIN documents d ON d.correspondent_id = c.id
+         LEFT JOIN documents d ON d.correspondent_id = c.id AND d.deleted_at IS NULL
          GROUP BY c.id, c.name, c.match_pattern, c.description
          ORDER BY c.name ASC`
       ),
       db.query<ScopedDocumentType>(
         `SELECT dt.id, dt.name, dt.description, COUNT(d.id) AS usage_count
          FROM document_types dt
-         LEFT JOIN documents d ON d.document_type_id = dt.id
+         LEFT JOIN documents d ON d.document_type_id = dt.id AND d.deleted_at IS NULL
          GROUP BY dt.id, dt.name, dt.description
          ORDER BY dt.name ASC`
       ),
       db.query<ScopedTag>(
-        `SELECT t.id, t.name, t.color, COUNT(dt.document_id) AS usage_count
+        `SELECT t.id, t.name, t.color, COUNT(d.id) AS usage_count
          FROM tags t
          LEFT JOIN document_tags dt ON dt.tag_id = t.id
+         LEFT JOIN documents d ON d.id = dt.document_id AND d.deleted_at IS NULL
          GROUP BY t.id, t.name, t.color
          ORDER BY t.name ASC`
       ),
@@ -234,22 +235,23 @@ export async function getScopedTaxonomyForUser(
       db.query<{ correspondent_id: number; cnt: number }>(
         `SELECT correspondent_id, COUNT(*) AS cnt
          FROM documents
-         WHERE id IN (${docPlaceholders}) AND correspondent_id IS NOT NULL
+         WHERE id IN (${docPlaceholders}) AND deleted_at IS NULL AND correspondent_id IS NOT NULL
          GROUP BY correspondent_id`,
         readableDocIds
       ),
       db.query<{ document_type_id: number; cnt: number }>(
         `SELECT document_type_id, COUNT(*) AS cnt
          FROM documents
-         WHERE id IN (${docPlaceholders}) AND document_type_id IS NOT NULL
+         WHERE id IN (${docPlaceholders}) AND deleted_at IS NULL AND document_type_id IS NOT NULL
          GROUP BY document_type_id`,
         readableDocIds
       ),
       db.query<{ tag_id: number; cnt: number }>(
-        `SELECT tag_id, COUNT(*) AS cnt
-         FROM document_tags
-         WHERE document_id IN (${docPlaceholders})
-         GROUP BY tag_id`,
+        `SELECT dt.tag_id, COUNT(*) AS cnt
+         FROM document_tags dt
+         JOIN documents d ON d.id = dt.document_id AND d.deleted_at IS NULL
+         WHERE dt.document_id IN (${docPlaceholders})
+         GROUP BY dt.tag_id`,
         readableDocIds
       ),
     ]);

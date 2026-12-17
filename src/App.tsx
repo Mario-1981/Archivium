@@ -14,6 +14,7 @@ import {
   Settings,
   Shield,
   Sun,
+  Trash2,
   Users,
   X,
 } from 'lucide-react';
@@ -25,8 +26,9 @@ import { CalendarView } from './components/CalendarView';
 import { MailAccountsView } from './components/MailAccountsView';
 import { JobsView } from './components/JobsView';
 import { UsersGroupsView } from './components/UsersGroupsView';
-import { SecuritySystemView } from './components/SecuritySystemView';
+import { SecuritySystemView, type SystemSection } from './components/SecuritySystemView';
 import { UserSettingsView } from './components/UserSettingsView';
+import { TrashView } from './components/TrashView';
 import { UploadModal } from './components/UploadModal';
 import { DocumentDetailModal } from './components/DocumentDetailModal';
 import { TaxonomyManagerModal } from './components/TaxonomyManagerModal';
@@ -54,6 +56,7 @@ type NavKey =
   | 'calendar'
   | 'mail'
   | 'jobs'
+  | 'trash'
   | 'users'
   | 'security'
   | 'account';
@@ -91,6 +94,7 @@ const NAV_ITEMS: Array<{
   { key: 'calendar', label: 'Kalender', icon: Calendar },
   { key: 'mail', label: 'E-Mail-Abruf', icon: Mail },
   { key: 'jobs', label: 'Aufgaben', icon: Activity },
+  { key: 'trash', label: 'Papierkorb', icon: Trash2 },
   { key: 'users', label: 'Benutzer & Gruppen', icon: Users },
   { key: 'security', label: 'System & Verwaltung', icon: Shield },
 ];
@@ -112,12 +116,16 @@ export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [ssoError, setSsoError] = useState<string | null>(null);
   const [activeNav, setActiveNav] = useState<NavKey>('documents');
+  const [securityInitialSection, setSecurityInitialSection] = useState<SystemSection | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [themeMode, setThemeMode] = useState<ThemeMode>(readStoredThemeMode);
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(getSystemPrefersDark);
 
   // Workspace data
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
+  const [trashDocuments, setTrashDocuments] = useState<DocumentRecord[]>([]);
+  const [trashRetentionDays, setTrashRetentionDays] = useState<number>(30);
+  const [trashTotalSizeBytes, setTrashTotalSizeBytes] = useState<number>(0);
   const [correspondents, setCorrespondents] = useState<TaxonomyItem[]>([]);
   const [documentTypes, setDocumentTypes] = useState<TaxonomyItem[]>([]);
   const [tags, setTags] = useState<TagItem[]>([]);
@@ -259,10 +267,24 @@ export default function App() {
         has('documents.manage_all') ||
         has('settings.manage');
 
-      const [docRes, taxRes, calRes, jobRes, userRes, groupRes, sysRes] = await Promise.all([
+      const canReadTrashNow =
+        canReadDocsNow || has('documents.delete') || has('documents.manage_all');
+
+      const [docRes, trashRes, taxRes, calRes, jobRes, userRes, groupRes, sysRes] = await Promise.all([
         canReadDocsNow
           ? apiRequest<{ documents: DocumentRecord[] }>('/api/v1/documents')
           : Promise.resolve({ documents: [] as DocumentRecord[] }),
+        canReadTrashNow
+          ? apiRequest<{
+              documents: DocumentRecord[];
+              retentionDays: number;
+              totalSizeBytes: number;
+            }>('/api/v1/trash')
+          : Promise.resolve({
+              documents: [] as DocumentRecord[],
+              retentionDays: 30,
+              totalSizeBytes: 0,
+            }),
         canReadTaxNow
           ? apiRequest<{
               correspondents: TaxonomyItem[];
@@ -293,6 +315,9 @@ export default function App() {
 
       setUser(meRes.user);
       setDocuments(docRes.documents);
+      setTrashDocuments(trashRes.documents);
+      setTrashRetentionDays(trashRes.retentionDays ?? 30);
+      setTrashTotalSizeBytes(trashRes.totalSizeBytes ?? 0);
       setCorrespondents(taxRes.correspondents);
       setDocumentTypes(taxRes.documentTypes);
       setTags(taxRes.tags);
@@ -421,6 +446,8 @@ export default function App() {
           return canAccessMail;
         case 'jobs':
           return canReadJobs;
+        case 'trash':
+          return canReadDocs || canDeleteDocs;
         case 'users':
           return canManageUsers || canManageGroups;
         case 'security':
@@ -432,6 +459,7 @@ export default function App() {
   }, [
     user,
     canReadDocs,
+    canDeleteDocs,
     canReadCalendar,
     canAccessMail,
     canReadJobs,
@@ -545,7 +573,11 @@ export default function App() {
             const Icon = item.icon;
             const isActive = activeNav === item.key;
             const countText =
-              item.key === 'jobs' && activeJobCount > 0 ? String(activeJobCount) : null;
+              item.key === 'jobs' && activeJobCount > 0
+                ? String(activeJobCount)
+                : item.key === 'trash' && trashDocuments.length > 0
+                  ? String(trashDocuments.length)
+                  : null;
             return (
               <button
                 key={item.key}
@@ -764,6 +796,21 @@ export default function App() {
             />
           )}
 
+          {activeNav === 'trash' && (canReadDocs || canDeleteDocs) && (
+            <TrashView
+              documents={trashDocuments}
+              retentionDays={trashRetentionDays}
+              totalSizeBytes={trashTotalSizeBytes}
+              loading={dataLoading && trashDocuments.length === 0}
+              canManageSettings={canManageSettings}
+              onRefresh={() => void loadWorkspaceData()}
+              onOpenRetentionSettings={() => {
+                setSecurityInitialSection('database');
+                setActiveNav('security');
+              }}
+            />
+          )}
+
           {activeNav === 'users' && (canManageUsers || canManageGroups) && (
             <UsersGroupsView
               users={users}
@@ -784,6 +831,8 @@ export default function App() {
               canManageSettings={canManageSettings}
               canManageDocuments={canManageAllDocs}
               systemSettings={systemSettings}
+              initialSection={securityInitialSection}
+              onConsumeInitialSection={() => setSecurityInitialSection(null)}
               onRefreshAll={() => void loadWorkspaceData()}
             />
           )}

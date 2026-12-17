@@ -161,6 +161,8 @@ CREATE TABLE IF NOT EXISTS documents (
   ai_summary TEXT NOT NULL DEFAULT '',
   ai_categorized INTEGER NOT NULL DEFAULT 0,
   embedding_json TEXT,
+  deleted_at TEXT,
+  deleted_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -504,11 +506,14 @@ CREATE TABLE IF NOT EXISTS documents (
   ai_summary TEXT NOT NULL DEFAULT '',
   ai_categorized TINYINT(1) NOT NULL DEFAULT 0,
   embedding_json LONGTEXT NULL,
+  deleted_at DATETIME NULL,
+  deleted_by BIGINT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   CONSTRAINT fk_doc_owner FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE SET NULL,
   CONSTRAINT fk_doc_correspondent FOREIGN KEY (correspondent_id) REFERENCES correspondents(id) ON DELETE SET NULL,
   CONSTRAINT fk_doc_type FOREIGN KEY (document_type_id) REFERENCES document_types(id) ON DELETE SET NULL,
+  INDEX idx_doc_deleted_at (deleted_at),
   FULLTEXT KEY ft_doc_content (title, ocr_raw_text, ocr_verified_text, ai_summary)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1469,6 +1474,14 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
       if (!docNames.has('archive_size')) {
         await adapter.exec('ALTER TABLE documents ADD COLUMN archive_size INTEGER NOT NULL DEFAULT 0');
       }
+      if (!docNames.has('deleted_at')) {
+        await adapter.exec('ALTER TABLE documents ADD COLUMN deleted_at TEXT');
+      }
+      if (!docNames.has('deleted_by')) {
+        await adapter.exec(
+          'ALTER TABLE documents ADD COLUMN deleted_by INTEGER REFERENCES users(id) ON DELETE SET NULL'
+        );
+      }
     }
 
     // 9. Ensure email_accounts has inline invoice/document email-to-PDF detection settings
@@ -1710,6 +1723,12 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
     }
     if (!docColNamesMaria.has('archive_size')) {
       await adapter.exec('ALTER TABLE documents ADD COLUMN archive_size BIGINT NOT NULL DEFAULT 0');
+    }
+    if (!docColNamesMaria.has('deleted_at')) {
+      await adapter.exec('ALTER TABLE documents ADD COLUMN deleted_at DATETIME NULL');
+    }
+    if (!docColNamesMaria.has('deleted_by')) {
+      await adapter.exec('ALTER TABLE documents ADD COLUMN deleted_by BIGINT NULL');
     }
   }
 

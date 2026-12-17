@@ -1065,7 +1065,7 @@ export async function ingestMailItemAsDocuments(
     for (const att of validAttachments) {
       const rawChecksum = crypto.createHash('sha256').update(att.buffer).digest('hex').slice(0, 16);
       const existingRawDup = await db.get<{ id: number }>(
-        'SELECT id FROM documents WHERE owner_id = ? AND checksum = ?',
+        'SELECT id FROM documents WHERE owner_id = ? AND checksum = ? AND deleted_at IS NULL',
         [account.owner_id, rawChecksum]
       );
       if (existingRawDup) {
@@ -1102,7 +1102,7 @@ export async function ingestMailItemAsDocuments(
       const checksum = crypto.createHash('sha256').update(finalBuffer).digest('hex').slice(0, 16);
       if (checksum !== rawChecksum) {
         const existingDecryptedDup = await db.get<{ id: number }>(
-          'SELECT id FROM documents WHERE owner_id = ? AND checksum = ?',
+          'SELECT id FROM documents WHERE owner_id = ? AND checksum = ? AND deleted_at IS NULL',
           [account.owner_id, checksum]
         );
         if (existingDecryptedDup) {
@@ -1252,7 +1252,7 @@ export async function ingestMailItemAsDocuments(
     .slice(0, 16);
 
   const existingDup = await db.get<{ id: number }>(
-    'SELECT id FROM documents WHERE owner_id = ? AND checksum = ?',
+    'SELECT id FROM documents WHERE owner_id = ? AND checksum = ? AND deleted_at IS NULL',
     [account.owner_id, checksum]
   );
   if (existingDup) {

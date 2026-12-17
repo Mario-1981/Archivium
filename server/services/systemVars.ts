@@ -78,6 +78,7 @@ export type AppSettingEnvKey =
   | 'AI_TRUNCATE_STRATEGY'
   | 'OCR_LANGUAGE'
   | 'EMAIL_LEDGER_RETENTION_DAYS'
+  | 'TRASH_RETENTION_DAYS'
   | 'AUTH_LOCAL_LOGIN_ENABLED';
 
 const APP_SETTING_KEY_MAP: Record<
@@ -114,6 +115,7 @@ const APP_SETTING_KEY_MAP: Record<
   AI_TRUNCATE_STRATEGY: { dbKey: 'ai_truncate_strategy', defaultValue: 'head_tail' },
   OCR_LANGUAGE: { dbKey: 'ocr_language', defaultValue: 'deu+eng' },
   EMAIL_LEDGER_RETENTION_DAYS: { dbKey: 'email_ledger_retention_days', defaultValue: '0' },
+  TRASH_RETENTION_DAYS: { dbKey: 'trash_retention_days', defaultValue: '30' },
   AUTH_LOCAL_LOGIN_ENABLED: { dbKey: 'auth_local_login_enabled', defaultValue: 'true' },
 };
 
@@ -267,6 +269,7 @@ export function getAllEnvLocks(): Record<string, boolean> {
     AI_TRUNCATE_STRATEGY: isEnvVarSet('AI_TRUNCATE_STRATEGY'),
     OCR_LANGUAGE: isEnvVarSet('OCR_LANGUAGE'),
     EMAIL_LEDGER_RETENTION_DAYS: isEnvVarSet('EMAIL_LEDGER_RETENTION_DAYS'),
+    TRASH_RETENTION_DAYS: isEnvVarSet('TRASH_RETENTION_DAYS'),
     OPENAI_API_KEY: isEnvVarSet('OPENAI_API_KEY'),
     OLLAMA_API_KEY: isEnvVarSet('OLLAMA_API_KEY'),
     SSO_CLIENT_SECRET: isEnvVarSet('SSO_CLIENT_SECRET'),
@@ -321,6 +324,7 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
   const aiTruncateStrategy = resolveEffectiveAppSetting('AI_TRUNCATE_STRATEGY', settings);
   const ocrLang = resolveEffectiveAppSetting('OCR_LANGUAGE', settings);
   const emailLedgerRetention = resolveEffectiveAppSetting('EMAIL_LEDGER_RETENTION_DAYS', settings);
+  const trashRetention = resolveEffectiveAppSetting('TRASH_RETENTION_DAYS', settings);
 
   const envLockReason = 'Über Server-Umgebungsvariable (ENV) vorgegeben — schreibgeschützt.';
   const secretOnlyReason =
@@ -582,6 +586,22 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
       readOnlyReason: emailLedgerRetention.lockedByEnv ? envLockReason : null,
       defaultValue: '0',
       placeholder: '0 (für immer)',
+    },
+    {
+      key: 'TRASH_RETENTION_DAYS',
+      label: 'Papierkorb-Aufbewahrungsdauer (Tage)',
+      description:
+        'Wie lange gelöschte Dokumente im Papierkorb verbleiben, bevor sie automatisch endgültig gelöscht werden (0 = niemals automatisch leeren, Standard: 30 Tage, 1–3650 Tage).',
+      category: 'database',
+      inputType: 'number',
+      value: trashRetention.value,
+      isSet: Boolean(trashRetention.value),
+      source: trashRetention.source,
+      lockedByEnv: trashRetention.lockedByEnv,
+      readOnly: trashRetention.lockedByEnv,
+      readOnlyReason: trashRetention.lockedByEnv ? envLockReason : null,
+      defaultValue: '30',
+      placeholder: '30',
     },
 
     // --- KI & OCR ---
@@ -1138,6 +1158,7 @@ export async function updateSystemVariables(
     'AI_TRUNCATE_STRATEGY',
     'OCR_LANGUAGE',
     'EMAIL_LEDGER_RETENTION_DAYS',
+    'TRASH_RETENTION_DAYS',
     'AUTH_LOCAL_LOGIN_ENABLED',
   ];
 
@@ -1193,6 +1214,17 @@ export async function updateSystemVariables(
         );
       }
       await upsertAppSetting(db, 'email_ledger_retention_days', String(n));
+      continue;
+    }
+
+    if (envKey === 'TRASH_RETENTION_DAYS') {
+      const n = strVal === '' ? 30 : Number(strVal);
+      if (!Number.isInteger(n) || (n !== 0 && (n < 1 || n > 3650))) {
+        throw new Error(
+          'TRASH_RETENTION_DAYS muss 0 (niemals automatisch löschen) oder eine ganze Zahl zwischen 1 und 3650 Tagen sein.'
+        );
+      }
+      await upsertAppSetting(db, 'trash_retention_days', String(n));
       continue;
     }
 

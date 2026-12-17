@@ -61,10 +61,22 @@ import {
   type StorageDriver,
 } from './server/services/storage.ts';
 import {
+  cleanupEmptyImportSubdirectories,
   inspectLocalImportDirectory,
+  resolveSafeImportFilePath,
   saveConfiguredLocalImportDir,
   validateLocalImportPath,
 } from './server/services/localImport.ts';
+import {
+  computeTrashExpiryIso,
+  formatSqlUtcTimestamp,
+  getTrashStats,
+  loadEffectiveTrashRetentionConfig,
+  parseTrashRetentionDays,
+  permanentlyDeleteDocument,
+  purgeExpiredTrashDocuments,
+  runPeriodicTrashPurge,
+} from './server/services/trash.ts';
 import {
   ALL_PERMISSIONS,
   assertSafeExternalUrl,
@@ -653,12 +665,16 @@ async function enrichDocuments(
       }
     }
 
+    const deletedById = d.deleted_by ? Number(d.deleted_by) : null;
+    const deletedByUser = deletedById ? userMap.get(deletedById) : null;
+
     return {
       ...rest,
       has_embedding: Boolean(_ignored),
       owner_name: owner?.display_name || 'Nicht zugewiesen',
       owner_username: owner?.username || null,
       owner_email: owner?.email || null,
+      deleted_by_name: deletedByUser?.display_name || null,
       correspondent_name: d.correspondent_id ? corrMap.get(Number(d.correspondent_id)) || null : null,
       document_type_name: d.document_type_id ? typeMap.get(Number(d.document_type_id)) || null : null,
       tags: tagsByDoc.get(id) || [],
@@ -2312,7 +2328,7 @@ async function startServer(): Promise<void> {
     const tagId = req.query.tagId ? Number(req.query.tagId) : null;
     const ocrStatus = typeof req.query.ocrStatus === 'string' ? req.query.ocrStatus : '';
 
-    const clauses: string[] = [];
+    const clauses: string[] = ['d.deleted_at IS NULL'];
     const params: unknown[] = [];
 
     if (q) {
@@ -2925,6 +2941,10 @@ async function startServer(): Promise<void> {
       res.status(404).json({ error: 'Dokument nicht gefunden.' });
       return;
     }
+    if (row.deleted_at && !(await canAccessDocument(db, req.user!, id, 'delete'))) {
+      res.status(403).json({ error: 'Dokument befindet sich im Papierkorb.' });
+      return;
+    }
     const [document] = await enrichDocuments(db, [row], req.user!);
     const jobs = await db.query(
       'SELECT * FROM async_jobs WHERE document_id = ? ORDER BY id DESC LIMIT 15',
@@ -2964,6 +2984,12 @@ async function startServer(): Promise<void> {
     const current = await db.get<Record<string, unknown>>('SELECT * FROM documents WHERE id = ?', [id]);
     if (!current) {
       res.status(404).json({ error: 'Dokument nicht gefunden.' });
+      return;
+    }
+    if (current.deleted_at) {
+      res.status(409).json({
+        error: 'Dokument befindet sich im Papierkorb. Bitte zuerst wiederherstellen.',
+      });
       return;
     }
 
@@ -3156,6 +3182,12 @@ async function startServer(): Promise<void> {
       res.status(404).json({ error: 'Dokument nicht gefunden.' });
       return;
     }
+    if (current.deleted_at) {
+      res.status(409).json({
+        error: 'Dokument befindet sich im Papierkorb. Bitte zuerst wiederherstellen.',
+      });
+      return;
+    }
 
     const needsTaxonomyCheck =
       (d.correspondentId !== undefined && d.correspondentId !== null) ||
@@ -3271,34 +3303,233 @@ async function startServer(): Promise<void> {
   });
 
   app.delete('/api/v1/documents/:id', requireAuth, async (req: AuthedRequest, res) => {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id)) {
-      res.status(400).json({ error: 'Ungültige Dokument-ID.' });
-      return;
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Ungültige Dokument-ID.' });
+        return;
+      }
+      if (!(await canAccessDocument(db, req.user!, id, 'delete'))) {
+        res.status(403).json({ error: 'Keine Berechtigung zum Löschen dieses Dokuments.' });
+        return;
+      }
+      const row = await db.get<{ id: number; deleted_at: string | null }>(
+        'SELECT id, deleted_at FROM documents WHERE id = ?',
+        [id]
+      );
+      if (!row) {
+        res.status(404).json({ error: 'Dokument nicht gefunden.' });
+        return;
+      }
+      const retentionCfg = await loadEffectiveTrashRetentionConfig(db);
+      if (row.deleted_at) {
+        res.json({
+          ok: true,
+          trashed: true,
+          alreadyTrashed: true,
+          deleted_at: row.deleted_at,
+          retentionDays: retentionCfg.retentionDays,
+          expires_at: computeTrashExpiryIso(row.deleted_at, retentionCfg.retentionDays),
+        });
+        return;
+      }
+      const deletedAt = formatSqlUtcTimestamp(new Date());
+      await db.run(
+        'UPDATE documents SET deleted_at = ?, deleted_by = ?, updated_at = ? WHERE id = ?',
+        [deletedAt, req.user!.id, deletedAt, id]
+      );
+      res.json({
+        ok: true,
+        trashed: true,
+        deleted_at: deletedAt,
+        retentionDays: retentionCfg.retentionDays,
+        expires_at: computeTrashExpiryIso(deletedAt, retentionCfg.retentionDays),
+      });
+    } catch (err: unknown) {
+      console.error('Move document to trash error:', err);
+      res.status(500).json({ error: 'Dokument konnte nicht in den Papierkorb verschoben werden.' });
     }
-    if (!(await canAccessDocument(db, req.user!, id, 'delete'))) {
-      res.status(403).json({ error: 'Keine Berechtigung zum Löschen dieses Dokuments.' });
-      return;
+  });
+
+  // =========================================================================
+  // Papierkorb (Trash): List, Restore, Permanent Delete & Empty
+  // =========================================================================
+
+  app.get(
+    '/api/v1/trash',
+    requireAuth,
+    requireAnyPermission([
+      'documents.read',
+      'documents.read_all',
+      'documents.delete',
+      'documents.manage_all',
+    ]),
+    async (req: AuthedRequest, res) => {
+      try {
+        const rows = await db.query<Record<string, unknown>>(
+          'SELECT d.* FROM documents d WHERE d.deleted_at IS NOT NULL ORDER BY d.deleted_at DESC, d.id DESC'
+        );
+        const allowed: Array<Record<string, unknown>> = [];
+        let totalSizeBytes = 0;
+        for (const row of rows) {
+          if (await canAccessDocument(db, req.user!, Number(row.id), 'delete')) {
+            allowed.push(row);
+            totalSizeBytes +=
+              Math.max(0, Number(row.file_size || 0)) +
+              Math.max(0, Number(row.archive_size || 0));
+          }
+        }
+        const retentionCfg = await loadEffectiveTrashRetentionConfig(db);
+        const enriched = await enrichDocuments(db, allowed, req.user!);
+        const documents = enriched.map((doc) => ({
+          ...doc,
+          expires_at: computeTrashExpiryIso(
+            typeof doc.deleted_at === 'string' ? doc.deleted_at : null,
+            retentionCfg.retentionDays
+          ),
+        }));
+        res.json({
+          documents,
+          retentionDays: retentionCfg.retentionDays,
+          retentionLockedByEnv: retentionCfg.lockedByEnv,
+          totalSizeBytes,
+        });
+      } catch (err: unknown) {
+        console.error('List trash error:', err);
+        res.status(500).json({ error: 'Papierkorb konnte nicht geladen werden.' });
+      }
     }
-    const row = await db.get<{ stored_filename: string | null; archive_filename: string | null }>(
-      'SELECT stored_filename, archive_filename FROM documents WHERE id = ?',
-      [id]
-    );
-    if (row?.stored_filename) {
-      await deleteDocumentFile('uploads', row.stored_filename);
+  );
+
+  app.post('/api/v1/trash/:id/restore', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Ungültige Dokument-ID.' });
+        return;
+      }
+      if (!(await canAccessDocument(db, req.user!, id, 'delete'))) {
+        res.status(403).json({ error: 'Keine Berechtigung zum Wiederherstellen dieses Dokuments.' });
+        return;
+      }
+      const row = await db.get<{ id: number; deleted_at: string | null }>(
+        'SELECT id, deleted_at FROM documents WHERE id = ?',
+        [id]
+      );
+      if (!row) {
+        res.status(404).json({ error: 'Dokument nicht gefunden.' });
+        return;
+      }
+      if (!row.deleted_at) {
+        res.status(400).json({ error: 'Dokument befindet sich nicht im Papierkorb.' });
+        return;
+      }
+      const nowSql = formatSqlUtcTimestamp(new Date());
+      await db.run(
+        'UPDATE documents SET deleted_at = NULL, deleted_by = NULL, updated_at = ? WHERE id = ?',
+        [nowSql, id]
+      );
+      const restored = await db.get<Record<string, unknown>>(
+        'SELECT * FROM documents WHERE id = ?',
+        [id]
+      );
+      const [document] = restored ? await enrichDocuments(db, [restored], req.user!) : [];
+      res.json({ ok: true, document });
+    } catch (err: unknown) {
+      console.error('Restore trash document error:', err);
+      res.status(500).json({ error: 'Dokument konnte nicht wiederhergestellt werden.' });
     }
-    if (row?.archive_filename) {
-      await removeArchivePdfFile(row.archive_filename);
+  });
+
+  app.delete('/api/v1/trash/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Ungültige Dokument-ID.' });
+        return;
+      }
+      if (!(await canAccessDocument(db, req.user!, id, 'delete'))) {
+        res.status(403).json({
+          error: 'Keine Berechtigung zum endgültigen Löschen dieses Dokuments.',
+        });
+        return;
+      }
+      const row = await db.get<{ id: number; deleted_at: string | null }>(
+        'SELECT id, deleted_at FROM documents WHERE id = ?',
+        [id]
+      );
+      if (!row) {
+        res.status(404).json({ error: 'Dokument nicht gefunden.' });
+        return;
+      }
+      if (!row.deleted_at) {
+        res.status(400).json({
+          error: 'Dokument muss zuerst in den Papierkorb verschoben werden.',
+        });
+        return;
+      }
+      const result = await permanentlyDeleteDocument(db, id);
+      res.json({ ok: true, permanentlyDeleted: result.deleted, freedBytes: result.freedBytes });
+    } catch (err: unknown) {
+      console.error('Permanent delete trash document error:', err);
+      res.status(500).json({ error: 'Dokument konnte nicht endgültig gelöscht werden.' });
     }
-    await db.run('DELETE FROM calendar_events WHERE document_id = ?', [id]);
-    await db.run('DELETE FROM documents WHERE id = ?', [id]);
-    res.json({ ok: true });
+  });
+
+  app.post('/api/v1/trash/empty', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const schema = z.object({
+        ids: z.array(z.number().int().positive()).max(500).optional(),
+      });
+      const parsed = schema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Anfrage zum Leeren des Papierkorbs.' });
+        return;
+      }
+
+      const candidateRows = await db.query<{ id: number }>(
+        'SELECT id FROM documents WHERE deleted_at IS NOT NULL ORDER BY deleted_at ASC'
+      );
+      const filterSet =
+        parsed.data.ids && parsed.data.ids.length > 0 ? new Set(parsed.data.ids) : null;
+
+      let deletedCount = 0;
+      let freedBytes = 0;
+      for (const row of candidateRows) {
+        const docId = Number(row.id);
+        if (filterSet && !filterSet.has(docId)) continue;
+        if (!(await canAccessDocument(db, req.user!, docId, 'delete'))) continue;
+        const result = await permanentlyDeleteDocument(db, docId);
+        if (result.deleted) {
+          deletedCount += 1;
+          freedBytes += result.freedBytes;
+        }
+      }
+      res.json({ ok: true, deletedCount, freedBytes });
+    } catch (err: unknown) {
+      console.error('Empty trash error:', err);
+      res.status(500).json({ error: 'Papierkorb konnte nicht geleert werden.' });
+    }
   });
 
   app.post('/api/v1/documents/:id/archive-pdf', requireAuth, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || !(await canAccessDocument(db, req.user!, id, 'write'))) {
       res.status(403).json({ error: 'Keine Berechtigung zum Erzeugen der Archiv-PDF.' });
+      return;
+    }
+    const existingDoc = await db.get<{ deleted_at: string | null }>(
+      'SELECT deleted_at FROM documents WHERE id = ?',
+      [id]
+    );
+    if (!existingDoc) {
+      res.status(404).json({ error: 'Dokument nicht gefunden.' });
+      return;
+    }
+    if (existingDoc.deleted_at) {
+      res.status(409).json({
+        error: 'Dokument befindet sich im Papierkorb. Bitte zuerst wiederherstellen.',
+      });
       return;
     }
     try {
@@ -3328,12 +3559,17 @@ async function startServer(): Promise<void> {
       mime_type: string;
       ocr_verified_text: string;
       ocr_raw_text: string;
+      deleted_at: string | null;
     }>(
-      'SELECT stored_filename, archive_filename, original_filename, mime_type, ocr_verified_text, ocr_raw_text FROM documents WHERE id = ?',
+      'SELECT stored_filename, archive_filename, original_filename, mime_type, ocr_verified_text, ocr_raw_text, deleted_at FROM documents WHERE id = ?',
       [id]
     );
     if (!row) {
       res.status(404).json({ error: 'Dokument nicht gefunden.' });
+      return;
+    }
+    if (row.deleted_at && !(await canAccessDocument(db, req.user!, id, 'delete'))) {
+      res.status(403).json({ error: 'Dokument befindet sich im Papierkorb.' });
       return;
     }
 
@@ -3447,6 +3683,20 @@ async function startServer(): Promise<void> {
       res.status(403).json({ error: 'Keine Berechtigung zur Verarbeitung.' });
       return;
     }
+    const existingDoc = await db.get<{ deleted_at: string | null }>(
+      'SELECT deleted_at FROM documents WHERE id = ?',
+      [id]
+    );
+    if (!existingDoc) {
+      res.status(404).json({ error: 'Dokument nicht gefunden.' });
+      return;
+    }
+    if (existingDoc.deleted_at) {
+      res.status(409).json({
+        error: 'Dokument befindet sich im Papierkorb. Bitte zuerst wiederherstellen.',
+      });
+      return;
+    }
     const schema = z.object({
       jobs: z
         .array(
@@ -3508,12 +3758,18 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const currentDoc = await db.get<{ owner_id: number | null }>(
-      'SELECT owner_id FROM documents WHERE id = ?',
+    const currentDoc = await db.get<{ owner_id: number | null; deleted_at: string | null }>(
+      'SELECT owner_id, deleted_at FROM documents WHERE id = ?',
       [id]
     );
     if (!currentDoc) {
       res.status(404).json({ error: 'Dokument nicht gefunden.' });
+      return;
+    }
+    if (currentDoc.deleted_at) {
+      res.status(409).json({
+        error: 'Dokument befindet sich im Papierkorb. Bitte zuerst wiederherstellen.',
+      });
       return;
     }
 
@@ -3658,7 +3914,7 @@ async function startServer(): Promise<void> {
     const aiStatus = await getAiRuntimeStatus(db);
 
     const allDocs = await db.query<Record<string, unknown>>(
-      'SELECT * FROM documents ORDER BY created_at DESC'
+      'SELECT * FROM documents WHERE deleted_at IS NULL ORDER BY created_at DESC'
     );
     const accessible: Array<Record<string, unknown>> = [];
     for (const d of allDocs) {
@@ -3801,6 +4057,7 @@ async function startServer(): Promise<void> {
        FROM calendar_events e
        LEFT JOIN documents d ON d.id = e.document_id
        LEFT JOIN calendar_sync_sources s ON s.id = e.sync_source_id
+       WHERE e.document_id IS NULL OR d.deleted_at IS NULL
        ORDER BY e.event_date ASC, e.event_time ASC`
     );
 
@@ -6594,6 +6851,7 @@ async function startServer(): Promise<void> {
     const settings = await getSettingMap(db);
     const envLocks = getAllEnvLocks();
     const emailLedger = canManageSettings ? await getEmailLedgerStats(db) : undefined;
+    const trash = canManageSettings ? await getTrashStats(db) : undefined;
     const storage = canManageSettings ? getStoragePublicStatus() : undefined;
     const secretVault = getSecretVaultStatus();
     const localLogin = canManageSettings ? resolveLocalLoginPolicyFromSettings(settings) : undefined;
@@ -6603,6 +6861,7 @@ async function startServer(): Promise<void> {
       secretVault,
       localLogin,
       emailLedger,
+      trash,
       ai,
       envLocks,
       settings: {
@@ -6641,6 +6900,11 @@ async function startServer(): Promise<void> {
         email_ledger_retention_days: canManageSettings
           ? parseEmailLedgerRetentionDays(
               resolveEffectiveAppSetting('EMAIL_LEDGER_RETENTION_DAYS', settings).value
+            )
+          : undefined,
+        trash_retention_days: canManageSettings
+          ? parseTrashRetentionDays(
+              resolveEffectiveAppSetting('TRASH_RETENTION_DAYS', settings).value
             )
           : undefined,
       },
@@ -7271,15 +7535,15 @@ async function startServer(): Promise<void> {
         let deletedCount = 0;
 
         for (const entry of importableFiles) {
-          const safeName = path.basename(entry.name);
-          const fullPath = path.resolve(inspection.resolvedPath, safeName);
-          if (
-            safeName !== entry.name ||
-            !fullPath.startsWith(inspection.resolvedPath + path.sep)
-          ) {
-            errors.push(`Ungültiger Dateipfad übersprungen: „${entry.name}“.`);
+          const resolvedEntry = await resolveSafeImportFilePath(
+            inspection.resolvedPath,
+            entry.name
+          );
+          if (!resolvedEntry.ok) {
+            errors.push(resolvedEntry.error);
             continue;
           }
+          const { fullPath, fileName } = resolvedEntry;
 
           let storedFilename: string | null = null;
           let insertedDocId: number | null = null;
@@ -7301,7 +7565,7 @@ async function startServer(): Promise<void> {
               continue;
             }
 
-            const originalFilename = safeName.replace(/[\r\n\0]/g, '').slice(0, 240);
+            const originalFilename = fileName.replace(/[\r\n\0]/g, '').slice(0, 240);
             const magicMime = detectMimeFromMagicBytes(fileBufferToStore);
             let mimeType =
               magicMime || inferMimeFromFilename(originalFilename, 'application/octet-stream');
@@ -7390,7 +7654,7 @@ async function startServer(): Promise<void> {
               const uMsg =
                 unlinkErr instanceof Error ? unlinkErr.message : 'Unbekannter Löschfehler.';
               errors.push(
-                `„${originalFilename}“ wurde als ${asn} importiert, aber die Quelldatei konnte nicht gelöscht werden: ${uMsg}`
+                `„${entry.name}“ wurde als ${asn} importiert, aber die Quelldatei konnte nicht gelöscht werden: ${uMsg}`
               );
             }
 
@@ -7410,6 +7674,10 @@ async function startServer(): Promise<void> {
               fileErr instanceof Error ? fileErr.message : 'Unbekannter Importfehler.';
             errors.push(`„${entry.name}“ konnte nicht importiert werden (Quelldatei unverändert): ${fMsg}`);
           }
+        }
+
+        if (deletedCount > 0) {
+          await cleanupEmptyImportSubdirectories(inspection.resolvedPath).catch(() => {});
         }
 
         const afterInspection = await inspectLocalImportDirectory(db, {
@@ -7483,6 +7751,14 @@ async function startServer(): Promise<void> {
             message: 'Speicherfrist muss 0 (für immer) oder zwischen 7 und 36500 Tagen liegen.',
           })
           .optional(),
+        trash_retention_days: z.coerce
+          .number()
+          .int()
+          .refine((v) => v === 0 || (v >= 1 && v <= 3650), {
+            message:
+              'Papierkorb-Aufbewahrungsdauer muss 0 (niemals automatisch löschen) oder zwischen 1 und 3650 Tagen liegen.',
+          })
+          .optional(),
         auth_local_login_enabled: z.boolean().optional(),
       });
       const parsed = schema.safeParse(req.body);
@@ -7497,6 +7773,17 @@ async function startServer(): Promise<void> {
       ) {
         res.status(403).json({
           error: 'Nur Administratoren (settings.manage) dürfen die E-Mail-Speicherfrist ändern.',
+        });
+        return;
+      }
+
+      if (
+        parsed.data.trash_retention_days !== undefined &&
+        !hasPermission(req.user!, 'settings.manage')
+      ) {
+        res.status(403).json({
+          error:
+            'Nur Administratoren (settings.manage) dürfen die Papierkorb-Aufbewahrungsdauer ändern.',
         });
         return;
       }
@@ -7536,6 +7823,7 @@ async function startServer(): Promise<void> {
         ai_embedding_max_tokens: 'AI_EMBEDDING_MAX_TOKENS',
         ai_truncate_strategy: 'AI_TRUNCATE_STRATEGY',
         email_ledger_retention_days: 'EMAIL_LEDGER_RETENTION_DAYS',
+        trash_retention_days: 'TRASH_RETENTION_DAYS',
         auth_local_login_enabled: 'AUTH_LOCAL_LOGIN_ENABLED',
       };
       const skippedEnvLocked: string[] = [];
@@ -7601,6 +7889,9 @@ async function startServer(): Promise<void> {
       const emailLedger = hasPermission(req.user!, 'settings.manage')
         ? await getEmailLedgerStats(db)
         : undefined;
+      const trash = hasPermission(req.user!, 'settings.manage')
+        ? await getTrashStats(db)
+        : undefined;
       const localLogin = hasPermission(req.user!, 'settings.manage')
         ? await getLocalLoginPolicy(db)
         : undefined;
@@ -7608,6 +7899,7 @@ async function startServer(): Promise<void> {
         ok: true,
         ai,
         emailLedger,
+        trash,
         localLogin,
         secretVault: getSecretVaultStatus(),
         skippedEnvLocked,
@@ -7627,6 +7919,23 @@ async function startServer(): Promise<void> {
       } catch (err: unknown) {
         const msg =
           err instanceof Error ? err.message : 'Bereinigung der E-Mail-Merkliste fehlgeschlagen.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/system/trash/purge',
+    requireAuth,
+    requirePermission('settings.manage'),
+    async (_req, res) => {
+      try {
+        const result = await purgeExpiredTrashDocuments(db);
+        const trash = await getTrashStats(db);
+        res.json({ ok: true, result, trash });
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error ? err.message : 'Bereinigung des Papierkorbs fehlgeschlagen.';
         res.status(500).json({ error: msg });
       }
     }
@@ -8804,7 +9113,7 @@ async function startServer(): Promise<void> {
     });
   }
 
-  // Periodic auto-sync for enabled external calendars, IMAP email accounts & email ledger retention purge
+  // Periodic auto-sync for enabled external calendars, IMAP email accounts, email ledger & trash retention purge
   const backgroundSyncTimer = setInterval(() => {
     void runDueCalendarSyncs(db).catch((err) => {
       console.warn('Scheduled calendar sync tick error:', err);
@@ -8814,6 +9123,9 @@ async function startServer(): Promise<void> {
     });
     void runPeriodicEmailLedgerPurge(db).catch((err) => {
       console.warn('Scheduled email ledger retention purge error:', err);
+    });
+    void runPeriodicTrashPurge(db).catch((err) => {
+      console.warn('Scheduled trash retention purge error:', err);
     });
   }, 60 * 1000);
   backgroundSyncTimer.unref();

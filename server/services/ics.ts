@@ -785,6 +785,7 @@ async function pushLocalEventsToCalDav(
      LEFT JOIN documents d ON d.id = e.document_id
      WHERE e.sync_source_id IS NULL
        AND e.status != 'dismissed'
+       AND (e.document_id IS NULL OR d.deleted_at IS NULL)
      ORDER BY e.event_date ASC`
   );
 

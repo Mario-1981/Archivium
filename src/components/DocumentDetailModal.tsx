@@ -1501,7 +1501,7 @@ export function DocumentDetailModal({
                     className="px-3.5 py-2 text-xs font-medium text-red-700 dark:text-red-400 border border-red-200 dark:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    Dokument löschen
+                    In den Papierkorb
                   </button>
                 ) : (
                   <span />
