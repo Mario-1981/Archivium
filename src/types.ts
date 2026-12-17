@@ -408,6 +408,7 @@ export interface OidcProviderTestReport {
   tokenEndpoint: string;
   jwksUri: string;
   userinfoEndpoint: string | null;
+  endSessionEndpoint?: string | null;
   pkceS256Supported: boolean;
   advertisedAlgorithms: string[];
   compatibleAlgorithms: string[];

@@ -534,6 +534,7 @@ export function MailAccountsView({
   // Live IMAP test & folder discovery inside modal
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ImapTestResult | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
   const [discoveredFolders, setDiscoveredFolders] = useState<ImapFolderInfo[]>([]);
   const [folderSearch, setFolderSearch] = useState('');
   const [manualFolderDraft, setManualFolderDraft] = useState('');
@@ -628,6 +629,7 @@ export function MailAccountsView({
     setSelectedPresetHint(preset?.hint || null);
     setFormError(null);
     setTestResult(null);
+    setTestError(null);
     setDiscoveredFolders([]);
     setFolderSearch('');
     setManualFolderDraft('');
@@ -674,6 +676,7 @@ export function MailAccountsView({
     setSelectedPresetHint(null);
     setFormError(null);
     setTestResult(null);
+    setTestError(null);
     setDiscoveredFolders([]);
     setFolderSearch('');
     setManualFolderDraft('');
@@ -855,6 +858,7 @@ export function MailAccountsView({
   async function handleTestConnection() {
     setTesting(true);
     setFormError(null);
+    setTestError(null);
     setTestResult(null);
     try {
       const effectiveFolderString = manualFolderDraft.trim()
@@ -865,10 +869,10 @@ export function MailAccountsView({
         method: 'POST',
         body: JSON.stringify({
           account_id: form.id || undefined,
-          imap_host: form.imap_host,
-          imap_port: form.imap_port,
+          imap_host: form.imap_host.trim(),
+          imap_port: Number(form.imap_port) || 993,
           imap_security: form.imap_security,
-          imap_username: form.imap_username,
+          imap_username: form.imap_username.trim(),
           password: form.password || undefined,
           folder: effectiveFolderString,
         }),
@@ -877,7 +881,7 @@ export function MailAccountsView({
       setDiscoveredFolders(res.folders);
       setFolderSearch('');
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Verbindungstest fehlgeschlagen.');
+      setTestError(err instanceof Error ? err.message : 'Verbindungstest fehlgeschlagen.');
     } finally {
       setTesting(false);
     }
@@ -2095,7 +2099,8 @@ export function MailAccountsView({
                         ...prev,
                         email_address: e.target.value,
                         imap_username:
-                          !isFieldDisabledForViewer('imap_username') && !prev.imap_username
+                          !isFieldDisabledForViewer('imap_username') &&
+                          (!prev.imap_username || prev.imap_username === prev.email_address)
                             ? e.target.value
                             : prev.imap_username,
                       }))
@@ -2219,13 +2224,20 @@ export function MailAccountsView({
                   <button
                     type="button"
                     onClick={() => void handleTestConnection()}
-                    disabled={testing || !form.imap_host || !form.imap_username}
+                    disabled={testing || !form.imap_host.trim() || !form.imap_username.trim()}
                     className="px-3 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-800 hover:bg-teal-100 dark:hover:bg-teal-900/50 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${testing ? 'animate-spin' : ''}`} />
                     {testing ? 'Prüfe…' : 'Verbindung testen'}
                   </button>
                 </div>
+
+                {testError && (
+                  <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 p-2.5 text-[11px] text-red-700 dark:text-red-300 flex items-start gap-2">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span className="leading-relaxed break-words">{testError}</span>
+                  </div>
+                )}
 
                 {testResult && (() => {
                   const statusByPath = new Map(

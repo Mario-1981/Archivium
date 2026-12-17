@@ -138,6 +138,7 @@ export function SecuritySystemView({
   const [testingSsoId, setTestingSsoId] = useState<number | null>(null);
   const [ssoTestResults, setSsoTestResults] = useState<Record<number, OidcProviderTestReport>>({});
   const [copiedSsoCallbackId, setCopiedSsoCallbackId] = useState<number | null>(null);
+  const [copiedSsoLogoutId, setCopiedSsoLogoutId] = useState<number | null>(null);
   const [ssoName, setSsoName] = useState('');
   const [ssoType, setSsoType] = useState<'oidc' | 'saml'>('oidc');
   const [ssoIssuer, setSsoIssuer] = useState('');
@@ -719,6 +720,18 @@ export function SecuritySystemView({
       setCopiedSsoCallbackId(providerId);
       setTimeout(() => {
         setCopiedSsoCallbackId((cur) => (cur === providerId ? null : cur));
+      }, 2000);
+    } catch {
+      // clipboard fallback ignored
+    }
+  }
+
+  async function copySsoLogoutUrl(providerId: number, url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedSsoLogoutId(providerId);
+      setTimeout(() => {
+        setCopiedSsoLogoutId((cur) => (cur === providerId ? null : cur));
       }, 2000);
     } catch {
       // clipboard fallback ignored
@@ -1619,6 +1632,7 @@ export function SecuritySystemView({
                     (systemSettings?.settings?.app_url || '').replace(/\/+$/, '') ||
                     window.location.origin;
                   const callbackUrl = `${baseOrigin}/api/v1/auth/sso/${p.id}/callback`;
+                  const logoutCallbackUrl = `${baseOrigin}/`;
                   const report = ssoTestResults[p.id];
                   const isTesting = testingSsoId === p.id;
 
@@ -1666,6 +1680,33 @@ export function SecuritySystemView({
                               )}
                             </button>
                           </div>
+                          {p.provider_type === 'oidc' && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                Logout-Callback-URL (z. B. Pocket ID):
+                              </span>
+                              <code className="text-[11px] font-mono text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800/80 px-1.5 py-0.5 rounded break-all">
+                                {logoutCallbackUrl}
+                              </code>
+                              <button
+                                type="button"
+                                onClick={() => void copySsoLogoutUrl(p.id, logoutCallbackUrl)}
+                                className="text-[11px] text-teal-700 dark:text-teal-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                {copiedSsoLogoutId === p.id ? (
+                                  <>
+                                    <Check className="w-3 h-3" />
+                                    Kopiert
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3 h-3" />
+                                    Kopieren
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          )}
                           <p
                             className={`text-[11px] inline-flex items-center gap-1 ${
                               p.client_secret_decryption_unavailable
@@ -1794,6 +1835,10 @@ export function SecuritySystemView({
                             <p className="font-mono">
                               <span className="font-sans text-slate-500">PKCE S256: </span>
                               {report.pkceS256Supported ? 'unterstützt' : 'nicht angegeben'}
+                            </p>
+                            <p className="font-mono md:col-span-2 break-all">
+                              <span className="font-sans text-slate-500">SSO-Abmeldung (end_session_endpoint): </span>
+                              {report.endSessionEndpoint ? report.endSessionEndpoint : 'nicht vom Anbieter gemeldet'}
                             </p>
                           </div>
 

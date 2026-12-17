@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   token_hash TEXT NOT NULL UNIQUE,
   pending_2fa INTEGER NOT NULL DEFAULT 0,
+  sso_provider_id INTEGER REFERENCES sso_providers(id) ON DELETE SET NULL,
+  sso_id_token_enc TEXT,
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -383,6 +385,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   user_id BIGINT NOT NULL,
   token_hash VARCHAR(128) NOT NULL UNIQUE,
   pending_2fa TINYINT(1) NOT NULL DEFAULT 0,
+  sso_provider_id BIGINT NULL,
+  sso_id_token_enc LONGTEXT NULL,
   expires_at DATETIME NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_sessions_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -1329,6 +1333,20 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
       }
     }
 
+    // 2a. Upgrade sessions table for OIDC RP-Initiated Logout metadata
+    const sessionCols = await adapter.query<{ name: string }>('PRAGMA table_info(sessions)');
+    if (sessionCols.length > 0) {
+      const sessionNames = new Set(sessionCols.map((c) => c.name));
+      if (!sessionNames.has('sso_provider_id')) {
+        await adapter.exec(
+          'ALTER TABLE sessions ADD COLUMN sso_provider_id INTEGER REFERENCES sso_providers(id) ON DELETE SET NULL'
+        );
+      }
+      if (!sessionNames.has('sso_id_token_enc')) {
+        await adapter.exec('ALTER TABLE sessions ADD COLUMN sso_id_token_enc TEXT');
+      }
+    }
+
     // 2b. Ensure calendar_sync_sources has encrypted password column
     const calSyncCols = await adapter.query<{ name: string }>('PRAGMA table_info(calendar_sync_sources)');
     if (calSyncCols.length > 0) {
@@ -1628,6 +1646,20 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
       } catch {
         await adapter.exec('ALTER TABLE sso_providers ADD COLUMN client_secret_enc TEXT NULL');
       }
+    }
+  }
+
+  const sessionColsMaria = await adapter.query<{ COLUMN_NAME: string }>(
+    `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sessions'`
+  );
+  const sessionNamesMaria = new Set(sessionColsMaria.map((c) => String(c.COLUMN_NAME).toLowerCase()));
+  if (sessionNamesMaria.size > 0) {
+    if (!sessionNamesMaria.has('sso_provider_id')) {
+      await adapter.exec('ALTER TABLE sessions ADD COLUMN sso_provider_id BIGINT NULL');
+    }
+    if (!sessionNamesMaria.has('sso_id_token_enc')) {
+      await adapter.exec('ALTER TABLE sessions ADD COLUMN sso_id_token_enc LONGTEXT NULL');
     }
   }
 

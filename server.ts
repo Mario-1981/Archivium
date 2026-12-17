@@ -34,6 +34,7 @@ import {
   tryDecryptPdfWithUserPasswordList,
 } from './server/services/pdfProtection.ts';
 import {
+  buildOidcLogoutRequest,
   discoverOidcProvider,
   exchangeOidcAuthorizationCode,
   fetchOidcUserInfo,
@@ -43,6 +44,7 @@ import {
   SUPPORTED_OIDC_ALGORITHMS,
   testOidcProviderConnection,
   verifyOidcIdToken,
+  type OidcRpLogoutRequest,
 } from './server/services/oidc.ts';
 import {
   deleteDocumentFile,
@@ -183,6 +185,7 @@ import {
   type MailPostAction,
 } from './server/services/mail.ts';
 import {
+  decryptSecret,
   encryptSecret,
   getDbEncryptedAppSecret,
   getSecretVaultStatus,
@@ -362,14 +365,32 @@ function extractFilenameFromHeadersOrQuery(req: Request): string {
   return '';
 }
 
-async function createSession(db: DbAdapter, userId: number, pending2fa = false): Promise<string> {
+async function createSession(
+  db: DbAdapter,
+  userId: number,
+  pending2fa = false,
+  ssoMeta?: { providerId: number; idToken?: string | null }
+): Promise<string> {
   const token = generateSessionToken();
   const tokenHash = hashToken(token);
   const ttlMs = pending2fa ? 5 * 60 * 1000 : 24 * 60 * 60 * 1000;
   const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+  const ssoProviderId = ssoMeta?.providerId ?? null;
+  let ssoIdTokenEnc: string | null = null;
+  if (ssoProviderId && ssoMeta?.idToken && ssoMeta.idToken.trim().length > 0) {
+    try {
+      ssoIdTokenEnc = encryptSecret(
+        `session_id_token:${userId}:${ssoProviderId}`,
+        ssoMeta.idToken.trim()
+      );
+    } catch {
+      ssoIdTokenEnc = null;
+    }
+  }
   await db.run(
-    `INSERT INTO sessions (user_id, token_hash, pending_2fa, expires_at) VALUES (?, ?, ?, ?)`,
-    [userId, tokenHash, pending2fa ? 1 : 0, expiresAt]
+    `INSERT INTO sessions (user_id, token_hash, pending_2fa, sso_provider_id, sso_id_token_enc, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [userId, tokenHash, pending2fa ? 1 : 0, ssoProviderId, ssoIdTokenEnc, expiresAt]
   );
   return token;
 }
@@ -1103,10 +1124,60 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/v1/auth/logout', requireAuth, async (req: AuthedRequest, res) => {
-    if (req.tokenHash) {
+    let ssoLogout: OidcRpLogoutRequest | null = null;
+
+    if (req.tokenHash && !req.isApiKey) {
+      const sessionRow = await db.get<{
+        user_id: number;
+        sso_provider_id: number | null;
+        sso_id_token_enc: string | null;
+      }>(
+        'SELECT user_id, sso_provider_id, sso_id_token_enc FROM sessions WHERE token_hash = ?',
+        [req.tokenHash]
+      );
+
+      // Always terminate the local Archivium session first, regardless of IdP reachability
+      await db.run('DELETE FROM sessions WHERE token_hash = ?', [req.tokenHash]);
+
+      if (sessionRow?.sso_provider_id) {
+        const provider = await db.get<SsoProviderRow>(
+          'SELECT * FROM sso_providers WHERE id = ? AND enabled = 1',
+          [sessionRow.sso_provider_id]
+        );
+        if (provider && provider.provider_type === 'oidc') {
+          try {
+            const discovery = await discoverOidcProvider(provider.issuer_url);
+            if (discovery.end_session_endpoint) {
+              const idTokenHint = sessionRow.sso_id_token_enc
+                ? decryptSecret(
+                    `session_id_token:${sessionRow.user_id}:${provider.id}`,
+                    sessionRow.sso_id_token_enc
+                  )
+                : null;
+              const settings = await getSettingMap(db);
+              const appUrl = resolveEffectiveAppBaseUrl(req, settings);
+              const postLogoutRedirectUri = `${appUrl}/`;
+              ssoLogout = buildOidcLogoutRequest({
+                providerName: provider.name,
+                endSessionEndpoint: discovery.end_session_endpoint,
+                clientId: provider.client_id,
+                postLogoutRedirectUri,
+                idTokenHint,
+              });
+            }
+          } catch (err) {
+            console.warn(
+              `[sso] OIDC RP-Initiated Logout konnte für „${provider.name}“ nicht vorbereitet werden:`,
+              err instanceof Error ? err.message : String(err)
+            );
+          }
+        }
+      }
+    } else if (req.tokenHash) {
       await db.run('DELETE FROM sessions WHERE token_hash = ?', [req.tokenHash]);
     }
-    res.json({ ok: true });
+
+    res.json({ ok: true, ssoLogout });
   });
 
   app.get('/api/v1/auth/me', requireAuth, async (req: AuthedRequest, res) => {
@@ -2287,8 +2358,11 @@ async function startServer(): Promise<void> {
 
       await db.run(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`, [userRow.id]);
 
-      // Issue compact server-side session token (important: ML-DSA-65/87 ID tokens are 4.5-6.5 KB and discarded here)
-      const sessionToken = await createSession(db, userRow.id, false);
+      // Issue compact server-side session token (ID token is stored encrypted server-side for OIDC RP-Initiated Logout)
+      const sessionToken = await createSession(db, userRow.id, false, {
+        providerId: provider.id,
+        idToken: tokenRes.id_token,
+      });
       const handoffCode = crypto.randomBytes(24).toString('base64url');
       pendingSsoHandoffs.set(handoffCode, {
         sessionToken,

@@ -367,39 +367,71 @@ async function resolveMailPassword(
   return '';
 }
 
-function isPrivateOrBlockedIp(ipRaw: string): boolean {
+function isAlwaysBlockedIp(ipRaw: string): boolean {
   const ip = ipRaw.trim().toLowerCase();
   if (!ip) return true;
-
   if (ip === '::1' || ip === '::' || ip === '0.0.0.0') return true;
   if (ip.startsWith('::ffff:')) {
-    return isPrivateOrBlockedIp(ip.slice(7));
+    return isAlwaysBlockedIp(ip.slice(7));
   }
-
   if (net.isIPv4(ip)) {
     const parts = ip.split('.').map((n) => Number(n));
     if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
       return true;
     }
     const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 0 || a === 127) return true; // unspecified / loopback
     if (a === 169 && b === 254) return true; // link-local / cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
     if (a >= 224) return true; // multicast / reserved
     return false;
   }
-
   if (net.isIPv6(ip)) {
     if (ip === '::1' || ip === '::') return true;
-    if (/^f[cd][0-9a-f]{2}:/i.test(ip)) return true; // unique local
     if (/^fe[89ab][0-9a-f]:/i.test(ip)) return true; // link-local
     if (/^ff[0-9a-f]{2}:/i.test(ip)) return true; // multicast
     return false;
   }
-
   return true;
+}
+
+function isPrivateLanIp(ipRaw: string): boolean {
+  const ip = ipRaw.trim().toLowerCase();
+  if (!ip) return false;
+  if (ip.startsWith('::ffff:')) {
+    return isPrivateLanIp(ip.slice(7));
+  }
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map((n) => Number(n));
+    if (parts.length !== 4) return false;
+    const [a, b] = parts;
+    if (a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    if (/^f[cd][0-9a-f]{2}:/i.test(ip)) return true; // unique local (ULA)
+    return false;
+  }
+  return false;
+}
+
+function isImapHostExplicitlyAllowlisted(host: string): boolean {
+  const raw = (process.env.IMAP_ALLOWED_HOSTS || '').trim();
+  if (!raw) return false;
+  const entries = raw
+    .split(/[\s,;]+/)
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  for (const entry of entries) {
+    if (entry === host) return true;
+    if (entry.startsWith('*.') && entry.length > 2) {
+      const suffix = entry.slice(1); // ".example.de"
+      if (host.endsWith(suffix) && host.length > suffix.length) return true;
+    }
+  }
+  return false;
 }
 
 export async function assertSafeImapHost(rawHost: string): Promise<string> {
@@ -408,26 +440,41 @@ export async function assertSafeImapHost(rawHost: string): Promise<string> {
     throw new Error('Bitte einen gültigen IMAP-Servernamen angeben.');
   }
   if (/[\s/@:?#\\]/.test(host)) {
-    throw new Error('IMAP-Host darf nur den Hostnamen enthalten (ohne Protokoll, Pfad oder Leerzeichen).');
+    throw new Error('IMAP-Host darf nur den Hostnamen enthalten (ohne Protokoll, Port, Pfad oder Leerzeichen).');
   }
-  if (
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal')
-  ) {
-    throw new Error('Lokale oder interne IMAP-Adressen sind aus Sicherheitsgründen blockiert.');
+  if (host === 'localhost' || host.endsWith('.localhost')) {
+    throw new Error('Localhost-Adressen sind für IMAP-Verbindungen aus Sicherheitsgründen blockiert.');
+  }
+
+  const allowlisted = isImapHostExplicitlyAllowlisted(host);
+
+  if ((host.endsWith('.local') || host.endsWith('.internal')) && !allowlisted) {
+    throw new Error(
+      `Der interne IMAP-Host "${host}" ist standardmäßig blockiert. Tragen Sie "${host}" bei Bedarf in der Umgebungsvariable IMAP_ALLOWED_HOSTS ein.`
+    );
   }
 
   if (net.isIP(host)) {
-    if (isPrivateOrBlockedIp(host)) {
-      throw new Error('Private oder lokale IP-Adressen sind für IMAP-Verbindungen blockiert.');
+    if (isAlwaysBlockedIp(host)) {
+      throw new Error('Loopback- oder Link-Local-IP-Adressen sind für IMAP-Verbindungen blockiert.');
+    }
+    if (isPrivateLanIp(host) && !allowlisted) {
+      throw new Error(
+        `Die private IP-Adresse "${host}" ist standardmäßig blockiert. Für einen lokalen Mailserver (z. B. Mailcow) tragen Sie "${host}" in der Server-Umgebungsvariable IMAP_ALLOWED_HOSTS ein.`
+      );
     }
     return host;
   }
 
-  if (!/^[a-z0-9.-]+$/.test(host) || !host.includes('.')) {
-    throw new Error('Ungültiger IMAP-Hostname (z. B. imap.gmail.com oder imap.gmx.net).');
+  const isSingleLabelHost = /^[a-z0-9-]+$/.test(host);
+  if (isSingleLabelHost) {
+    if (!allowlisted) {
+      throw new Error(
+        'Ungültiger IMAP-Hostname (z. B. mail.beispiel.de oder imap.gmx.net). Interne Docker-Hostnamen müssen in IMAP_ALLOWED_HOSTS freigegeben werden.'
+      );
+    }
+  } else if (!/^[a-z0-9.-]+$/.test(host) || !host.includes('.')) {
+    throw new Error('Ungültiger IMAP-Hostname (z. B. mail.beispiel.de oder imap.gmx.net).');
   }
 
   let addresses: Array<{ address: string; family: number }>;
@@ -440,8 +487,15 @@ export async function assertSafeImapHost(rawHost: string): Promise<string> {
     throw new Error(`Keine DNS-Adresse für IMAP-Host "${host}" gefunden.`);
   }
   for (const entry of addresses) {
-    if (isPrivateOrBlockedIp(entry.address)) {
-      throw new Error('Der angegebene IMAP-Host verweist auf eine interne/private Netzwerkadresse und wurde blockiert.');
+    if (isAlwaysBlockedIp(entry.address)) {
+      throw new Error(
+        `Der IMAP-Host "${host}" verweist auf eine blockierte Loopback-/Link-Local-Adresse (${entry.address}).`
+      );
+    }
+    if (isPrivateLanIp(entry.address) && !allowlisted) {
+      throw new Error(
+        `Der IMAP-Host "${host}" löst auf eine private Netzwerkadresse (${entry.address}) auf und wurde blockiert. Für einen selbst gehosteten Mailserver im lokalen Netzwerk (z. B. Mailcow) tragen Sie "${host}" in der Server-Umgebungsvariable IMAP_ALLOWED_HOSTS ein.`
+      );
     }
   }
   return host;
@@ -455,39 +509,85 @@ function buildImapClient(params: {
   password: string;
 }): ImapFlow {
   const secure = params.security === 'tls';
-  const doSTARTTLS = params.security === 'starttls';
-  return new ImapFlow({
+  const client = new ImapFlow({
     host: params.host,
     port: params.port,
     secure,
-    ...(doSTARTTLS ? { doSTARTTLS: true } : {}),
+    ...(params.security === 'starttls'
+      ? { doSTARTTLS: true }
+      : params.security === 'none'
+        ? { doSTARTTLS: false }
+        : {}),
     auth: {
       user: params.username,
       pass: params.password,
     },
     logger: false,
-    connectionTimeout: 12000,
-    greetingTimeout: 10000,
+    connectionTimeout: 15000,
+    greetingTimeout: 12000,
     socketTimeout: 30000,
   });
+  // Prevent unhandled EventEmitter 'error' crashes on abrupt socket/TLS drops
+  client.on('error', () => {});
+  return client;
 }
 
 function formatImapError(err: unknown): string {
   if (!(err instanceof Error)) {
     return 'Unbekannter IMAP-Verbindungsfehler.';
   }
-  const anyErr = err as Error & { responseText?: string; authenticationFailed?: boolean; code?: string };
-  if (anyErr.authenticationFailed) {
-    return 'IMAP-Anmeldung fehlgeschlagen. Bitte Benutzername und Passwort (bzw. App-Passwort) prüfen.';
+  const anyErr = err as Error & {
+    responseText?: string;
+    response?: string | unknown;
+    serverResponseCode?: string;
+    authenticationFailed?: boolean;
+    tlsFailed?: boolean;
+    code?: string;
+  };
+  const code = String(anyErr.code || '');
+  const serverText =
+    typeof anyErr.responseText === 'string' && anyErr.responseText.trim()
+      ? anyErr.responseText.trim()
+      : typeof anyErr.response === 'string' && anyErr.response.trim()
+        ? anyErr.response.trim()
+        : '';
+
+  if (anyErr.authenticationFailed || anyErr.serverResponseCode === 'AUTHENTICATIONFAILED') {
+    const detail = serverText ? ` (Server: ${serverText.slice(0, 160)})` : '';
+    return `IMAP-Anmeldung fehlgeschlagen${detail}. Bitte vollständige E-Mail-Adresse als Benutzername und das Passwort bzw. App-Passwort prüfen (bei Mailcow sicherstellen, dass für das App-Passwort das Protokoll IMAP aktiviert ist).`;
   }
-  if (anyErr.code === 'ECONNREFUSED') {
-    return 'Verbindung vom IMAP-Server abgelehnt. Bitte Host, Port und Verschlüsselung prüfen.';
+  if (code === 'ECONNREFUSED') {
+    return 'Verbindung vom IMAP-Server abgelehnt (ECONNREFUSED). Bitte Host, Port (993 für SSL/TLS oder 143 für STARTTLS) und Firewall prüfen.';
   }
-  if (anyErr.code === 'ETIMEDOUT' || anyErr.code === 'ESOCKETTIMEOUT') {
-    return 'Zeitüberschreitung bei der Verbindung zum IMAP-Server.';
+  if (
+    code === 'ETIMEDOUT' ||
+    code === 'ESOCKETTIMEOUT' ||
+    code === 'CONNECT_TIMEOUT' ||
+    code === 'GREETING_TIMEOUT' ||
+    code === 'UPGRADE_TIMEOUT' ||
+    code === 'ETIMEOUT'
+  ) {
+    return `Zeitüberschreitung bei der Verbindung zum IMAP-Server (${code}). Bitte Host, Port und Verschlüsselungsmodus (SSL/TLS = Port 993, STARTTLS = Port 143) prüfen.`;
   }
-  if (anyErr.responseText) {
-    return `IMAP-Fehler: ${String(anyErr.responseText).slice(0, 260)}`;
+  if (
+    anyErr.tlsFailed ||
+    code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+    code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+    code === 'CERT_HAS_EXPIRED' ||
+    code === 'ERR_TLS_CERT_ALTNAME_INVALID'
+  ) {
+    return `TLS-Zertifikatsprüfung fehlgeschlagen (${code || 'TLS'}): ${err.message.slice(0, 220)}. Bitte prüfen, ob der eingegebene IMAP-Hostname exakt zum SSL-Zertifikat des Mailservers passt.`;
+  }
+  if (
+    code === 'ERR_SSL_WRONG_VERSION_NUMBER' ||
+    code === 'ClosedAfterConnectTLS' ||
+    code === 'ClosedAfterConnectText'
+  ) {
+    return `Verschlüsselungsmodus passt nicht zum Port (${code}). Für Port 993 bitte „SSL / TLS“ wählen, für Port 143 „STARTTLS“.`;
+  }
+  if (serverText) {
+    return `IMAP-Fehler: ${serverText.slice(0, 260)}`;
   }
   return err.message.slice(0, 320);
 }

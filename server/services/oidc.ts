@@ -81,6 +81,7 @@ export interface OidcDiscoveryDocument {
   token_endpoint: string;
   jwks_uri: string;
   userinfo_endpoint?: string;
+  end_session_endpoint?: string;
   id_token_signing_alg_values_supported?: string[];
   code_challenge_methods_supported?: string[];
   scopes_supported?: string[];
@@ -119,6 +120,7 @@ export interface OidcProviderTestReport {
   tokenEndpoint: string;
   jwksUri: string;
   userinfoEndpoint: string | null;
+  endSessionEndpoint: string | null;
   pkceS256Supported: boolean;
   advertisedAlgorithms: string[];
   compatibleAlgorithms: string[];
@@ -255,6 +257,12 @@ export async function discoverOidcProvider(
   if (doc.userinfo_endpoint) {
     assertSafeExternalUrl(doc.userinfo_endpoint);
   }
+  let verifiedEndSessionEndpoint: string | undefined;
+  if (typeof doc.end_session_endpoint === 'string' && doc.end_session_endpoint.trim().length > 0) {
+    const candidate = doc.end_session_endpoint.trim();
+    assertSafeExternalUrl(candidate);
+    verifiedEndSessionEndpoint = candidate;
+  }
 
   const verifiedDoc: OidcDiscoveryDocument = {
     issuer: doc.issuer,
@@ -262,6 +270,7 @@ export async function discoverOidcProvider(
     token_endpoint: doc.token_endpoint,
     jwks_uri: doc.jwks_uri,
     userinfo_endpoint: doc.userinfo_endpoint,
+    end_session_endpoint: verifiedEndSessionEndpoint,
     id_token_signing_alg_values_supported: Array.isArray(doc.id_token_signing_alg_values_supported)
       ? doc.id_token_signing_alg_values_supported.filter((a): a is string => typeof a === 'string')
       : undefined,
@@ -780,6 +789,7 @@ export async function testOidcProviderConnection(issuerUrl: string): Promise<Oid
     tokenEndpoint: discovery.token_endpoint,
     jwksUri: discovery.jwks_uri,
     userinfoEndpoint: discovery.userinfo_endpoint || null,
+    endSessionEndpoint: discovery.end_session_endpoint || null,
     pkceS256Supported:
       !discovery.code_challenge_methods_supported ||
       discovery.code_challenge_methods_supported.includes('S256'),
@@ -791,5 +801,65 @@ export async function testOidcProviderConnection(issuerUrl: string): Promise<Oid
     jwksKeys,
     supportedByArchivium: SUPPORTED_OIDC_ALGORITHMS,
     latencyMs: Date.now() - started,
+  };
+}
+
+export interface OidcRpLogoutRequest {
+  providerName: string;
+  method: 'GET' | 'POST';
+  url: string;
+  params: Record<string, string>;
+}
+
+const MAX_OIDC_LOGOUT_GET_URL_LEN = 6144;
+
+/**
+ * Builds an OIDC RP-Initiated Logout 1.0 request for the provider's `end_session_endpoint`
+ * (e.g. Pocket ID `/api/oidc/end-session`). Uses GET when the full URL fits comfortably within
+ * reverse-proxy URI limits, and falls back to form-POST for very large PQC ML-DSA ID tokens.
+ */
+export function buildOidcLogoutRequest(options: {
+  providerName: string;
+  endSessionEndpoint: string;
+  clientId: string;
+  postLogoutRedirectUri: string;
+  idTokenHint?: string | null;
+}): OidcRpLogoutRequest {
+  assertSafeExternalUrl(options.endSessionEndpoint);
+  const parsedPostLogout = new URL(options.postLogoutRedirectUri);
+  if (parsedPostLogout.protocol !== 'https:' && parsedPostLogout.protocol !== 'http:') {
+    throw new Error('Ungültige post_logout_redirect_uri.');
+  }
+
+  const endpointUrl = new URL(options.endSessionEndpoint);
+  const params: Record<string, string> = {};
+  if (options.clientId.trim()) {
+    params.client_id = options.clientId.trim();
+  }
+  params.post_logout_redirect_uri = parsedPostLogout.toString();
+  if (options.idTokenHint && options.idTokenHint.trim().length > 0) {
+    params.id_token_hint = options.idTokenHint.trim();
+  }
+
+  const getUrl = new URL(endpointUrl.toString());
+  for (const [k, v] of Object.entries(params)) {
+    getUrl.searchParams.set(k, v);
+  }
+  const fullGetUrl = getUrl.toString();
+
+  if (fullGetUrl.length <= MAX_OIDC_LOGOUT_GET_URL_LEN) {
+    return {
+      providerName: options.providerName,
+      method: 'GET',
+      url: fullGetUrl,
+      params,
+    };
+  }
+
+  return {
+    providerName: options.providerName,
+    method: 'POST',
+    url: endpointUrl.toString(),
+    params,
   };
 }

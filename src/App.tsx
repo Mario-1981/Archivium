@@ -118,7 +118,24 @@ export default function App() {
   >([]);
 
   const [user, setUser] = useState<AuthUser | null>(null);
-  const [ssoError, setSsoError] = useState<string | null>(null);
+  const [ssoExchanging, setSsoExchanging] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search).has('sso_code') : false
+  );
+  const [ssoError, setSsoError] = useState<string | null>(() =>
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('sso_error') : null
+  );
+  const [justLoggedOut, setJustLoggedOut] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      const flag = window.sessionStorage.getItem('archivium.sso.justLoggedOut') === '1';
+      if (flag) {
+        window.sessionStorage.removeItem('archivium.sso.justLoggedOut');
+      }
+      return flag;
+    } catch {
+      return false;
+    }
+  });
   const [activeNav, setActiveNav] = useState<NavKey>('dashboard');
   const [securityInitialSection, setSecurityInitialSection] = useState<SystemSection | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -342,6 +359,13 @@ export default function App() {
   const handleAuthenticated = useCallback(
     (token: string, authedUser: AuthUser) => {
       setSsoError(null);
+      setSsoExchanging(false);
+      setJustLoggedOut(false);
+      try {
+        window.sessionStorage.removeItem('archivium.sso.justLoggedOut');
+      } catch {
+        // ignore storage errors
+      }
       setAuthToken(token);
       setUser(authedUser);
       setNeedsSetup(false);
@@ -360,11 +384,13 @@ export default function App() {
     window.history.replaceState({}, '', window.location.pathname);
 
     if (ssoErr) {
+      setSsoExchanging(false);
       setSsoError(ssoErr);
       return;
     }
 
     if (ssoCode) {
+      setSsoExchanging(true);
       void (async () => {
         try {
           const res = await apiRequest<{
@@ -381,21 +407,73 @@ export default function App() {
               ? err.message
               : 'SSO-Anmeldung konnte nicht abgeschlossen werden.'
           );
+        } finally {
+          setSsoExchanging(false);
         }
       })();
     }
   }, [handleAuthenticated]);
 
   async function handleLogout() {
+    let ssoLogout: {
+      providerName: string;
+      method: 'GET' | 'POST';
+      url: string;
+      params: Record<string, string>;
+    } | null = null;
     try {
-      await apiRequest('/api/v1/auth/logout', { method: 'POST' });
+      const res = await apiRequest<{
+        ok?: boolean;
+        ssoLogout?: {
+          providerName: string;
+          method: 'GET' | 'POST';
+          url: string;
+          params: Record<string, string>;
+        } | null;
+      }>('/api/v1/auth/logout', { method: 'POST' });
+      ssoLogout = res?.ssoLogout ?? null;
     } catch {
       // ignore network error on logout
     }
+    try {
+      window.sessionStorage.setItem('archivium.sso.justLoggedOut', '1');
+    } catch {
+      // ignore storage errors
+    }
+    setJustLoggedOut(true);
     setAuthToken(null);
     setUser(null);
     setSelectedDocumentId(null);
     setUploadOpen(false);
+
+    if (ssoLogout?.url) {
+      try {
+        const parsed = new URL(ssoLogout.url);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          if (ssoLogout.method === 'POST') {
+            const form = document.createElement('form');
+            form.method = 'POST';
+            form.action = parsed.toString();
+            form.style.display = 'none';
+            for (const [key, value] of Object.entries(ssoLogout.params || {})) {
+              const input = document.createElement('input');
+              input.type = 'hidden';
+              input.name = key;
+              input.value = value;
+              form.appendChild(input);
+            }
+            document.body.appendChild(form);
+            form.submit();
+            return;
+          }
+          window.location.assign(parsed.toString());
+          return;
+        }
+      } catch {
+        // invalid URL fallback to local login screen
+      }
+    }
+
     void loadAuthStatus();
   }
 
@@ -484,10 +562,12 @@ export default function App() {
     }
   }, [user, activeNav, visibleNavItems]);
 
-  if (bootLoading) {
+  if (bootLoading || ssoExchanging) {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center">
-        <p className="text-sm text-slate-500 dark:text-slate-400">Archivium wird geladen…</p>
+        <p className="text-sm text-slate-500 dark:text-slate-400">
+          {ssoExchanging ? 'SSO-Anmeldung wird abgeschlossen…' : 'Archivium wird geladen…'}
+        </p>
       </div>
     );
   }
@@ -526,6 +606,8 @@ export default function App() {
           localLoginEnabled={localLoginEnabled}
           ssoProviders={ssoLoginProviders}
           initialSsoError={ssoError}
+          suppressAutoSso={justLoggedOut || Boolean(ssoError)}
+          loggedOutNotice={justLoggedOut}
           onAuthenticated={handleAuthenticated}
         />
         <div className="fixed top-4 right-4 pt-safe z-40">

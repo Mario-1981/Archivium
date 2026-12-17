@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Fingerprint, Lock, Globe } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { SetupWizard } from './SetupWizard';
@@ -19,6 +19,8 @@ interface AuthScreenProps {
   localLoginEnabled: boolean;
   ssoProviders: SsoEntry[];
   initialSsoError?: string | null;
+  suppressAutoSso?: boolean;
+  loggedOutNotice?: boolean;
   onAuthenticated: (token: string, user: AuthUser) => void;
 }
 
@@ -45,6 +47,8 @@ export function AuthScreen({
   localLoginEnabled,
   ssoProviders,
   initialSsoError,
+  suppressAutoSso = false,
+  loggedOutNotice = false,
   onAuthenticated,
 }: AuthScreenProps) {
   const [username, setUsername] = useState('');
@@ -55,12 +59,35 @@ export function AuthScreen({
   const [ssoNotice, setSsoNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(initialSsoError ?? null);
   const [loading, setLoading] = useState(false);
+  const autoSsoStartedRef = useRef(false);
+
+  const singleAutoOidcProvider =
+    !needsSetup &&
+    !localLoginEnabled &&
+    ssoProviders.length === 1 &&
+    ssoProviders[0]?.provider_type === 'oidc'
+      ? ssoProviders[0]
+      : null;
 
   useEffect(() => {
     if (initialSsoError) {
       setError(initialSsoError);
     }
   }, [initialSsoError]);
+
+  useEffect(() => {
+    if (
+      !singleAutoOidcProvider ||
+      suppressAutoSso ||
+      initialSsoError ||
+      autoSsoStartedRef.current
+    ) {
+      return;
+    }
+    autoSsoStartedRef.current = true;
+    void handleSsoTrigger(singleAutoOidcProvider.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [singleAutoOidcProvider?.id, suppressAutoSso, initialSsoError]);
 
   if (needsSetup) {
     return (
@@ -278,6 +305,12 @@ export function AuthScreen({
                 )}
               </div>
 
+              {loggedOutNotice && !error && !ssoNotice && (
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-300">
+                  Sie wurden erfolgreich abgemeldet.
+                </div>
+              )}
+
               {error && (
                 <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-sm text-red-700 dark:text-red-300">
                   {error}
@@ -355,7 +388,11 @@ export function AuthScreen({
                           className="w-full py-2.5 px-4 text-sm font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
                         >
                           <Globe className="w-4 h-4 shrink-0" />
-                          <span className="truncate">Mit {provider.name} anmelden</span>
+                          <span className="truncate">
+                            {loading
+                              ? `Weiterleitung zu ${provider.name}…`
+                              : `Mit ${provider.name} anmelden`}
+                          </span>
                         </button>
                       ))}
                     </div>
@@ -374,7 +411,11 @@ export function AuthScreen({
                           className="w-full py-2.5 px-4 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
                         >
                           <Globe className="w-4 h-4 shrink-0" />
-                          <span className="truncate">Mit {provider.name} anmelden</span>
+                          <span className="truncate">
+                            {loading
+                              ? `Weiterleitung zu ${provider.name}…`
+                              : `Mit ${provider.name} anmelden`}
+                          </span>
                         </button>
                       ))}
                     </div>
