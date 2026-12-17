@@ -7,6 +7,7 @@ import {
   LogOut,
   Mail,
   Menu,
+  Monitor,
   Moon,
   ScanLine,
   Search,
@@ -57,6 +58,29 @@ type NavKey =
   | 'security'
   | 'account';
 
+type ThemeMode = 'auto' | 'light' | 'dark';
+
+const THEME_STORAGE_KEY = 'archivium_theme_mode';
+
+function readStoredThemeMode(): ThemeMode {
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === 'light' || raw === 'dark' || raw === 'auto') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'auto';
+}
+
+function getSystemPrefersDark(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(prefers-color-scheme: dark)').matches;
+}
+
 const NAV_ITEMS: Array<{
   key: Exclude<NavKey, 'account'>;
   label: string;
@@ -89,7 +113,8 @@ export default function App() {
   const [ssoError, setSsoError] = useState<string | null>(null);
   const [activeNav, setActiveNav] = useState<NavKey>('documents');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [darkMode, setDarkMode] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(readStoredThemeMode);
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(getSystemPrefersDark);
 
   // Workspace data
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
@@ -118,8 +143,39 @@ export default function App() {
   const [taxonomyModalTab, setTaxonomyModalTab] = useState<TaxonomyKind | null>(null);
 
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', darkMode);
-    const color = darkMode ? '#020617' : '#f8fafc';
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const handleChange = (event: MediaQueryListEvent) => {
+      setSystemPrefersDark(event.matches);
+    };
+    setSystemPrefersDark(media.matches);
+    if (typeof media.addEventListener === 'function') {
+      media.addEventListener('change', handleChange);
+      return () => media.removeEventListener('change', handleChange);
+    }
+    media.addListener(handleChange);
+    return () => media.removeListener(handleChange);
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+    } catch {
+      // ignore storage errors
+    }
+  }, [themeMode]);
+
+  // Login/unauthenticated screens always follow the OS color scheme;
+  // authenticated sessions follow Auto (system), Light, or Dark.
+  const effectiveDarkMode = !user
+    ? systemPrefersDark
+    : themeMode === 'auto'
+      ? systemPrefersDark
+      : themeMode === 'dark';
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', effectiveDarkMode);
+    const color = effectiveDarkMode ? '#020617' : '#f8fafc';
     document.querySelectorAll('meta[name="theme-color"]').forEach((meta) => {
       if (!meta.getAttribute('media')) {
         meta.setAttribute('content', color);
@@ -132,7 +188,7 @@ export default function App() {
       document.head.appendChild(dynamicMeta);
     }
     dynamicMeta.setAttribute('content', color);
-  }, [darkMode]);
+  }, [effectiveDarkMode]);
 
   const loadAuthStatus = useCallback(async () => {
     setBootError(null);
@@ -555,24 +611,46 @@ export default function App() {
                 <Settings className="w-4 h-4" />
               </button>
             </div>
-            <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setDarkMode((v) => !v)}
-                className="px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md flex items-center gap-1.5 cursor-pointer"
-              >
-                {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-                {darkMode ? 'Hell' : 'Dunkel'}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleLogout()}
-                className="px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md flex items-center gap-1.5 cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                Abmelden
-              </button>
+            <div
+              className="grid grid-cols-3 gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800"
+              role="group"
+              aria-label="Darstellungsmodus"
+            >
+              {(
+                [
+                  { mode: 'auto', label: 'Auto', title: 'Automatisch nach Systemeinstellung', Icon: Monitor },
+                  { mode: 'light', label: 'Hell', title: 'Heller Modus', Icon: Sun },
+                  { mode: 'dark', label: 'Dunkel', title: 'Dunkler Modus', Icon: Moon },
+                ] as const
+              ).map(({ mode, label, title, Icon }) => {
+                const active = themeMode === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    title={title}
+                    aria-pressed={active}
+                    onClick={() => setThemeMode(mode)}
+                    className={`py-1.5 px-1.5 text-[11px] font-medium rounded-md transition-colors flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer ${
+                      active
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
             </div>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="w-full px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
+              <span>Abmelden</span>
+            </button>
           </div>
         </div>
       </aside>
