@@ -5,6 +5,8 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   Globe,
   KeyRound,
   Link2,
@@ -119,6 +121,21 @@ function formatDirectionLabel(dir: CalendarSyncSource['sync_direction'], type: C
   return 'CalDAV (Extern → Lokal)';
 }
 
+const RECENT_AI_HIDDEN_STORAGE_KEY = 'archivium_hidden_recent_ai_event_ids';
+const RECENT_AI_DEFAULT_LIMIT = 10;
+
+function loadHiddenRecentAiIds(): number[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_AI_HIDDEN_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is number => typeof id === 'number' && Number.isInteger(id) && id > 0);
+  } catch {
+    return [];
+  }
+}
+
 export function CalendarView({
   events,
   documents,
@@ -163,8 +180,14 @@ export function CalendarView({
   const [editDescription, setEditDescription] = useState('');
   const [editSaving, setEditSaving] = useState(false);
 
+  // Recent auto-added AI events list state
+  const [hiddenRecentAiIds, setHiddenRecentAiIds] = useState<number[]>(loadHiddenRecentAiIds);
+  const [showAllRecentAi, setShowAllRecentAi] = useState(false);
+  const [deletingRecentEventId, setDeletingRecentEventId] = useState<number | null>(null);
+  const [bulkDeletingRecent, setBulkDeletingRecent] = useState(false);
+  const [confirmBulkDeleteRecent, setConfirmBulkDeleteRecent] = useState(false);
+
   // ICS Export & Import state
-  const [exportIncludePending, setExportIncludePending] = useState(true);
   const [exportIncludeExternal, setExportIncludeExternal] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -288,9 +311,37 @@ export function CalendarView({
     [events, sourceFilter]
   );
 
-  const pendingAiEvents = useMemo(
-    () => events.filter((e) => e.ai_extracted === 1 && e.status === 'pending_review'),
+  const recentAiEvents = useMemo(
+    () =>
+      events
+        .filter(
+          (e) =>
+            e.ai_extracted === 1 &&
+            e.status !== 'dismissed' &&
+            (e.sync_source_id === null || e.sync_source_id === undefined)
+        )
+        .sort((a, b) => {
+          const cmp = (b.created_at || '').localeCompare(a.created_at || '');
+          return cmp !== 0 ? cmp : b.id - a.id;
+        }),
     [events]
+  );
+
+  const hiddenRecentAiSet = useMemo(() => new Set(hiddenRecentAiIds), [hiddenRecentAiIds]);
+
+  const visibleRecentAiEvents = useMemo(
+    () => recentAiEvents.filter((e) => !hiddenRecentAiSet.has(e.id)),
+    [recentAiEvents, hiddenRecentAiSet]
+  );
+
+  const hiddenRecentAiCount = recentAiEvents.length - visibleRecentAiEvents.length;
+
+  const displayedRecentAiEvents = useMemo(
+    () =>
+      showAllRecentAi
+        ? visibleRecentAiEvents
+        : visibleRecentAiEvents.slice(0, RECENT_AI_DEFAULT_LIMIT),
+    [visibleRecentAiEvents, showAllRecentAi]
   );
 
   const eventsByDate = useMemo(() => {
@@ -338,16 +389,72 @@ export function CalendarView({
     }
   }
 
-  async function handleUpdateStatus(id: number, status: 'confirmed' | 'dismissed') {
-    setError(null);
+  function saveHiddenRecentAiIds(nextIds: number[]) {
+    const existingIds = new Set(recentAiEvents.map((e) => e.id));
+    const pruned = Array.from(new Set(nextIds)).filter((id) => existingIds.has(id));
+    setHiddenRecentAiIds(pruned);
     try {
-      await apiRequest(`/api/v1/calendar/events/${id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status }),
-      });
+      window.localStorage.setItem(RECENT_AI_HIDDEN_STORAGE_KEY, JSON.stringify(pruned));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  function handleHideRecentAiList() {
+    saveHiddenRecentAiIds([...hiddenRecentAiIds, ...visibleRecentAiEvents.map((e) => e.id)]);
+    setConfirmBulkDeleteRecent(false);
+  }
+
+  function handleShowHiddenRecentAiList() {
+    saveHiddenRecentAiIds([]);
+    setConfirmBulkDeleteRecent(false);
+  }
+
+  async function handleRemoveRecentAiEvent(ev: CalendarEventRecord) {
+    setError(null);
+    setNotice(null);
+    setDeletingRecentEventId(ev.id);
+    setConfirmBulkDeleteRecent(false);
+    try {
+      await apiRequest(`/api/v1/calendar/events/${ev.id}`, { method: 'DELETE' });
+      setNotice(`Termin „${ev.title}“ wurde aus dem Kalender entfernt.`);
       onRefresh();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Status konnte nicht aktualisiert werden.');
+      setError(err instanceof Error ? err.message : 'Termin konnte nicht entfernt werden.');
+    } finally {
+      setDeletingRecentEventId(null);
+    }
+  }
+
+  async function handleBulkDeleteRecentAi() {
+    const ids = displayedRecentAiEvents.map((e) => e.id);
+    if (ids.length === 0) return;
+    setError(null);
+    setNotice(null);
+    setBulkDeletingRecent(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        deletedCount: number;
+        deletedIds: number[];
+        skippedCount: number;
+      }>('/api/v1/calendar/events/bulk-delete', {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      });
+      setConfirmBulkDeleteRecent(false);
+      setNotice(
+        res.deletedCount === 1
+          ? '1 KI-Termin wurde aus dem Kalender entfernt.'
+          : `${res.deletedCount} KI-Termine wurden aus dem Kalender entfernt.`
+      );
+      onRefresh();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Termine konnten nicht gesammelt entfernt werden.'
+      );
+    } finally {
+      setBulkDeletingRecent(false);
     }
   }
 
@@ -480,7 +587,7 @@ export function CalendarView({
       if (singleEventId) {
         params.set('eventId', String(singleEventId));
       } else {
-        params.set('includePending', exportIncludePending ? 'true' : 'false');
+        params.set('includePending', 'true');
         params.set('includeExternal', exportIncludeExternal ? 'true' : 'false');
       }
       const filename = singleEventId
@@ -1277,15 +1384,6 @@ export function CalendarView({
                   <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={exportIncludePending}
-                      onChange={(e) => setExportIncludePending(e.target.checked)}
-                      className="rounded border-slate-300 text-teal-700"
-                    />
-                    Unbestätigte KI-Terminvorschläge einschließen
-                  </label>
-                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
                       checked={exportIncludeExternal}
                       onChange={(e) => setExportIncludeExternal(e.target.checked)}
                       className="rounded border-slate-300 text-teal-700"
@@ -1496,84 +1594,180 @@ export function CalendarView({
         </div>
       )}
 
-      {/* AI Proposed Events Review Bar */}
-      {pendingAiEvents.length > 0 && (
+      {/* Recently Auto-Added AI Calendar Events */}
+      {visibleRecentAiEvents.length > 0 ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                KI-Terminvorschläge aus Dokumenten ({pendingAiEvents.length})
+                Zuletzt von der KI eingetragene Termine ({visibleRecentAiEvents.length})
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Automatisch aus Fristen, Rechnungen und Verträgen erkannt — bitte bestätigen oder
-                verwerfen.
+                Automatisch aus Dokumenten erkannt und direkt in den Kalender übernommen — bei
+                Bedarf mit einem Klick einzeln oder gesammelt wieder entfernen.
               </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {!confirmBulkDeleteRecent && (
+                <button
+                  type="button"
+                  onClick={handleHideRecentAiList}
+                  className="px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  title="Liste ausblenden (Termine bleiben im Kalender)"
+                >
+                  <EyeOff className="w-3.5 h-3.5" />
+                  Liste ausblenden
+                </button>
+              )}
+              {canWrite &&
+                (confirmBulkDeleteRecent ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-medium text-red-700 dark:text-red-400">
+                      Alle {displayedRecentAiEvents.length} entfernen?
+                    </span>
+                    <button
+                      type="button"
+                      disabled={bulkDeletingRecent}
+                      onClick={() => void handleBulkDeleteRecentAi()}
+                      className="px-3 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {bulkDeletingRecent ? 'Entfernt…' : 'Ja, alle entfernen'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={bulkDeletingRecent}
+                      onClick={() => setConfirmBulkDeleteRecent(false)}
+                      className="px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+                    >
+                      Abbrechen
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={bulkDeletingRecent || deletingRecentEventId !== null}
+                    onClick={() => setConfirmBulkDeleteRecent(true)}
+                    className="px-3 py-1.5 text-xs font-medium text-red-700 dark:text-red-400 border border-red-200 dark:border-red-900/70 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Alle entfernen ({displayedRecentAiEvents.length})
+                  </button>
+                ))}
             </div>
           </div>
           <div className="divide-y divide-slate-200 dark:divide-slate-800">
-            {pendingAiEvents.map((ev) => (
-              <div
-                key={ev.id}
-                className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-              >
-                <div className="space-y-0.5 min-w-0">
-                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                    {ev.title}
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                    <span className="font-mono tabular-nums text-amber-700 dark:text-amber-400 font-medium">
-                      {formatDateDe(ev.event_date)} {ev.event_time || ''}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span
-                        className="w-2 h-2 rounded-xs shrink-0"
-                        style={{
-                          backgroundColor:
-                            categoryColorMap.get((ev.category || '').toLowerCase()) || '#0f766e',
-                        }}
-                      />
-                      {ev.category}
-                    </span>
-                    {ev.document_id && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <button
-                          type="button"
-                          onClick={() => onSelectDocument(ev.document_id!)}
-                          className="text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
-                        >
-                          {ev.document_asn} ({ev.document_title})
-                        </button>
-                      </>
-                    )}
+            {displayedRecentAiEvents.map((ev) => {
+              const isRemoving = deletingRecentEventId === ev.id;
+              return (
+                <div
+                  key={ev.id}
+                  className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                      {ev.title}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-mono tabular-nums text-teal-700 dark:text-teal-400 font-medium">
+                        {formatDateDe(ev.event_date)} {ev.event_time || ''}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className="w-2 h-2 rounded-xs shrink-0"
+                          style={{
+                            backgroundColor:
+                              categoryColorMap.get((ev.category || '').toLowerCase()) || '#0f766e',
+                          }}
+                        />
+                        {ev.category}
+                      </span>
+                      {ev.document_id && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            onClick={() => onSelectDocument(ev.document_id!)}
+                            className="text-teal-700 dark:text-teal-400 hover:underline cursor-pointer text-left"
+                          >
+                            {ev.document_asn} ({ev.document_title})
+                          </button>
+                        </>
+                      )}
+                      {ev.created_at && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums text-[11px] text-slate-400 dark:text-slate-500">
+                            Eingetragen: {formatDateTimeDe(ev.created_at)}
+                          </span>
+                        </>
+                      )}
+                    </div>
                   </div>
+                  {canWrite && (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isRemoving || bulkDeletingRecent}
+                        onClick={() => void handleRemoveRecentAiEvent(ev)}
+                        className="px-3 py-1.5 text-xs font-medium text-red-700 dark:text-red-400 border border-red-200 dark:border-red-900/70 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        {isRemoving ? 'Entfernt…' : 'Entfernen'}
+                      </button>
+                    </div>
+                  )}
                 </div>
-                {canWrite && (
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => void handleUpdateStatus(ev.id, 'confirmed')}
-                      className="px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      Übernehmen
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleUpdateStatus(ev.id, 'dismissed')}
-                      className="px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      Verwerfen
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
+          {(visibleRecentAiEvents.length > RECENT_AI_DEFAULT_LIMIT || hiddenRecentAiCount > 0) && (
+            <div className="px-5 py-2.5 bg-slate-50/70 dark:bg-slate-950/40 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+              {visibleRecentAiEvents.length > RECENT_AI_DEFAULT_LIMIT ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAllRecentAi((v) => !v);
+                    setConfirmBulkDeleteRecent(false);
+                  }}
+                  className="font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                >
+                  {showAllRecentAi
+                    ? `Nur die letzten ${RECENT_AI_DEFAULT_LIMIT} anzeigen`
+                    : `Alle ${visibleRecentAiEvents.length} eingetragenen KI-Termine anzeigen`}
+                </button>
+              ) : (
+                <span />
+              )}
+              {hiddenRecentAiCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleShowHiddenRecentAiList}
+                  className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:underline flex items-center gap-1 cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  {hiddenRecentAiCount} ausgeblendete wieder einblenden
+                </button>
+              )}
+            </div>
+          )}
         </div>
-      )}
+      ) : recentAiEvents.length > 0 ? (
+        <div className="px-4 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl flex items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-400">
+          <span>
+            Zuletzt von der KI eingetragene Termine ({recentAiEvents.length}) sind ausgeblendet.
+          </span>
+          <button
+            type="button"
+            onClick={handleShowHiddenRecentAiList}
+            className="font-medium text-teal-700 dark:text-teal-400 hover:underline flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+          >
+            <Eye className="w-3.5 h-3.5" />
+            Liste einblenden
+          </button>
+        </div>
+      ) : null}
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* Monthly Calendar */}
@@ -1916,9 +2110,7 @@ export function CalendarView({
                             ev.sync_source_id !== null && ev.sync_source_id !== undefined;
                           const extStyle = isExternal
                             ? getSourceColorMeta(ev.sync_source_color).cellClass
-                            : ev.status === 'pending_review'
-                              ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200 border border-amber-200 dark:border-amber-800'
-                              : 'bg-teal-50 dark:bg-teal-950/50 text-teal-900 dark:text-teal-200 border border-teal-200/80 dark:border-teal-800';
+                            : 'bg-teal-50 dark:bg-teal-950/50 text-teal-900 dark:text-teal-200 border border-teal-200/80 dark:border-teal-800';
                           return (
                             <button
                               key={ev.id}

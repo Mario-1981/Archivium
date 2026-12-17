@@ -1,14 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowRight,
   Building2,
   Calendar,
   Check,
   FileType2,
+  Loader2,
   Pencil,
   Plus,
   Search,
   Tag,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
@@ -30,6 +33,27 @@ export const COLOR_SWATCHES = [
   '#475569', // Slate
 ];
 
+type CleanupScopeKind = 'document_types' | 'tags' | 'correspondents';
+type ManagerTabKind = TaxonomyKind | 'ai_cleanup';
+
+interface CleanupProposal {
+  id: string;
+  kind: CleanupScopeKind;
+  action: 'merge' | 'delete' | 'rename';
+  sourceItems: Array<{ id: number; name: string; usageCount: number }>;
+  targetName?: string;
+  reason: string;
+  source: 'ai' | 'rule';
+}
+
+interface CleanupAnalysisResponse {
+  summary: string;
+  proposals: CleanupProposal[];
+  provider: string;
+  model: string;
+  ruleFallbackOnly?: boolean;
+}
+
 interface TaxonomyManagerModalProps {
   initialTab: TaxonomyKind;
   correspondents: TaxonomyItem[];
@@ -38,17 +62,33 @@ interface TaxonomyManagerModalProps {
   calendarCategories: CalendarCategoryItem[];
   canWriteDocs: boolean;
   canWriteCalendar: boolean;
+  aiEnabled?: boolean;
   onClose: () => void;
   onChanged: () => Promise<void> | void;
 }
 
 interface TabDef {
-  kind: TaxonomyKind;
+  kind: ManagerTabKind;
   label: string;
   singular: string;
   icon: React.ComponentType<{ className?: string }>;
   visible: boolean;
 }
+
+const CLEANUP_KIND_LABEL: Record<CleanupScopeKind, string> = {
+  document_types: 'Dokumenttyp',
+  tags: 'Schlagwort',
+  correspondents: 'Absender',
+};
+
+const CLEANUP_ACTION_META: Record<
+  CleanupProposal['action'],
+  { label: string; cls: string }
+> = {
+  merge: { label: 'Zusammenführen', cls: 'text-teal-700 dark:text-teal-400' },
+  rename: { label: 'Umbenennen', cls: 'text-amber-700 dark:text-amber-400' },
+  delete: { label: 'Entfernen', cls: 'text-red-700 dark:text-red-400' },
+};
 
 export function TaxonomyManagerModal({
   initialTab,
@@ -58,6 +98,7 @@ export function TaxonomyManagerModal({
   calendarCategories,
   canWriteDocs,
   canWriteCalendar,
+  aiEnabled = false,
   onClose,
   onChanged,
 }: TaxonomyManagerModalProps) {
@@ -92,11 +133,18 @@ export function TaxonomyManagerModal({
           icon: Calendar,
           visible: canWriteCalendar,
         },
+        {
+          kind: 'ai_cleanup' as const,
+          label: 'KI-Aufräumen',
+          singular: 'KI-Aufräumen',
+          icon: Wand2,
+          visible: canWriteDocs,
+        },
       ].filter((t) => t.visible),
     [canWriteDocs, canWriteCalendar]
   );
 
-  const [activeTab, setActiveTab] = useState<TaxonomyKind>(() => {
+  const [activeTab, setActiveTab] = useState<ManagerTabKind>(() => {
     if (tabs.some((t) => t.kind === initialTab)) return initialTab;
     return tabs[0]?.kind ?? 'document_types';
   });
@@ -124,11 +172,25 @@ export function TaxonomyManagerModal({
   // Confirm delete state
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
+  // AI Cleanup state
+  const [cleanupScopes, setCleanupScopes] = useState<CleanupScopeKind[]>([
+    'document_types',
+    'tags',
+  ]);
+  const [cleanupInstructions, setCleanupInstructions] = useState('');
+  const [cleanupAnalyzing, setCleanupAnalyzing] = useState(false);
+  const [cleanupApplying, setCleanupApplying] = useState(false);
+  const [cleanupSummary, setCleanupSummary] = useState<string | null>(null);
+  const [cleanupModelLabel, setCleanupModelLabel] = useState<string | null>(null);
+  const [cleanupProposals, setCleanupProposals] = useState<CleanupProposal[]>([]);
+  const [selectedProposalIds, setSelectedProposalIds] = useState<string[]>([]);
+  const [editedTargetNames, setEditedTargetNames] = useState<Record<string, string>>({});
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  function resetFormsOnTabChange(next: TaxonomyKind) {
+  function resetFormsOnTabChange(next: ManagerTabKind) {
     setActiveTab(next);
     setNewName('');
     setNewDesc('');
@@ -139,6 +201,129 @@ export function TaxonomyManagerModal({
     setConfirmDeleteId(null);
     setError(null);
     setNotice(null);
+  }
+
+  function toggleCleanupScope(scope: CleanupScopeKind) {
+    setCleanupScopes((prev) =>
+      prev.includes(scope)
+        ? prev.length > 1
+          ? prev.filter((s) => s !== scope)
+          : prev
+        : [...prev, scope]
+    );
+  }
+
+  function toggleProposalSelection(id: string) {
+    setSelectedProposalIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  }
+
+  async function handleRunAiCleanupAnalyze() {
+    if (cleanupScopes.length === 0) return;
+    setCleanupAnalyzing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<CleanupAnalysisResponse>(
+        '/api/v1/taxonomy/ai-cleanup/analyze',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            scopes: cleanupScopes,
+            instructions: cleanupInstructions.trim() || undefined,
+          }),
+        }
+      );
+      setCleanupSummary(res.summary);
+      setCleanupModelLabel(
+        res.ruleFallbackOnly
+          ? 'Regelprüfung (KI nicht konfiguriert)'
+          : res.model
+            ? `${res.provider === 'ollama' ? 'Ollama' : 'OpenAI-kompatibel'} · ${res.model}`
+            : null
+      );
+      setCleanupProposals(res.proposals);
+      setSelectedProposalIds(res.proposals.map((p) => p.id));
+      const nextTargets: Record<string, string> = {};
+      for (const p of res.proposals) {
+        if (p.targetName) {
+          nextTargets[p.id] = p.targetName;
+        }
+      }
+      setEditedTargetNames(nextTargets);
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'KI-Analyse der Stammdaten ist fehlgeschlagen.'
+      );
+    } finally {
+      setCleanupAnalyzing(false);
+    }
+  }
+
+  async function handleApplyAiCleanup() {
+    const selected = cleanupProposals.filter((p) => selectedProposalIds.includes(p.id));
+    if (selected.length === 0) return;
+
+    const actionsPayload = selected.map((p) => {
+      const customTarget =
+        p.action === 'merge' || p.action === 'rename'
+          ? (editedTargetNames[p.id] ?? p.targetName ?? '').trim()
+          : undefined;
+      return {
+        kind: p.kind,
+        action: p.action,
+        sourceIds: p.sourceItems.map((s) => s.id),
+        ...(customTarget ? { targetName: customTarget } : {}),
+      };
+    });
+
+    if (
+      actionsPayload.some(
+        (a) => (a.action === 'merge' || a.action === 'rename') && !a.targetName
+      )
+    ) {
+      setError('Bitte geben Sie für alle ausgewählten Zusammenführungen/Umbenennungen einen Zielnamen an.');
+      return;
+    }
+
+    setCleanupApplying(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        appliedCount: number;
+        mergedCount: number;
+        renamedCount: number;
+        deletedCount: number;
+        updatedDocuments: number;
+      }>('/api/v1/taxonomy/ai-cleanup/apply', {
+        method: 'POST',
+        body: JSON.stringify({ actions: actionsPayload }),
+      });
+
+      const parts: string[] = [];
+      if (res.mergedCount > 0) parts.push(`${res.mergedCount} zusammengeführt`);
+      if (res.renamedCount > 0) parts.push(`${res.renamedCount} umbenannt`);
+      if (res.deletedCount > 0) parts.push(`${res.deletedCount} entfernt`);
+      setNotice(
+        `Aufräumen abgeschlossen: ${parts.join(', ') || `${res.appliedCount} Aktionen`}${
+          res.updatedDocuments > 0
+            ? ` (${res.updatedDocuments} Dokument-Zuordnung${res.updatedDocuments === 1 ? '' : 'en'} aktualisiert)`
+            : ''
+        }.`
+      );
+      setCleanupProposals((prev) => prev.filter((p) => !selectedProposalIds.includes(p.id)));
+      setSelectedProposalIds([]);
+      await onChanged();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Aufräum-Aktionen konnten nicht angewendet werden.'
+      );
+    } finally {
+      setCleanupApplying(false);
+    }
   }
 
   const activeMeta = tabs.find((t) => t.kind === activeTab) ?? tabs[0];
@@ -320,7 +505,9 @@ export function TaxonomyManagerModal({
                   ? correspondents.length
                   : tab.kind === 'tags'
                     ? tags.length
-                    : calendarCategories.length;
+                    : tab.kind === 'calendar_categories'
+                      ? calendarCategories.length
+                      : null;
             return (
               <button
                 key={tab.kind}
@@ -334,9 +521,11 @@ export function TaxonomyManagerModal({
               >
                 <Icon className="w-3.5 h-3.5" />
                 <span>{tab.label}</span>
-                <span className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
-                  {count}
-                </span>
+                {count !== null && (
+                  <span className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
+                    {count}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -355,6 +544,263 @@ export function TaxonomyManagerModal({
             </div>
           )}
 
+          {activeTab === 'ai_cleanup' ? (
+            <div className="space-y-5">
+              <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-4">
+                <div>
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                    Stammdaten per KI prüfen &amp; vereinheitlichen
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                    Die KI erkennt doppelte oder synonyme Einträge (z.B. „Lohnbescheinigung“ und
+                    „Gehaltsbescheinigung“ → „Lohn/Gehalt“) sowie ungeeignete Datums-Schlagwörter
+                    (z.B. „April 2023“). Alle Vorschläge werden zuerst zur Prüfung angezeigt, bevor
+                    etwas geändert wird.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <span className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Zu prüfende Bereiche
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(
+                      [
+                        {
+                          key: 'document_types',
+                          label: 'Dokumenttypen',
+                          count: documentTypes.length,
+                        },
+                        {
+                          key: 'tags',
+                          label: 'Schlagwörter',
+                          count: tags.length,
+                        },
+                        {
+                          key: 'correspondents',
+                          label: 'Absender',
+                          count: correspondents.length,
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const checked = cleanupScopes.includes(opt.key);
+                      return (
+                        <label
+                          key={opt.key}
+                          className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
+                            checked
+                              ? 'border-teal-600/60 dark:border-teal-500/60 bg-teal-50/70 dark:bg-teal-950/40 text-teal-900 dark:text-teal-200 font-medium'
+                              : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={cleanupAnalyzing || cleanupApplying}
+                            onChange={() => toggleCleanupScope(opt.key)}
+                            className="rounded border-slate-300 text-teal-700 focus:ring-teal-700"
+                          />
+                          <span>{opt.label}</span>
+                          <span className="font-mono text-[11px] tabular-nums opacity-70">
+                            {opt.count}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Eigene Anweisung an die KI (optional)
+                  </label>
+                  <textarea
+                    rows={2}
+                    maxLength={1000}
+                    disabled={cleanupAnalyzing || cleanupApplying}
+                    value={cleanupInstructions}
+                    onChange={(e) => setCleanupInstructions(e.target.value)}
+                    placeholder="z.B. Lohn- und Gehaltsbescheinigungen zu „Lohn/Gehalt“ zusammenfassen, alle Monats- oder Jahresangaben aus Schlagwörtern entfernen…"
+                    className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {aiEnabled
+                      ? 'Neue Dokumente erhalten ab sofort automatisch keine Datums-Schlagwörter mehr.'
+                      : 'KI nicht konfiguriert — Datums-Schlagwörter können trotzdem per Regel erkannt werden.'}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={cleanupAnalyzing || cleanupApplying || cleanupScopes.length === 0}
+                    onClick={() => void handleRunAiCleanupAnalyze()}
+                    className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    {cleanupAnalyzing ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Wand2 className="w-3.5 h-3.5" />
+                    )}
+                    <span>{cleanupAnalyzing ? 'KI analysiert…' : 'KI-Analyse starten'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {cleanupSummary && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <p className="font-medium text-slate-900 dark:text-slate-100">
+                        {cleanupSummary}
+                      </p>
+                      {cleanupModelLabel && (
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Quelle: {cleanupModelLabel}
+                        </p>
+                      )}
+                    </div>
+                    {cleanupProposals.length > 0 && (
+                      <div className="flex items-center gap-3 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedProposalIds(
+                              selectedProposalIds.length === cleanupProposals.length
+                                ? []
+                                : cleanupProposals.map((p) => p.id)
+                            )
+                          }
+                          className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                        >
+                          {selectedProposalIds.length === cleanupProposals.length
+                            ? 'Auswahl aufheben'
+                            : 'Alle auswählen'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {cleanupProposals.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-800 rounded-lg">
+                      Keine weiteren Aufräum-Vorschläge offen.
+                    </div>
+                  ) : (
+                    <>
+                      <div className="border border-slate-200 dark:border-slate-800 rounded-lg divide-y divide-slate-200 dark:divide-slate-800">
+                        {cleanupProposals.map((prop) => {
+                          const checked = selectedProposalIds.includes(prop.id);
+                          const actionMeta = CLEANUP_ACTION_META[prop.action];
+                          const totalDocs = prop.sourceItems.reduce(
+                            (sum, item) => sum + item.usageCount,
+                            0
+                          );
+                          return (
+                            <div
+                              key={prop.id}
+                              className={`p-3.5 space-y-2 transition-colors ${
+                                checked
+                                  ? 'bg-white dark:bg-slate-900'
+                                  : 'bg-slate-50/70 dark:bg-slate-950/40 opacity-65'
+                              }`}
+                            >
+                              <div className="flex items-start gap-3">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={cleanupApplying}
+                                  onChange={() => toggleProposalSelection(prop.id)}
+                                  aria-label={`Vorschlag ${prop.action} auswählen`}
+                                  className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-700 cursor-pointer"
+                                />
+                                <div className="min-w-0 flex-1 space-y-2">
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                                    <span className={`font-semibold ${actionMeta.cls}`}>
+                                      {actionMeta.label}
+                                    </span>
+                                    <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                                      ·
+                                    </span>
+                                    <span className="text-slate-600 dark:text-slate-400">
+                                      {CLEANUP_KIND_LABEL[prop.kind]}
+                                    </span>
+                                    <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                                      ·
+                                    </span>
+                                    <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                                      {totalDocs} {totalDocs === 1 ? 'Dokument' : 'Dokumente'}
+                                    </span>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                                    <span className="font-medium text-slate-900 dark:text-slate-100">
+                                      {prop.sourceItems
+                                        .map((s) => `${s.name} (${s.usageCount})`)
+                                        .join(' + ')}
+                                    </span>
+
+                                    {(prop.action === 'merge' || prop.action === 'rename') && (
+                                      <>
+                                        <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                        <input
+                                          type="text"
+                                          maxLength={120}
+                                          disabled={!checked || cleanupApplying}
+                                          value={editedTargetNames[prop.id] ?? prop.targetName ?? ''}
+                                          onChange={(e) =>
+                                            setEditedTargetNames((prev) => ({
+                                              ...prev,
+                                              [prop.id]: e.target.value,
+                                            }))
+                                          }
+                                          aria-label="Zielname"
+                                          className="px-2.5 py-1 text-xs font-medium bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 min-w-[160px]"
+                                        />
+                                      </>
+                                    )}
+                                  </div>
+
+                                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                                    {prop.reason}
+                                  </p>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 pt-1">
+                        <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                          {selectedProposalIds.length} von {cleanupProposals.length} ausgewählt
+                        </span>
+                        <button
+                          type="button"
+                          disabled={cleanupApplying || selectedProposalIds.length === 0}
+                          onClick={() => void handleApplyAiCleanup()}
+                          className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                        >
+                          {cleanupApplying ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Check className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {cleanupApplying
+                              ? 'Wird angewendet…'
+                              : `${selectedProposalIds.length} ${
+                                  selectedProposalIds.length === 1 ? 'Änderung' : 'Änderungen'
+                                } anwenden`}
+                          </span>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
           {/* Create Form */}
           <form
             onSubmit={handleCreate}
@@ -670,6 +1116,8 @@ export function TaxonomyManagerModal({
               })
             )}
           </div>
+            </>
+          )}
         </div>
 
         {/* Footer */}

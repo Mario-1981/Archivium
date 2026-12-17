@@ -92,12 +92,14 @@ import {
   type DocumentTaxonomyKind,
 } from './server/services/taxonomy.ts';
 import {
+  analyzeTaxonomyCleanupWithAi,
   answerSemanticQueryWithAi,
   cosineSimilarity,
   detectDocumentScanWithAi,
   generateEmbeddingWithAi,
   getAiRuntimeStatus,
   getSettingMap,
+  isDateLikeTag,
   testAiApiConnection,
 } from './server/services/ai.ts';
 import {
@@ -4706,6 +4708,75 @@ async function startServer(): Promise<void> {
     }
   );
 
+  app.post(
+    '/api/v1/calendar/events/bulk-delete',
+    requireAuth,
+    requirePermission('calendar.write'),
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        ids: z.array(z.number().int().positive()).min(1).max(100),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Liste von Termin-IDs.' });
+        return;
+      }
+
+      const uniqueIds = Array.from(new Set(parsed.data.ids));
+      const deletedIds: number[] = [];
+      let skippedCount = 0;
+      let forbiddenCount = 0;
+
+      for (const id of uniqueIds) {
+        const current = await db.get<{ owner_id: number | null; document_id: number | null }>(
+          'SELECT owner_id, document_id FROM calendar_events WHERE id = ?',
+          [id]
+        );
+        if (!current) {
+          skippedCount++;
+          continue;
+        }
+        const isEventOwner =
+          current.owner_id !== null &&
+          current.owner_id !== undefined &&
+          Number(current.owner_id) === req.user!.id;
+
+        if (current.document_id !== null && current.document_id !== undefined) {
+          const canReadDoc = await canAccessDocument(db, req.user!, Number(current.document_id), 'read');
+          if (!canReadDoc) {
+            forbiddenCount++;
+            continue;
+          }
+          const canModifyDoc =
+            (await canAccessDocument(db, req.user!, Number(current.document_id), 'delete')) ||
+            (await canAccessDocument(db, req.user!, Number(current.document_id), 'write'));
+          if (!hasPermission(req.user!, 'documents.manage_all') && !canModifyDoc && !isEventOwner) {
+            forbiddenCount++;
+            continue;
+          }
+        } else if (!hasPermission(req.user!, 'documents.manage_all') && !isEventOwner) {
+          forbiddenCount++;
+          continue;
+        }
+
+        await db.run('DELETE FROM calendar_events WHERE id = ?', [id]);
+        deletedIds.push(id);
+      }
+
+      if (deletedIds.length === 0 && forbiddenCount > 0) {
+        res.status(403).json({ error: 'Keine Löschberechtigung für die ausgewählten Termine.' });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        deletedCount: deletedIds.length,
+        deletedIds,
+        skippedCount: skippedCount + forbiddenCount,
+      });
+    }
+  );
+
   // =========================================================================
   // Async Jobs Queue API
   // =========================================================================
@@ -4870,6 +4941,417 @@ async function startServer(): Promise<void> {
       usedByOtherUsers: Boolean(otherLink) || otherCreator || otherMailTag,
     };
   }
+
+  app.post('/api/v1/taxonomy/ai-cleanup/analyze', requireAuth, async (req: AuthedRequest, res) => {
+    if (!hasAnyPermission(req.user!, ['documents.write', 'documents.manage_all'])) {
+      res.status(403).json({
+        error: 'Fehlende Berechtigung zum Analysieren und Aufräumen von Stammdaten.',
+      });
+      return;
+    }
+
+    const schema = z.object({
+      scopes: z
+        .array(z.enum(['document_types', 'tags', 'correspondents']))
+        .min(1)
+        .max(3)
+        .default(['document_types', 'tags']),
+      instructions: z.string().max(1000).optional(),
+    });
+
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Ungültige Analyse-Parameter.' });
+      return;
+    }
+
+    try {
+      const scoped = await getScopedTaxonomyForUser(db, req.user!);
+      const result = await analyzeTaxonomyCleanupWithAi(db, {
+        scopes: parsed.data.scopes,
+        documentTypes: scoped.documentTypes.map((t: any) => ({
+          id: Number(t.id),
+          name: String(t.name),
+          usageCount: Number(t.usage_count || 0),
+        })),
+        tags: scoped.tags.map((t: any) => ({
+          id: Number(t.id),
+          name: String(t.name),
+          usageCount: Number(t.usage_count || 0),
+        })),
+        correspondents: scoped.correspondents.map((c: any) => ({
+          id: Number(c.id),
+          name: String(c.name),
+          usageCount: Number(c.usage_count || 0),
+        })),
+        instructions: parsed.data.instructions,
+      });
+
+      res.json({
+        ...result,
+        analyzedCounts: {
+          document_types: parsed.data.scopes.includes('document_types')
+            ? scoped.documentTypes.length
+            : 0,
+          tags: parsed.data.scopes.includes('tags') ? scoped.tags.length : 0,
+          correspondents: parsed.data.scopes.includes('correspondents')
+            ? scoped.correspondents.length
+            : 0,
+        },
+      });
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'KI-Analyse der Stammdaten fehlgeschlagen.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/v1/taxonomy/ai-cleanup/apply', requireAuth, async (req: AuthedRequest, res) => {
+    if (!hasAnyPermission(req.user!, ['documents.write', 'documents.manage_all'])) {
+      res.status(403).json({
+        error: 'Fehlende Berechtigung zum Aufräumen von Stammdaten.',
+      });
+      return;
+    }
+
+    const actionSchema = z.object({
+      kind: z.enum(['document_types', 'tags', 'correspondents']),
+      action: z.enum(['merge', 'delete', 'rename']),
+      sourceIds: z.array(z.number().int().positive()).min(1).max(50),
+      targetName: z.string().trim().min(1).max(120).optional(),
+    });
+
+    const schema = z.object({
+      actions: z.array(actionSchema).min(1).max(100),
+    });
+
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Ungültige Aufräum-Aktionen übermittelt.' });
+      return;
+    }
+
+    const user = req.user!;
+    const canManageAll = hasPermission(user, 'documents.manage_all');
+    const visibleTax = await getVisibleTaxonomyIdSets(db, user);
+    const insertTagSql =
+      db.driver === 'mariadb'
+        ? 'INSERT IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)'
+        : 'INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)';
+
+    const isVisibleForKind = (kind: DocumentTaxonomyKind, id: number): boolean => {
+      if (canManageAll) return true;
+      if (kind === 'correspondents') return visibleTax.correspondentIds.has(id);
+      if (kind === 'document_types') return visibleTax.documentTypeIds.has(id);
+      return visibleTax.tagIds.has(id);
+    };
+
+    const getReferencingDocIds = async (
+      kind: DocumentTaxonomyKind,
+      itemId: number
+    ): Promise<number[]> => {
+      const rows =
+        kind === 'correspondents'
+          ? await db.query<{ id: number }>(
+              'SELECT id FROM documents WHERE correspondent_id = ?',
+              [itemId]
+            )
+          : kind === 'document_types'
+            ? await db.query<{ id: number }>(
+                'SELECT id FROM documents WHERE document_type_id = ?',
+                [itemId]
+              )
+            : await db.query<{ id: number }>(
+                'SELECT document_id AS id FROM document_tags WHERE tag_id = ?',
+                [itemId]
+              );
+      return rows.map((r) => Number(r.id));
+    };
+
+    const hasRemainingGlobalRefs = async (
+      kind: DocumentTaxonomyKind,
+      itemId: number
+    ): Promise<boolean> => {
+      const docs = await getReferencingDocIds(kind, itemId);
+      if (docs.length > 0) return true;
+      if (kind === 'tags') {
+        const mailRef = await db.get<{ id: number }>(
+          'SELECT id FROM email_accounts WHERE default_tag_id = ? LIMIT 1',
+          [itemId]
+        );
+        if (mailRef) return true;
+      }
+      if (!canManageAll) {
+        const otherUserLink = await db.get<{ user_id: number }>(
+          'SELECT user_id FROM user_taxonomy_items WHERE kind = ? AND item_id = ? AND user_id <> ? LIMIT 1',
+          [kind, itemId, user.id]
+        );
+        if (otherUserLink) return true;
+      }
+      return false;
+    };
+
+    const findOrCreateTarget = async (
+      kind: DocumentTaxonomyKind,
+      targetName: string,
+      fallbackColor = '#0f766e'
+    ): Promise<number> => {
+      const existing = await db.get<{ id: number }>(
+        `SELECT id FROM ${kind} WHERE LOWER(name) = LOWER(?)`,
+        [targetName]
+      );
+      if (existing) {
+        const targetId = Number(existing.id);
+        await linkUserTaxonomyItem(db, user.id, kind, targetId);
+        return targetId;
+      }
+      if (kind === 'tags') {
+        const r = await db.run('INSERT INTO tags (name, color, created_by) VALUES (?, ?, ?)', [
+          targetName,
+          fallbackColor,
+          user.id,
+        ]);
+        await linkUserTaxonomyItem(db, user.id, 'tags', r.lastInsertRowid);
+        return r.lastInsertRowid;
+      }
+      if (kind === 'document_types') {
+        const r = await db.run(
+          'INSERT INTO document_types (name, description, created_by) VALUES (?, ?, ?)',
+          [targetName, '', user.id]
+        );
+        await linkUserTaxonomyItem(db, user.id, 'document_types', r.lastInsertRowid);
+        return r.lastInsertRowid;
+      }
+      const r = await db.run(
+        'INSERT INTO correspondents (name, match_pattern, description, created_by) VALUES (?, ?, ?, ?)',
+        [targetName, '', '', user.id]
+      );
+      await linkUserTaxonomyItem(db, user.id, 'correspondents', r.lastInsertRowid);
+      return r.lastInsertRowid;
+    };
+
+    const migrateSourceToTarget = async (
+      kind: DocumentTaxonomyKind,
+      srcId: number,
+      targetId: number
+    ): Promise<number> => {
+      if (srcId === targetId) return 0;
+      let touched = 0;
+      const docIds = await getReferencingDocIds(kind, srcId);
+      for (const docId of docIds) {
+        if (!canManageAll && !(await canAccessDocument(db, user, docId, 'write'))) {
+          continue;
+        }
+        if (kind === 'document_types') {
+          await db.run(
+            "UPDATE documents SET document_type_id = ?, updated_at = datetime('now') WHERE id = ?",
+            [targetId, docId]
+          );
+        } else if (kind === 'correspondents') {
+          await db.run(
+            "UPDATE documents SET correspondent_id = ?, updated_at = datetime('now') WHERE id = ?",
+            [targetId, docId]
+          );
+        } else {
+          await db.run(insertTagSql, [docId, targetId]);
+          await db.run('DELETE FROM document_tags WHERE document_id = ? AND tag_id = ?', [
+            docId,
+            srcId,
+          ]);
+        }
+        touched += 1;
+      }
+
+      if (kind === 'tags') {
+        if (canManageAll) {
+          await db.run('UPDATE email_accounts SET default_tag_id = ? WHERE default_tag_id = ?', [
+            targetId,
+            srcId,
+          ]);
+        } else {
+          await db.run(
+            'UPDATE email_accounts SET default_tag_id = ? WHERE default_tag_id = ? AND owner_id = ?',
+            [targetId, srcId, user.id]
+          );
+        }
+      }
+
+      await unlinkUserTaxonomyItem(db, user.id, kind, srcId);
+      if (canManageAll || !(await hasRemainingGlobalRefs(kind, srcId))) {
+        await deleteTaxonomyLinksForItem(db, kind, srcId);
+        await db.run(`DELETE FROM ${kind} WHERE id = ?`, [srcId]);
+      }
+      return touched;
+    };
+
+    let mergedCount = 0;
+    let renamedCount = 0;
+    let deletedCount = 0;
+    let updatedDocuments = 0;
+    let skipped = 0;
+
+    for (const item of parsed.data.actions) {
+      const { kind, action } = item;
+      const uniqueSourceIds = Array.from(new Set(item.sourceIds)).filter((id) =>
+        isVisibleForKind(kind, id)
+      );
+      if (uniqueSourceIds.length === 0) {
+        skipped += 1;
+        continue;
+      }
+
+      if (action === 'merge') {
+        const targetName = (item.targetName || '').trim();
+        if (!targetName || uniqueSourceIds.length < 2 || (kind === 'tags' && isDateLikeTag(targetName))) {
+          skipped += 1;
+          continue;
+        }
+        let fallbackColor = '#0f766e';
+        if (kind === 'tags') {
+          const firstTag = await db.get<{ color: string }>('SELECT color FROM tags WHERE id = ?', [
+            uniqueSourceIds[0],
+          ]);
+          if (firstTag?.color) fallbackColor = firstTag.color;
+        }
+        const targetId = await findOrCreateTarget(kind, targetName, fallbackColor);
+        for (const srcId of uniqueSourceIds) {
+          if (srcId === targetId) continue;
+          const existsRow = await db.get<{ id: number }>(
+            `SELECT id FROM ${kind} WHERE id = ?`,
+            [srcId]
+          );
+          if (!existsRow) continue;
+          updatedDocuments += await migrateSourceToTarget(kind, srcId, targetId);
+        }
+        mergedCount += 1;
+        continue;
+      }
+
+      if (action === 'rename') {
+        const srcId = uniqueSourceIds[0];
+        const targetName = (item.targetName || '').trim();
+        if (!targetName || (kind === 'tags' && isDateLikeTag(targetName))) {
+          skipped += 1;
+          continue;
+        }
+        const current = await db.get<{ id: number; name: string; created_by: number | null; color?: string }>(
+          kind === 'tags'
+            ? 'SELECT id, name, created_by, color FROM tags WHERE id = ?'
+            : `SELECT id, name, created_by FROM ${kind} WHERE id = ?`,
+          [srcId]
+        );
+        if (!current) {
+          skipped += 1;
+          continue;
+        }
+        const existingTarget = await db.get<{ id: number }>(
+          `SELECT id FROM ${kind} WHERE LOWER(name) = LOWER(?) AND id <> ?`,
+          [targetName, srcId]
+        );
+        if (existingTarget) {
+          const targetId = Number(existingTarget.id);
+          await linkUserTaxonomyItem(db, user.id, kind, targetId);
+          updatedDocuments += await migrateSourceToTarget(kind, srcId, targetId);
+          mergedCount += 1;
+          continue;
+        }
+
+        let canRenameInPlace = canManageAll;
+        if (!canRenameInPlace) {
+          const usage = await inspectDocumentTaxonomyUsageForUser(
+            user,
+            kind,
+            srcId,
+            current.created_by
+          );
+          canRenameInPlace = usage.unwritableDocCount === 0 && !usage.usedByOtherUsers;
+        }
+
+        if (canRenameInPlace) {
+          await db.run(`UPDATE ${kind} SET name = ? WHERE id = ?`, [targetName, srcId]);
+          renamedCount += 1;
+        } else {
+          const targetId = await findOrCreateTarget(
+            kind,
+            targetName,
+            current.color || '#0f766e'
+          );
+          updatedDocuments += await migrateSourceToTarget(kind, srcId, targetId);
+          renamedCount += 1;
+        }
+        continue;
+      }
+
+      // action === 'delete'
+      let deletedAny = false;
+      for (const srcId of uniqueSourceIds) {
+        const existsRow = await db.get<{ id: number }>(
+          `SELECT id FROM ${kind} WHERE id = ?`,
+          [srcId]
+        );
+        if (!existsRow) continue;
+
+        const docIds = await getReferencingDocIds(kind, srcId);
+        for (const docId of docIds) {
+          if (!canManageAll && !(await canAccessDocument(db, user, docId, 'write'))) {
+            continue;
+          }
+          if (kind === 'document_types') {
+            await db.run(
+              "UPDATE documents SET document_type_id = NULL, updated_at = datetime('now') WHERE id = ?",
+              [docId]
+            );
+          } else if (kind === 'correspondents') {
+            await db.run(
+              "UPDATE documents SET correspondent_id = NULL, updated_at = datetime('now') WHERE id = ?",
+              [docId]
+            );
+          } else {
+            await db.run('DELETE FROM document_tags WHERE document_id = ? AND tag_id = ?', [
+              docId,
+              srcId,
+            ]);
+          }
+          updatedDocuments += 1;
+        }
+
+        if (kind === 'tags') {
+          if (canManageAll) {
+            await db.run('UPDATE email_accounts SET default_tag_id = NULL WHERE default_tag_id = ?', [
+              srcId,
+            ]);
+          } else {
+            await db.run(
+              'UPDATE email_accounts SET default_tag_id = NULL WHERE default_tag_id = ? AND owner_id = ?',
+              [srcId, user.id]
+            );
+          }
+        }
+
+        await unlinkUserTaxonomyItem(db, user.id, kind, srcId);
+        if (canManageAll || !(await hasRemainingGlobalRefs(kind, srcId))) {
+          await deleteTaxonomyLinksForItem(db, kind, srcId);
+          await db.run(`DELETE FROM ${kind} WHERE id = ?`, [srcId]);
+        }
+        deletedAny = true;
+      }
+      if (deletedAny) {
+        deletedCount += 1;
+      } else {
+        skipped += 1;
+      }
+    }
+
+    res.json({
+      ok: true,
+      appliedCount: mergedCount + renamedCount + deletedCount,
+      mergedCount,
+      renamedCount,
+      deletedCount,
+      updatedDocuments,
+      skipped,
+    });
+  });
 
   app.post('/api/v1/taxonomy/:kind', requireAuth, async (req: AuthedRequest, res) => {
     const kind = String(req.params.kind || '');

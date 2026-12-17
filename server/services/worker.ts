@@ -8,6 +8,7 @@ import {
   generateEmbeddingWithAi,
   getAiRuntimeStatus,
   getSettingMap,
+  isDateLikeTag,
 } from './ai.ts';
 import { readDocumentFile } from './storage.ts';
 import { inspectPdfProtection, isPdfBuffer } from './pdfProtection.ts';
@@ -401,9 +402,11 @@ async function executeSingleJob(
       ]
     );
 
+    let attachedTags = 0;
     for (const tagName of result.tags) {
-      if (!tagName.trim()) continue;
-      const tagId = await getOrCreateByName(db, 'tags', tagName);
+      const cleanTag = tagName.trim();
+      if (!cleanTag || isDateLikeTag(cleanTag)) continue;
+      const tagId = await getOrCreateByName(db, 'tags', cleanTag);
       const exists = await db.get(
         'SELECT 1 FROM document_tags WHERE document_id = ? AND tag_id = ?',
         [doc.id, tagId]
@@ -413,10 +416,11 @@ async function executeSingleJob(
           doc.id,
           tagId,
         ]);
+        attachedTags += 1;
       }
     }
 
-    return `Kategorisiert als "${result.documentType}" (${result.correspondent}), ${result.tags.length} Schlagwörter.`;
+    return `Kategorisiert als "${result.documentType}" (${result.correspondent}), ${attachedTags} Schlagwörter.`;
   }
 
   if (jobType === 'ai_embed') {
@@ -467,7 +471,7 @@ async function executeSingleJob(
       await db.run(
         `INSERT INTO calendar_events
           (document_id, owner_id, title, description, event_date, event_time, category, ai_extracted, status, reminder_days)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'pending_review', ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'confirmed', ?)`,
         [
           doc.id,
           doc.owner_id,
@@ -482,7 +486,7 @@ async function executeSingleJob(
       inserted++;
     }
     return inserted > 0
-      ? `${inserted} Termin(e) aus Dokument in den Kalender vorgeschlagen.`
+      ? `${inserted} Termin(e) aus Dokument automatisch in den Kalender eingetragen.`
       : 'Keine konkreten Termine im Dokument erkannt.';
   }
 

@@ -942,6 +942,59 @@ async function callActiveLlmJsonWithLimits<T>(
   });
 }
 
+const MONTH_NAMES_PATTERN =
+  '(?:januar|jan\\.?|februar|feb\\.?|m[äa]rz|maerz|mrz\\.?|m[äa]r\\.?|april|apr\\.?|mai|may|juni|jun\\.?|june|juli|jul\\.?|july|august|aug\\.?|september|sept?\\.?|oktober|okt\\.?|october|oct\\.?|november|nov\\.?|dezember|dez\\.?|december|dec\\.?)';
+
+const DATE_PREFIX_RE = /^(?:datum|stand|monat|jahr|zeitraum|vom|ab|bis|per)\s*[:\-]?\s+/i;
+const PURE_YEAR_RE = /^(?:19|20)\d{2}(?:\s*[\/\-–]\s*(?:(?:19|20)?\d{2}))?$/;
+const NUMERIC_FULL_DATE_RE =
+  /^(?:\d{1,2}[.\-\/]\d{1,2}[.\-\/](?:19|20)?\d{2}|(?:19|20)\d{2}[.\-\/]\d{1,2}[.\-\/]\d{1,2})$/;
+const NUMERIC_MONTH_YEAR_RE =
+  /^(?:(?:0?[1-9]|1[0-2])\s*[.\-\/]\s*(?:19|20)\d{2}|(?:19|20)\d{2}\s*[.\-\/]\s*(?:0?[1-9]|1[0-2]))$/;
+const MONTH_ONLY_OR_WITH_DATE_RE = new RegExp(
+  `^(?:(?:\\d{1,2}\\.?\\s+)?${MONTH_NAMES_PATTERN}(?:[\\s._\\-/,]+(?:19|20)?\\d{2})?|(?:19|20)\\d{2}[\\s._\\-/,]+${MONTH_NAMES_PATTERN})$`,
+  'i'
+);
+const QUARTER_OR_WEEK_RE =
+  /^(?:(?:q[1-4]|h[1-2])(?:[\s._\-\/]+(?:19|20)?\d{2})?|(?:19|20)\d{2}[\s._\-\/]+(?:q[1-4]|h[1-2])|(?:[1-4]\.?\s*quartal|quartal\s*[1-4]|[1-2]\.?\s*halbjahr|halbjahr\s*[1-2])(?:[\s._\-\/]+(?:19|20)?\d{2})?|kw\s*\d{1,2}(?:[\s._\-\/]+(?:19|20)?\d{2})?)$/i;
+
+/**
+ * Returns true if a tag string is purely a date, month, year, quarter, or calendar week
+ * (e.g. "April 2023", "04/2023", "2024", "15.04.2023", "Q2 2024", "KW 12/2025", "März").
+ */
+export function isDateLikeTag(raw: string): boolean {
+  const normalized = raw.trim().replace(/\s+/g, ' ');
+  if (!normalized) return false;
+  const cleaned = normalized.replace(DATE_PREFIX_RE, '').trim();
+  if (!cleaned) return false;
+
+  return (
+    PURE_YEAR_RE.test(cleaned) ||
+    NUMERIC_FULL_DATE_RE.test(cleaned) ||
+    NUMERIC_MONTH_YEAR_RE.test(cleaned) ||
+    MONTH_ONLY_OR_WITH_DATE_RE.test(cleaned) ||
+    QUARTER_OR_WEEK_RE.test(cleaned)
+  );
+}
+
+export function filterValidAiTags(rawTags: unknown, maxTags = 5): string[] {
+  if (!Array.isArray(rawTags)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const entry of rawTags) {
+    if (typeof entry !== 'string') continue;
+    const clean = entry.trim().replace(/\s+/g, ' ');
+    if (!clean || clean.length > 80) continue;
+    if (isDateLikeTag(clean)) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(clean);
+    if (result.length >= maxTags) break;
+  }
+  return result;
+}
+
 export async function categorizeDocumentWithAi(
   db: DbAdapter,
   text: string,
@@ -950,17 +1003,22 @@ export async function categorizeDocumentWithAi(
   existingTypes: string[],
   existingTags: string[]
 ): Promise<CategorizationResult> {
+  const safeExistingTags = existingTags.filter((t) => !isDateLikeTag(t));
   const parsed = await callActiveLlmJsonWithLimits<Partial<CategorizationResult>>(
     db,
     'Du bist ein Dokumenten-Klassifikationssystem. Antworte ausschließlich als JSON: { "suggestedTitle": string, "correspondent": string, "documentType": string, "tags": string[], "documentDate": "YYYY-MM-DD" | null, "summary": string }.',
     (limits) => {
       const trimmed = truncateDocumentText(text, limits.maxInputChars, limits.truncateStrategy);
       return `Analysiere dieses Dokument (Dateiname: "${filename}") und kategorisiere es für ein Paperless-Archiv.
-Bevorzuge nach Möglichkeit bestehende Einträge, lege aber bei Bedarf präzise neue deutsche Bezeichnungen an.
+
+Wichtige Regeln:
+1. Bevorzuge STRIKT bestehende Einträge (Dokumenttypen, Absender, Schlagwörter) und lege KEINE Synonyme oder Doppelungen an (z.B. nicht neben „Lohn/Gehalt“ zusätzlich „Lohnbescheinigung“ oder „Gehaltsabrechnung“).
+2. Verwende als Schlagwörter (tags) AUSSCHLIESSLICH thematische Begriffe (z.B. „Steuer“, „Versicherung“, „Garantie“, „Auto“, „Wichtig“).
+3. Verwende NIEMALS Datumsangaben, Monate, Quartale, Kalenderwochen oder bloße Jahreszahlen als Schlagwort (z.B. KEIN „April 2023“, „März“, „04/2023“, „2024“, „Q1 2024“, „KW 12“). Datumsangaben gehören ausschließlich in das Feld "documentDate"!
 
 Bestehende Korrespondenten: ${existingCorrespondents.join(', ') || 'Keine'}
 Bestehende Dokumenttypen: ${existingTypes.join(', ') || 'Rechnung, Vertrag, Behörde, Versicherung, Steuer, Korrespondenz'}
-Bestehende Schlagwörter: ${existingTags.join(', ') || 'Keine'}
+Bestehende Schlagwörter: ${safeExistingTags.join(', ') || 'Keine'}
 
 Dokumentinhalt:
 """
@@ -976,7 +1034,7 @@ ${trimmed}
     suggestedTitle: parsed.suggestedTitle || filename,
     correspondent: parsed.correspondent || 'Unbekannt',
     documentType: parsed.documentType || 'Korrespondenz',
-    tags: Array.isArray(parsed.tags) ? parsed.tags.slice(0, 5) : [],
+    tags: filterValidAiTags(parsed.tags, 5),
     documentDate: dateValid,
     summary: parsed.summary || '',
   };
@@ -1688,3 +1746,274 @@ export async function extractDocumentTextWithAi(
     };
   });
 }
+
+export type TaxonomyCleanupKind = 'document_types' | 'tags' | 'correspondents';
+
+export interface TaxonomyCleanupItemInput {
+  id: number;
+  name: string;
+  usageCount: number;
+}
+
+export interface TaxonomyCleanupProposal {
+  id: string;
+  kind: TaxonomyCleanupKind;
+  action: 'merge' | 'delete' | 'rename';
+  sourceItems: TaxonomyCleanupItemInput[];
+  targetName?: string;
+  reason: string;
+  source: 'ai' | 'rule';
+}
+
+export interface TaxonomyCleanupAnalysisResult {
+  summary: string;
+  proposals: TaxonomyCleanupProposal[];
+  provider: AiProviderKind;
+  model: string;
+  ruleFallbackOnly?: boolean;
+}
+
+interface RawAiCleanupProposal {
+  kind?: unknown;
+  action?: unknown;
+  sourceIds?: unknown;
+  targetName?: unknown;
+  reason?: unknown;
+}
+
+export async function analyzeTaxonomyCleanupWithAi(
+  db: DbAdapter,
+  input: {
+    scopes: TaxonomyCleanupKind[];
+    documentTypes: TaxonomyCleanupItemInput[];
+    tags: TaxonomyCleanupItemInput[];
+    correspondents: TaxonomyCleanupItemInput[];
+    instructions?: string;
+  }
+): Promise<TaxonomyCleanupAnalysisResult> {
+  const scopeSet = new Set<TaxonomyCleanupKind>(input.scopes);
+  const itemMaps: Record<TaxonomyCleanupKind, Map<number, TaxonomyCleanupItemInput>> = {
+    document_types: new Map(input.documentTypes.map((i) => [i.id, i])),
+    tags: new Map(input.tags.map((i) => [i.id, i])),
+    correspondents: new Map(input.correspondents.map((i) => [i.id, i])),
+  };
+
+  // 1. Always collect deterministic date-tag deletions when tags are in scope
+  const ruleProposals: TaxonomyCleanupProposal[] = [];
+  const ruleDeletedTagIds = new Set<number>();
+  if (scopeSet.has('tags')) {
+    for (const tag of input.tags) {
+      if (isDateLikeTag(tag.name)) {
+        ruleDeletedTagIds.add(tag.id);
+        ruleProposals.push({
+          id: `rule-delete-tags-${tag.id}`,
+          kind: 'tags',
+          action: 'delete',
+          sourceItems: [tag],
+          reason: 'Datumsangabe (Monat, Jahr, Datum oder Quartal) — gehört ins Dokumentdatum, nicht in die Schlagwörter.',
+          source: 'rule',
+        });
+      }
+    }
+  }
+
+  const hasAnyItems =
+    (scopeSet.has('document_types') && input.documentTypes.length > 0) ||
+    (scopeSet.has('tags') && input.tags.length > 0) ||
+    (scopeSet.has('correspondents') && input.correspondents.length > 0);
+
+  if (!hasAnyItems) {
+    return {
+      summary: 'In den ausgewählten Bereichen sind noch keine Einträge zum Aufräumen vorhanden.',
+      proposals: [],
+      provider: 'unconfigured',
+      model: '',
+    };
+  }
+
+  // Check AI runtime availability so we can fall back gracefully to rule-only date-tag cleanup if AI is unconfigured
+  const runtimeStatus = await getAiRuntimeStatus(db);
+  if (!runtimeStatus.enabled || runtimeStatus.llmProvider === 'unconfigured') {
+    if (ruleProposals.length > 0) {
+      return {
+        summary: `KI ist aktuell nicht aktiviert/konfiguriert — per Regel wurden ${ruleProposals.length} Datums-Schlagwörter zum Entfernen erkannt.`,
+        proposals: ruleProposals,
+        provider: 'unconfigured',
+        model: '',
+        ruleFallbackOnly: true,
+      };
+    }
+    throw new Error(
+      'KI ist aktuell nicht konfiguriert oder deaktiviert. Bitte richten Sie unter System & Verwaltung → KI ein LLM-Modell ein.'
+    );
+  }
+
+  const formatList = (list: TaxonomyCleanupItemInput[]) =>
+    list
+      .slice(0, 250)
+      .map((i) => `- [ID ${i.id}] "${i.name}" (${i.usageCount} Dok.)`)
+      .join('\n');
+
+  const sections: string[] = [];
+  if (scopeSet.has('document_types') && input.documentTypes.length > 0) {
+    sections.push(`Dokumenttypen (kind: "document_types"):\n${formatList(input.documentTypes)}`);
+  }
+  if (scopeSet.has('tags') && input.tags.length > 0) {
+    sections.push(`Schlagwörter (kind: "tags"):\n${formatList(input.tags)}`);
+  }
+  if (scopeSet.has('correspondents') && input.correspondents.length > 0) {
+    sections.push(`Absender (kind: "correspondents"):\n${formatList(input.correspondents)}`);
+  }
+
+  const customInstructions = (input.instructions || '').trim().slice(0, 1000);
+
+  const systemPrompt =
+    'Du bist ein erfahrener Archivar für ein deutsches Dokumentenmanagement-System (DMS). Analysiere die vorhandenen Stammdaten (Dokumenttypen, Schlagwörter, Absender) und schlage präzise, sichere Aufräum-Aktionen vor. Antworte ausschließlich als gültiges JSON ohne Markdown.';
+
+  const userPrompt = `Prüfe die folgenden Einträge und schlage sinnvolle Bereinigungen vor.
+
+Ziele beim Aufräumen:
+1. "merge": Synonyme, Doppelungen, Singular/Plural-Varianten oder sehr ähnliche Kategorien zusammenführen (z.B. "Lohnbescheinigung" + "Gehaltsbescheinigung" + "Gehaltsabrechnung" -> "Lohn/Gehalt"; oder "Stromrechnung" + "Stromabrechnung" -> "Stromrechnung"). Nutze dafür mindestens 2 sourceIds und einen klaren, kurzen deutschen Zielnamen ("targetName").
+2. "delete": Ungeeignete Einträge entfernen — insbesondere Datumsangaben, Monate, Jahre, Quartale, Kalenderwochen in Schlagwörtern (z.B. "April 2023", "2024", "März 2022", "Q1 2024"), reine Nummern, OCR-Müll oder inhaltsleere Füllwörter ("Dokument", "Sonstiges", "Unbekannt").
+3. "rename": Einzelne Einträge sauber umbenennen, wenn Tippfehler, komische Groß-/Kleinschreibung oder angehängte Jahreszahlen/Daten bereinigt werden sollten (z.B. "Steuer 2023" -> "Steuer", "versicherung" -> "Versicherung"). Wenn das Ziel bereits existiert, nutze stattdessen "merge" mit beiden IDs!
+4. Jede ID darf höchstens in EINEM Vorschlag vorkommen. Erfinde KEINE IDs — nutze ausschließlich die unten angegebenen numerischen IDs.
+5. Wenn Einträge bereits sauber und eindeutig sind, lasse sie unverändert.
+${customInstructions ? `\nZusätzliche Anweisung des Benutzers (bevorzugt berücksichtigen):\n"""\n${customInstructions}\n"""\n` : ''}
+Vorhandene Einträge:
+${sections.join('\n\n')}
+
+Antworte exakt in diesem JSON-Format:
+{
+  "summary": "Kurze deutsche Zusammenfassung (1-2 Sätze) der gefundenen Optimierungen",
+  "proposals": [
+    {
+      "kind": "document_types" | "tags" | "correspondents",
+      "action": "merge" | "delete" | "rename",
+      "sourceIds": [number],
+      "targetName": "Nur bei merge oder rename erforderlich",
+      "reason": "Kurze, verständliche Begründung auf Deutsch"
+    }
+  ]
+}`;
+
+  const aiOutcome = await runWithProviderFailover(
+    db,
+    'llm',
+    async ({ provider, settings, limits, llmModel }) => {
+      const parsed =
+        provider === 'ollama'
+          ? await callOllamaJson<{ summary?: string; proposals?: RawAiCleanupProposal[] }>(
+              settings,
+              limits,
+              systemPrompt,
+              userPrompt,
+              llmModel
+            )
+          : await callOpenAiCompatibleJson<{ summary?: string; proposals?: RawAiCleanupProposal[] }>(
+              settings,
+              limits,
+              systemPrompt,
+              userPrompt,
+              llmModel
+            );
+      return { parsed, provider, model: llmModel };
+    }
+  );
+
+  const usedKeys = new Set<string>();
+  const validatedProposals: TaxonomyCleanupProposal[] = [];
+
+  const rawList = Array.isArray(aiOutcome.parsed.proposals) ? aiOutcome.parsed.proposals : [];
+  for (let i = 0; i < rawList.length; i++) {
+    const raw = rawList[i];
+    if (!raw || typeof raw !== 'object') continue;
+    const kind = raw.kind;
+    if (kind !== 'document_types' && kind !== 'tags' && kind !== 'correspondents') continue;
+    if (!scopeSet.has(kind)) continue;
+
+    const action = raw.action;
+    if (action !== 'merge' && action !== 'delete' && action !== 'rename') continue;
+
+    const map = itemMaps[kind];
+    const rawIds = Array.isArray(raw.sourceIds) ? raw.sourceIds : [];
+    const uniqueIds: number[] = [];
+    for (const idVal of rawIds) {
+      const num = Number(idVal);
+      if (!Number.isInteger(num) || !map.has(num)) continue;
+      if (uniqueIds.includes(num)) continue;
+      const key = `${kind}:${num}`;
+      if (usedKeys.has(key)) continue;
+      uniqueIds.push(num);
+    }
+
+    if (uniqueIds.length === 0) continue;
+    if (action === 'merge' && uniqueIds.length < 2) continue;
+    if (action === 'rename' && uniqueIds.length !== 1) continue;
+
+    const targetName =
+      typeof raw.targetName === 'string' ? raw.targetName.trim().replace(/\s+/g, ' ').slice(0, 120) : '';
+
+    if (action === 'merge' || action === 'rename') {
+      if (!targetName) continue;
+      if (kind === 'tags' && isDateLikeTag(targetName)) continue;
+      if (
+        action === 'rename' &&
+        map.get(uniqueIds[0])?.name === targetName
+      ) {
+        continue;
+      }
+    }
+
+    const sourceItems = uniqueIds
+      .map((id) => map.get(id))
+      .filter((x): x is TaxonomyCleanupItemInput => Boolean(x));
+    if (sourceItems.length === 0) continue;
+
+    for (const id of uniqueIds) {
+      usedKeys.add(`${kind}:${id}`);
+    }
+
+    const reason =
+      typeof raw.reason === 'string' && raw.reason.trim()
+        ? raw.reason.trim().slice(0, 260)
+        : action === 'merge'
+          ? 'Ähnliche oder doppelte Einträge zusammenführen.'
+          : action === 'delete'
+            ? 'Ungeeigneter oder überflüssiger Eintrag.'
+            : 'Bezeichnung vereinheitlichen.';
+
+    validatedProposals.push({
+      id: `ai-${action}-${kind}-${uniqueIds.join('-')}-${i}`,
+      kind,
+      action,
+      sourceItems,
+      ...(action === 'merge' || action === 'rename' ? { targetName } : {}),
+      reason,
+      source: 'ai',
+    });
+  }
+
+  // Append any deterministic date-tag deletions that the AI missed
+  for (const ruleProp of ruleProposals) {
+    const tagId = ruleProp.sourceItems[0]?.id;
+    if (tagId !== undefined && !usedKeys.has(`tags:${tagId}`)) {
+      usedKeys.add(`tags:${tagId}`);
+      validatedProposals.unshift(ruleProp);
+    }
+  }
+
+  const summary =
+    typeof aiOutcome.parsed.summary === 'string' && aiOutcome.parsed.summary.trim()
+      ? aiOutcome.parsed.summary.trim().slice(0, 400)
+      : validatedProposals.length > 0
+        ? `${validatedProposals.length} Aufräum-Vorschläge gefunden.`
+        : 'Alle geprüften Einträge wirken bereits sauber und einheitlich.';
+
+  return {
+    summary,
+    proposals: validatedProposals,
+    provider: aiOutcome.provider,
+    model: aiOutcome.model,
+  };
+}
+

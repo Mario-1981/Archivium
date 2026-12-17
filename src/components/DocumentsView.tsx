@@ -1,6 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Eye, FileUp, Lock, Search, SlidersHorizontal, Tags } from 'lucide-react';
+import {
+  Calendar,
+  ChevronRight,
+  Eye,
+  FileUp,
+  Lock,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  Tags,
+} from 'lucide-react';
 import { formatBytes, formatDateDe } from '../lib/api';
+import { SearchableFilterSelect, type SearchableFilterOption } from './SearchableFilterSelect';
 import type { DocumentRecord, TagItem, TaxonomyItem, TaxonomyKind } from '../types';
 
 interface DocumentsViewProps {
@@ -13,6 +24,21 @@ interface DocumentsViewProps {
   onSelectDocument: (id: number) => void;
   onOpenUpload: () => void;
   onOpenTaxonomyManager?: (tab: TaxonomyKind) => void;
+}
+
+type DateFilterMode = 'all' | 'after' | 'before' | 'range' | 'on';
+
+function extractIsoDate(value?: string | null): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  const match = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (match) return match[1];
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const y = parsed.getFullYear();
+  const m = String(parsed.getMonth() + 1).padStart(2, '0');
+  const d = String(parsed.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }
 
 const OCR_LABEL: Record<string, { text: string; cls: string }> = {
@@ -40,81 +66,185 @@ export function DocumentsView({
   const [typeFilter, setTypeFilter] = useState<string>('');
   const [correspondentFilter, setCorrespondentFilter] = useState<string>('');
   const [tagFilter, setTagFilter] = useState<string>('');
+  const [ownerFilter, setOwnerFilter] = useState<string>('');
+  const [dateMode, setDateMode] = useState<DateFilterMode>('all');
+  const [dateFrom, setDateFrom] = useState<string>('');
+  const [dateTo, setDateTo] = useState<string>('');
 
   const hasNonOwnDocs = useMemo(
     () => documents.some((d) => d.access && !d.access.isOwner),
     [documents]
   );
 
-  // Only show document types, correspondents, and tags that belong to documents the user can actually access
-  const visibleDocumentTypes = useMemo(() => {
-    const byId = new Map<number, TaxonomyItem>();
+  // Only show document types, correspondents, tags, and owners that belong to documents the user can actually access
+  const typeOptions = useMemo<SearchableFilterOption[]>(() => {
+    const counts = new Map<number, number>();
+    const names = new Map<number, string>();
     const propMap = new Map(documentTypes.map((t) => [t.id, t]));
     for (const doc of documents) {
       if (doc.document_type_id) {
-        const existing = propMap.get(doc.document_type_id);
-        byId.set(
-          doc.document_type_id,
-          existing ?? {
-            id: doc.document_type_id,
-            name: doc.document_type_name || `#${doc.document_type_id}`,
-          }
-        );
+        counts.set(doc.document_type_id, (counts.get(doc.document_type_id) ?? 0) + 1);
+        if (!names.has(doc.document_type_id)) {
+          const existing = propMap.get(doc.document_type_id);
+          names.set(
+            doc.document_type_id,
+            existing?.name ?? doc.document_type_name ?? `#${doc.document_type_id}`
+          );
+        }
       }
     }
-    return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name, 'de'));
+    return Array.from(names.entries())
+      .map(([id, name]) => ({
+        value: String(id),
+        label: name,
+        count: counts.get(id) ?? 0,
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label, 'de'));
   }, [documents, documentTypes]);
 
-  const visibleCorrespondents = useMemo(() => {
-    const byId = new Map<number, TaxonomyItem>();
+  const correspondentOptions = useMemo<SearchableFilterOption[]>(() => {
+    const counts = new Map<number, number>();
+    const names = new Map<number, string>();
     const propMap = new Map(correspondents.map((c) => [c.id, c]));
     for (const doc of documents) {
       if (doc.correspondent_id) {
-        const existing = propMap.get(doc.correspondent_id);
-        byId.set(
-          doc.correspondent_id,
-          existing ?? {
-            id: doc.correspondent_id,
-            name: doc.correspondent_name || `#${doc.correspondent_id}`,
-          }
-        );
+        counts.set(doc.correspondent_id, (counts.get(doc.correspondent_id) ?? 0) + 1);
+        if (!names.has(doc.correspondent_id)) {
+          const existing = propMap.get(doc.correspondent_id);
+          names.set(
+            doc.correspondent_id,
+            existing?.name ?? doc.correspondent_name ?? `#${doc.correspondent_id}`
+          );
+        }
       }
     }
-    return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name, 'de'));
+    return Array.from(names.entries())
+      .map(([id, name]) => ({
+        value: String(id),
+        label: name,
+        count: counts.get(id) ?? 0,
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label, 'de'));
   }, [documents, correspondents]);
 
-  const visibleTags = useMemo(() => {
-    const byId = new Map<number, TagItem>();
+  const tagOptions = useMemo<SearchableFilterOption[]>(() => {
+    const counts = new Map<number, number>();
+    const items = new Map<number, TagItem>();
     const propMap = new Map(tags.map((t) => [t.id, t]));
     for (const doc of documents) {
       for (const tag of doc.tags) {
-        const existing = propMap.get(tag.id);
-        byId.set(tag.id, existing ?? tag);
+        counts.set(tag.id, (counts.get(tag.id) ?? 0) + 1);
+        if (!items.has(tag.id)) {
+          items.set(tag.id, propMap.get(tag.id) ?? tag);
+        }
       }
     }
-    return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name, 'de'));
+    return Array.from(items.values())
+      .map((tag) => ({
+        value: String(tag.id),
+        label: tag.name,
+        color: tag.color || '#0f766e',
+        count: counts.get(tag.id) ?? 0,
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label, 'de'));
   }, [documents, tags]);
 
+  const ownerOptions = useMemo<SearchableFilterOption[]>(() => {
+    const byKey = new Map<string, { label: string; sublabel?: string; count: number }>();
+    for (const doc of documents) {
+      const key = doc.owner_id != null ? String(doc.owner_id) : '__none__';
+      const existing = byKey.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        byKey.set(key, {
+          label: doc.owner_id != null ? doc.owner_name || `#${doc.owner_id}` : 'Ohne Eigentümer',
+          sublabel: doc.owner_username ? `@${doc.owner_username}` : undefined,
+          count: 1,
+        });
+      }
+    }
+    return Array.from(byKey.entries())
+      .map(([value, meta]) => ({
+        value,
+        label: meta.label,
+        sublabel: meta.sublabel,
+        count: meta.count,
+      }))
+      .sort((a, b) => {
+        if (a.value === '__none__') return 1;
+        if (b.value === '__none__') return -1;
+        return a.label.localeCompare(b.label, 'de');
+      });
+  }, [documents]);
+
   useEffect(() => {
-    if (typeFilter && !visibleDocumentTypes.some((t) => String(t.id) === typeFilter)) {
+    if (typeFilter && !typeOptions.some((t) => t.value === typeFilter)) {
       setTypeFilter('');
     }
-  }, [typeFilter, visibleDocumentTypes]);
+  }, [typeFilter, typeOptions]);
 
   useEffect(() => {
-    if (
-      correspondentFilter &&
-      !visibleCorrespondents.some((c) => String(c.id) === correspondentFilter)
-    ) {
+    if (correspondentFilter && !correspondentOptions.some((c) => c.value === correspondentFilter)) {
       setCorrespondentFilter('');
     }
-  }, [correspondentFilter, visibleCorrespondents]);
+  }, [correspondentFilter, correspondentOptions]);
 
   useEffect(() => {
-    if (tagFilter && !visibleTags.some((t) => String(t.id) === tagFilter)) {
+    if (tagFilter && !tagOptions.some((t) => t.value === tagFilter)) {
       setTagFilter('');
     }
-  }, [tagFilter, visibleTags]);
+  }, [tagFilter, tagOptions]);
+
+  useEffect(() => {
+    if (ownerFilter && !ownerOptions.some((o) => o.value === ownerFilter)) {
+      setOwnerFilter('');
+    }
+  }, [ownerFilter, ownerOptions]);
+
+  function handleDateModeChange(next: DateFilterMode) {
+    if (next === 'all') {
+      setDateMode('all');
+      setDateFrom('');
+      setDateTo('');
+      return;
+    }
+    if (next === 'before' && !dateTo && dateFrom) {
+      setDateTo(dateFrom);
+    } else if ((next === 'after' || next === 'on') && !dateFrom && dateTo) {
+      setDateFrom(dateTo);
+    }
+    setDateMode(next);
+  }
+
+  const isDateFilterActive =
+    (dateMode === 'after' && Boolean(dateFrom)) ||
+    (dateMode === 'before' && Boolean(dateTo)) ||
+    (dateMode === 'on' && Boolean(dateFrom)) ||
+    (dateMode === 'range' && Boolean(dateFrom || dateTo));
+
+  const hasActiveFilters =
+    Boolean(search.trim()) ||
+    scopeFilter !== 'all' ||
+    statusFilter !== 'all' ||
+    Boolean(typeFilter) ||
+    Boolean(correspondentFilter) ||
+    Boolean(tagFilter) ||
+    Boolean(ownerFilter) ||
+    isDateFilterActive;
+
+  function resetAllFilters() {
+    setSearch('');
+    setScopeFilter('all');
+    setStatusFilter('all');
+    setTypeFilter('');
+    setCorrespondentFilter('');
+    setTagFilter('');
+    setOwnerFilter('');
+    setDateMode('all');
+    setDateFrom('');
+    setDateTo('');
+  }
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -130,15 +260,46 @@ export function DocumentsView({
       if (correspondentFilter && String(doc.correspondent_id || '') !== correspondentFilter)
         return false;
       if (tagFilter && !doc.tags.some((t) => String(t.id) === tagFilter)) return false;
+      if (ownerFilter) {
+        if (ownerFilter === '__none__') {
+          if (doc.owner_id != null) return false;
+        } else if (String(doc.owner_id ?? '') !== ownerFilter) {
+          return false;
+        }
+      }
+      if (isDateFilterActive) {
+        const docIsoDate = extractIsoDate(doc.document_date) || extractIsoDate(doc.created_at);
+        if (!docIsoDate) return false;
+        if (dateMode === 'after' && dateFrom && !(docIsoDate > dateFrom)) return false;
+        if (dateMode === 'before' && dateTo && !(docIsoDate < dateTo)) return false;
+        if (dateMode === 'on' && dateFrom && docIsoDate !== dateFrom) return false;
+        if (dateMode === 'range') {
+          if (dateFrom && docIsoDate < dateFrom) return false;
+          if (dateTo && docIsoDate > dateTo) return false;
+        }
+      }
       if (q) {
         const hay = `${doc.archive_serial_number} ${doc.title} ${doc.correspondent_name || ''} ${
           doc.document_type_name || ''
-        } ${doc.ai_summary} ${doc.ocr_verified_text} ${doc.ocr_raw_text}`.toLowerCase();
+        } ${doc.owner_name || ''} ${doc.ai_summary} ${doc.ocr_verified_text} ${doc.ocr_raw_text}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [documents, search, scopeFilter, statusFilter, typeFilter, correspondentFilter, tagFilter]);
+  }, [
+    documents,
+    search,
+    scopeFilter,
+    statusFilter,
+    typeFilter,
+    correspondentFilter,
+    tagFilter,
+    ownerFilter,
+    isDateFilterActive,
+    dateMode,
+    dateFrom,
+    dateTo,
+  ]);
 
   const stats = useMemo(() => {
     const total = documents.length;
@@ -182,121 +343,79 @@ export function DocumentsView({
       </div>
 
       {/* Filter Toolbar */}
-      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-        <div className="relative flex-1 max-w-md">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Schnellfilter nach ASN, Titel, Absender oder OCR-Text…"
-            className="w-full pl-9 pr-3.5 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
-          />
-        </div>
+      <div className="space-y-2.5">
+        {/* Row 1: Quick search + Scope/Status segmented controls + Stammdaten */}
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5">
+          <div className="relative flex-1 max-w-md">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Schnellfilter nach ASN, Titel, Absender oder OCR-Text…"
+              className="w-full pl-9 pr-3.5 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
+            />
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          {hasNonOwnDocs && (
+          <div className="flex flex-wrap items-center gap-2">
+            {hasNonOwnDocs && (
+              <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800/80 rounded-lg">
+                {(
+                  [
+                    ['all', 'Alle'],
+                    ['own', 'Eigene'],
+                    ['shared', 'Freigegeben / Archiv'],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setScopeFilter(val)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                      scopeFilter === val
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800/80 rounded-lg">
               {(
                 [
                   ['all', 'Alle'],
-                  ['own', 'Eigene'],
-                  ['shared', 'Freigegeben / Archiv'],
-                ] as const
+                  ['extracted', 'OCR erfasst'],
+                  ['pending', 'Offen'],
+                  ...(stats.locked > 0 || statusFilter === 'password_required'
+                    ? ([['password_required', `Passwort nötig (${stats.locked})`]] as const)
+                    : []),
+                ] as ReadonlyArray<readonly [string, string]>
               ).map(([val, label]) => (
                 <button
                   key={val}
                   type="button"
-                  onClick={() => setScopeFilter(val)}
+                  onClick={() => setStatusFilter(val)}
                   className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                    scopeFilter === val
+                    statusFilter === val
                       ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      : val === 'password_required'
+                        ? 'text-amber-700 dark:text-amber-400 hover:text-amber-900 dark:hover:text-amber-300'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                   }`}
                 >
                   {label}
                 </button>
               ))}
             </div>
-          )}
-
-          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800/80 rounded-lg">
-            {(
-              [
-                ['all', 'Alle'],
-                ['extracted', 'OCR erfasst'],
-                ['pending', 'Offen'],
-                ...(stats.locked > 0 || statusFilter === 'password_required'
-                  ? ([['password_required', `Passwort nötig (${stats.locked})`]] as const)
-                  : []),
-              ] as ReadonlyArray<readonly [string, string]>
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => setStatusFilter(val)}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                  statusFilter === val
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                    : val === 'password_required'
-                      ? 'text-amber-700 dark:text-amber-400 hover:text-amber-900 dark:hover:text-amber-300'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <SlidersHorizontal className="w-3.5 h-3.5 text-slate-400 hidden sm:block" />
-            <select
-              aria-label="Dokumenttyp filtern"
-              value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value)}
-              className="min-h-[38px] px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-700 dark:text-slate-300"
-            >
-              <option value="">Alle Typen</option>
-              {visibleDocumentTypes.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name}
-                </option>
-              ))}
-            </select>
-
-            <select
-              aria-label="Korrespondent filtern"
-              value={correspondentFilter}
-              onChange={(e) => setCorrespondentFilter(e.target.value)}
-              className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-700 dark:text-slate-300"
-            >
-              <option value="">Alle Absender</option>
-              {visibleCorrespondents.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-
-            <select
-              aria-label="Schlagwort filtern"
-              value={tagFilter}
-              onChange={(e) => setTagFilter(e.target.value)}
-              className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-700 dark:text-slate-300"
-            >
-              <option value="">Alle Schlagwörter</option>
-              {visibleTags.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name}
-                </option>
-              ))}
-            </select>
 
             {canWrite && onOpenTaxonomyManager && (
               <button
                 type="button"
                 onClick={() => onOpenTaxonomyManager('document_types')}
-                className="px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                className="min-h-[36px] px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 title="Dokumenttypen, Absender und Schlagwörter anlegen oder bearbeiten"
               >
                 <Tags className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
@@ -304,6 +423,147 @@ export function DocumentsView({
               </button>
             )}
           </div>
+        </div>
+
+        {/* Row 2: Searchable taxonomy, owner, and date filters */}
+        <div className="flex flex-wrap items-center gap-2">
+          <SlidersHorizontal className="w-3.5 h-3.5 text-slate-400 hidden sm:block shrink-0" />
+
+          <SearchableFilterSelect
+            ariaLabel="Dokumenttyp filtern"
+            placeholder="Alle Typen"
+            searchPlaceholder="Dokumenttyp suchen…"
+            value={typeFilter}
+            options={typeOptions}
+            onChange={setTypeFilter}
+          />
+
+          <SearchableFilterSelect
+            ariaLabel="Absender filtern"
+            placeholder="Alle Absender"
+            searchPlaceholder="Absender suchen…"
+            value={correspondentFilter}
+            options={correspondentOptions}
+            onChange={setCorrespondentFilter}
+          />
+
+          <SearchableFilterSelect
+            ariaLabel="Schlagwort filtern"
+            placeholder="Alle Schlagwörter"
+            searchPlaceholder="Schlagwort suchen…"
+            value={tagFilter}
+            options={tagOptions}
+            onChange={setTagFilter}
+          />
+
+          {ownerOptions.length > 0 && (
+            <SearchableFilterSelect
+              ariaLabel="Eigentümer filtern"
+              placeholder="Alle Eigentümer"
+              searchPlaceholder="Eigentümer suchen…"
+              value={ownerFilter}
+              options={ownerOptions}
+              onChange={setOwnerFilter}
+            />
+          )}
+
+          {/* Date Filter Group */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div
+              className={`inline-flex items-center min-h-[38px] rounded-lg border text-xs transition-colors ${
+                isDateFilterActive
+                  ? 'border-teal-600/60 dark:border-teal-500/60 bg-teal-50/70 dark:bg-teal-950/40 text-teal-900 dark:text-teal-200'
+                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+              }`}
+            >
+              <Calendar className="w-3.5 h-3.5 ml-2.5 text-slate-400 shrink-0 pointer-events-none" />
+              <select
+                aria-label="Datumsfilter-Modus"
+                value={dateMode}
+                onChange={(e) => handleDateModeChange(e.target.value as DateFilterMode)}
+                className="pl-1.5 pr-2.5 py-1.5 bg-transparent text-xs font-medium text-inherit focus:outline-none cursor-pointer"
+              >
+                <option value="all" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                  Alle Daten
+                </option>
+                <option value="after" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                  Nach dem…
+                </option>
+                <option value="before" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                  Vor dem…
+                </option>
+                <option value="range" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                  Von … bis …
+                </option>
+                <option value="on" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                  Genau am…
+                </option>
+              </select>
+            </div>
+
+            {(dateMode === 'after' || dateMode === 'on') && (
+              <input
+                type="date"
+                aria-label={dateMode === 'after' ? 'Dokumente nach Datum' : 'Dokumente am Datum'}
+                value={dateFrom}
+                onChange={(e) => setDateFrom(e.target.value)}
+                className="min-h-[38px] px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-800 dark:text-slate-200"
+              />
+            )}
+
+            {dateMode === 'before' && (
+              <input
+                type="date"
+                aria-label="Dokumente vor Datum"
+                value={dateTo}
+                onChange={(e) => setDateTo(e.target.value)}
+                className="min-h-[38px] px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-800 dark:text-slate-200"
+              />
+            )}
+
+            {dateMode === 'range' && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  <span>von</span>
+                  <input
+                    type="date"
+                    aria-label="Startdatum"
+                    value={dateFrom}
+                    max={dateTo || undefined}
+                    onChange={(e) => setDateFrom(e.target.value)}
+                    className="min-h-[38px] px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-800 dark:text-slate-200"
+                  />
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  <span>bis</span>
+                  <input
+                    type="date"
+                    aria-label="Enddatum"
+                    value={dateTo}
+                    min={dateFrom || undefined}
+                    onChange={(e) => setDateTo(e.target.value)}
+                    className="min-h-[38px] px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-800 dark:text-slate-200"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          {hasActiveFilters && (
+            <div className="flex items-center gap-2.5 ml-auto text-xs">
+              <span className="text-slate-500 dark:text-slate-400 font-mono tabular-nums whitespace-nowrap">
+                {filtered.length} von {documents.length}
+              </span>
+              <button
+                type="button"
+                onClick={resetAllFilters}
+                className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Zurücksetzen
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

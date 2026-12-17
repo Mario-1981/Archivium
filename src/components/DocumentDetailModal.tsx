@@ -1971,11 +1971,7 @@ export function DocumentDetailModal({
                           </p>
                           <p className="text-xs text-slate-500 mt-0.5">
                             {ev.category} · {ev.ai_extracted ? 'KI-extrahiert' : 'Manuell'} ·{' '}
-                            {ev.status === 'confirmed'
-                              ? 'Bestätigt'
-                              : ev.status === 'pending_review'
-                                ? 'Prüfung offen'
-                                : 'Verworfen'}
+                            {ev.status === 'dismissed' ? 'Verworfen' : 'Im Kalender'}
                           </p>
                         </div>
                         <span className="font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300 shrink-0">

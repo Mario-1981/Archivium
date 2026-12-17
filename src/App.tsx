@@ -499,9 +499,6 @@ export default function App() {
 
   const aiEnabled = systemSettings?.ai.enabled ?? false;
 
-  const pendingCalendarCount = calendarEvents.filter(
-    (e) => e.ai_extracted === 1 && e.status === 'pending_review'
-  ).length;
   const activeJobCount = jobs.filter((j) => j.status === 'queued' || j.status === 'running').length;
   const activeNavLabel =
     activeNav === 'account'
@@ -543,11 +540,7 @@ export default function App() {
             const Icon = item.icon;
             const isActive = activeNav === item.key;
             const countText =
-              item.key === 'calendar' && pendingCalendarCount > 0
-                ? String(pendingCalendarCount)
-                : item.key === 'jobs' && activeJobCount > 0
-                  ? String(activeJobCount)
-                  : null;
+              item.key === 'jobs' && activeJobCount > 0 ? String(activeJobCount) : null;
             return (
               <button
                 key={item.key}
@@ -817,12 +810,7 @@ export default function App() {
                         : item.key === 'jobs'
                           ? 'Aufgaben'
                           : item.label;
-              const count =
-                item.key === 'calendar'
-                  ? pendingCalendarCount
-                  : item.key === 'jobs'
-                    ? activeJobCount
-                    : 0;
+              const count = item.key === 'jobs' ? activeJobCount : 0;
               return (
                 <button
                   key={item.key}
@@ -936,6 +924,7 @@ export default function App() {
           calendarCategories={calendarCategories}
           canWriteDocs={canWriteDocs}
           canWriteCalendar={canWriteCalendar}
+          aiEnabled={aiEnabled}
           onClose={() => setTaxonomyModalTab(null)}
           onChanged={() => loadWorkspaceData()}
         />

@@ -223,7 +223,7 @@ export async function seedInitialWorkspaceData(db: DbAdapter, adminUserId: numbe
         time: '17:00',
         category: 'Kündigungsfrist',
         description: 'Spätester fristgerechter Zugang einer Kündigung laut Nachtrag Nr. 2.',
-        status: 'pending_review',
+        status: 'confirmed',
       },
     },
     {
@@ -253,7 +253,7 @@ export async function seedInitialWorkspaceData(db: DbAdapter, adminUserId: numbe
         time: '10:00',
         category: 'Behördenfrist',
         description: 'Steuernummer 143/215/80412 · Finanzamt München.',
-        status: 'pending_review',
+        status: 'confirmed',
       },
     },
     {
