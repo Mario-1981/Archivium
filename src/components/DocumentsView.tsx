@@ -1,7 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
+  ChevronLeft,
   ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   Eye,
   FileUp,
   Lock,
@@ -27,6 +30,46 @@ interface DocumentsViewProps {
 }
 
 type DateFilterMode = 'all' | 'after' | 'before' | 'range' | 'on';
+
+const PAGE_SIZE_OPTIONS = [10, 25, 50, 100] as const;
+const DEFAULT_PAGE_SIZE = 25;
+const PAGE_SIZE_STORAGE_KEY = 'archivium.documents.pageSize';
+
+function loadSavedPageSize(): number {
+  try {
+    const raw = window.localStorage.getItem(PAGE_SIZE_STORAGE_KEY);
+    const parsed = raw ? Number(raw) : NaN;
+    if ((PAGE_SIZE_OPTIONS as readonly number[]).includes(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_PAGE_SIZE;
+}
+
+type PageToken = number | 'ellipsis-left' | 'ellipsis-right';
+
+function buildPageTokens(currentPage: number, totalPages: number): PageToken[] {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, idx) => idx + 1);
+  }
+  const tokens: PageToken[] = [1];
+  const windowStart = Math.max(2, currentPage - 1);
+  const windowEnd = Math.min(totalPages - 1, currentPage + 1);
+
+  if (windowStart > 2) {
+    tokens.push('ellipsis-left');
+  }
+  for (let p = windowStart; p <= windowEnd; p++) {
+    tokens.push(p);
+  }
+  if (windowEnd < totalPages - 1) {
+    tokens.push('ellipsis-right');
+  }
+  tokens.push(totalPages);
+  return tokens;
+}
 
 function extractIsoDate(value?: string | null): string | null {
   if (!value) return null;
@@ -70,6 +113,9 @@ export function DocumentsView({
   const [dateMode, setDateMode] = useState<DateFilterMode>('all');
   const [dateFrom, setDateFrom] = useState<string>('');
   const [dateTo, setDateTo] = useState<string>('');
+  const [pageSize, setPageSize] = useState<number>(() => loadSavedPageSize());
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   const hasNonOwnDocs = useMemo(
     () => documents.some((d) => d.access && !d.access.isOwner),
@@ -300,6 +346,68 @@ export function DocumentsView({
     dateFrom,
     dateTo,
   ]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(currentPage, totalPages);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [
+    search,
+    scopeFilter,
+    statusFilter,
+    typeFilter,
+    correspondentFilter,
+    tagFilter,
+    ownerFilter,
+    dateMode,
+    dateFrom,
+    dateTo,
+    pageSize,
+  ]);
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
+
+  function handlePageSizeChange(nextSize: number) {
+    if (!(PAGE_SIZE_OPTIONS as readonly number[]).includes(nextSize)) return;
+    setPageSize(nextSize);
+    setCurrentPage(1);
+    try {
+      window.localStorage.setItem(PAGE_SIZE_STORAGE_KEY, String(nextSize));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function goToPage(nextPage: number) {
+    const clamped = Math.max(1, Math.min(totalPages, nextPage));
+    if (clamped === safePage) return;
+    setCurrentPage(clamped);
+    const el = listContainerRef.current;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      if (rect.top < 0) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }
+  }
+
+  const paginated = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return filtered.slice(start, start + pageSize);
+  }, [filtered, safePage, pageSize]);
+
+  const pageTokens = useMemo(
+    () => buildPageTokens(safePage, totalPages),
+    [safePage, totalPages]
+  );
+
+  const rangeStart = filtered.length === 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const rangeEnd = Math.min(filtered.length, safePage * pageSize);
 
   const stats = useMemo(() => {
     const total = documents.length;
@@ -589,7 +697,10 @@ export function DocumentsView({
       )}
 
       {/* High-Density Archival Data Grid (Desktop/iPad) + Touch List (iPhone/Android) */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+      <div
+        ref={listContainerRef}
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden"
+      >
         {/* Mobile Touch List */}
         <div className="md:hidden divide-y divide-slate-200 dark:divide-slate-800">
           {loading ? (
@@ -619,7 +730,7 @@ export function DocumentsView({
               )}
             </div>
           ) : (
-            filtered.map((doc) => {
+            paginated.map((doc) => {
               const ocr = OCR_LABEL[doc.ocr_status] || OCR_LABEL.pending;
               return (
                 <button
@@ -707,7 +818,7 @@ export function DocumentsView({
                   </td>
                 </tr>
               ) : (
-                filtered.map((doc) => {
+                paginated.map((doc) => {
                   const ocr = OCR_LABEL[doc.ocr_status] || OCR_LABEL.pending;
                   return (
                     <tr
@@ -789,6 +900,117 @@ export function DocumentsView({
             </tbody>
           </table>
         </div>
+
+        {/* Pagination Footer Bar */}
+        {!loading && filtered.length > 0 && (
+          <div className="border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-slate-600 dark:text-slate-400">
+              <span className="font-mono tabular-nums whitespace-nowrap">
+                {rangeStart}–{rangeEnd} von {filtered.length}{' '}
+                {filtered.length === 1 ? 'Dokument' : 'Dokumenten'}
+              </span>
+
+              <label className="inline-flex items-center gap-2 whitespace-nowrap">
+                <span className="text-slate-500 dark:text-slate-400">Pro Seite</span>
+                <select
+                  aria-label="Dokumente pro Seite"
+                  value={pageSize}
+                  onChange={(e) => handlePageSizeChange(Number(e.target.value))}
+                  className="min-h-[34px] px-2.5 py-1 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-800 dark:text-slate-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-teal-700/30"
+                >
+                  {PAGE_SIZE_OPTIONS.map((size) => (
+                    <option key={size} value={size}>
+                      {size}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <nav
+              aria-label="Seitennavigation"
+              className="flex items-center justify-between sm:justify-end gap-1"
+            >
+              <button
+                type="button"
+                onClick={() => goToPage(1)}
+                disabled={safePage <= 1}
+                aria-label="Erste Seite"
+                title="Erste Seite"
+                className="hidden sm:inline-flex items-center justify-center min-w-[34px] min-h-[34px] px-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <ChevronsLeft className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => goToPage(safePage - 1)}
+                disabled={safePage <= 1}
+                aria-label="Vorherige Seite"
+                className="inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Zurück</span>
+              </button>
+
+              {/* Mobile compact page indicator */}
+              <span className="sm:hidden px-2 font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                Seite {safePage} / {totalPages}
+              </span>
+
+              {/* Desktop / Tablet numbered pages */}
+              <div className="hidden sm:flex items-center gap-1">
+                {pageTokens.map((token) =>
+                  typeof token === 'number' ? (
+                    <button
+                      key={token}
+                      type="button"
+                      onClick={() => goToPage(token)}
+                      aria-current={token === safePage ? 'page' : undefined}
+                      className={`min-w-[34px] min-h-[34px] px-2.5 rounded-lg font-mono tabular-nums font-medium transition-colors cursor-pointer ${
+                        token === safePage
+                          ? 'bg-teal-700 text-white border border-teal-700'
+                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {token}
+                    </button>
+                  ) : (
+                    <span
+                      key={token}
+                      aria-hidden="true"
+                      className="px-1.5 text-slate-400 dark:text-slate-500 select-none"
+                    >
+                      …
+                    </span>
+                  )
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => goToPage(safePage + 1)}
+                disabled={safePage >= totalPages}
+                aria-label="Nächste Seite"
+                className="inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <span>Weiter</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => goToPage(totalPages)}
+                disabled={safePage >= totalPages}
+                aria-label="Letzte Seite"
+                title="Letzte Seite"
+                className="hidden sm:inline-flex items-center justify-center min-w-[34px] min-h-[34px] px-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <ChevronsRight className="w-3.5 h-3.5" />
+              </button>
+            </nav>
+          </div>
+        )}
       </div>
     </div>
   );

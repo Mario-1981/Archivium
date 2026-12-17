@@ -78,6 +78,10 @@ import {
   runPeriodicTrashPurge,
 } from './server/services/trash.ts';
 import {
+  executeOwnershipTransfer,
+  getUserOwnershipSummary,
+} from './server/services/ownershipTransfer.ts';
+import {
   ALL_PERMISSIONS,
   assertSafeExternalUrl,
   buildTotpSetupPayload,
@@ -6655,6 +6659,89 @@ async function startServer(): Promise<void> {
       }
       await db.run('DELETE FROM users WHERE id = ?', [id]);
       res.json({ ok: true });
+    }
+  );
+
+  app.get(
+    '/api/v1/users/:id/ownership-summary',
+    requireAuth,
+    requirePermission('users.manage'),
+    requireAnyPermission(['documents.manage_all', 'documents.assign']),
+    async (req: AuthedRequest, res) => {
+      try {
+        const id = Number(req.params.id);
+        if (!Number.isInteger(id) || id <= 0) {
+          res.status(400).json({ error: 'Ungültige Benutzer-ID.' });
+          return;
+        }
+        const summary = await getUserOwnershipSummary(db, id);
+        if (!summary) {
+          res.status(404).json({ error: 'Benutzer nicht gefunden.' });
+          return;
+        }
+        res.json({ summary });
+      } catch (err: unknown) {
+        console.error('Ownership summary error:', err);
+        res.status(500).json({ error: 'Bestandsübersicht konnte nicht geladen werden.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/users/transfer-ownership',
+    requireAuth,
+    requirePermission('users.manage'),
+    requireAnyPermission(['documents.manage_all', 'documents.assign']),
+    async (req: AuthedRequest, res) => {
+      try {
+        const schema = z.object({
+          sourceUserId: z.coerce.number().int().positive(),
+          targetUserId: z.coerce.number().int().positive(),
+          includeTrashedDocuments: z.boolean().optional().default(true),
+          includeEmailAccounts: z.boolean().optional().default(false),
+          includeCalendarSyncSources: z.boolean().optional().default(false),
+          transferDirectShares: z.boolean().optional().default(true),
+          transferTaxonomyLinks: z.boolean().optional().default(true),
+          deactivateSourceUser: z.boolean().optional().default(false),
+        });
+        const parsed = schema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Ungültige Parameter für den Besitzer-Umzug.' });
+          return;
+        }
+
+        const data = parsed.data;
+        if (data.sourceUserId === data.targetUserId) {
+          res.status(400).json({
+            error: 'Bisheriger und neuer Besitzer müssen unterschiedliche Benutzer sein.',
+          });
+          return;
+        }
+
+        if (data.deactivateSourceUser && data.sourceUserId === req.user!.id) {
+          res.status(400).json({
+            error: 'Das eigene angemeldete Benutzerkonto kann beim Umzug nicht gesperrt werden.',
+          });
+          return;
+        }
+
+        if (
+          data.includeEmailAccounts &&
+          !hasAnyPermission(req.user!, ['settings.manage', 'documents.manage_all'])
+        ) {
+          res.status(403).json({
+            error: 'Nur Administratoren dürfen E-Mail-Postfächer auf einen anderen Benutzer übertragen.',
+          });
+          return;
+        }
+
+        const report = await executeOwnershipTransfer(db, data);
+        res.json({ ok: true, report });
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error ? err.message : 'Besitzer-Umzug konnte nicht durchgeführt werden.';
+        res.status(400).json({ error: msg });
+      }
     }
   );
 

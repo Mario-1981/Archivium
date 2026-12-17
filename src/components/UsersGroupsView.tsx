@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Pencil, Plus, Save, Trash2, Users, X } from 'lucide-react';
+import { ArrowRightLeft, Pencil, Plus, Save, Trash2, Users, X } from 'lucide-react';
 import { apiRequest, formatDateTimeDe } from '../lib/api';
 import {
   PERMISSION_LABELS,
   type DirectoryUser,
+  type OwnershipTransferReport,
   type UserGroup,
+  type UserOwnershipSummary,
 } from '../types';
 
 interface UsersGroupsViewProps {
@@ -14,6 +16,8 @@ interface UsersGroupsViewProps {
   currentUserId: number;
   canManageUsers: boolean;
   canManageGroups: boolean;
+  canTransferOwnership: boolean;
+  canTransferMailAccounts: boolean;
   onRefresh: () => void;
 }
 
@@ -24,6 +28,8 @@ export function UsersGroupsView({
   currentUserId,
   canManageUsers,
   canManageGroups,
+  canTransferOwnership,
+  canTransferMailAccounts,
   onRefresh,
 }: UsersGroupsViewProps) {
   const [subTab, setSubTab] = useState<'users' | 'groups'>(() =>
@@ -72,6 +78,155 @@ export function UsersGroupsView({
   const [editGroupMemberIds, setEditGroupMemberIds] = useState<number[]>([]);
   const [savingGroup, setSavingGroup] = useState(false);
 
+  // Ownership transfer (Mitarbeiter-Übergabe) state
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [transferSourceId, setTransferSourceId] = useState<number | ''>('');
+  const [transferTargetId, setTransferTargetId] = useState<number | ''>('');
+  const [transferSummary, setTransferSummary] = useState<UserOwnershipSummary | null>(null);
+  const [loadingSummary, setLoadingSummary] = useState(false);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [includeTrashedDocs, setIncludeTrashedDocs] = useState(true);
+  const [transferDirectShares, setTransferDirectShares] = useState(true);
+  const [transferTaxonomyLinks, setTransferTaxonomyLinks] = useState(true);
+  const [includeEmailAccounts, setIncludeEmailAccounts] = useState(false);
+  const [includeCalendarSyncSources, setIncludeCalendarSyncSources] = useState(false);
+  const [deactivateSourceUser, setDeactivateSourceUser] = useState(false);
+  const [confirmTransferStep, setConfirmTransferStep] = useState(false);
+  const [executingTransfer, setExecutingTransfer] = useState(false);
+  const [transferReport, setTransferReport] = useState<OwnershipTransferReport | null>(null);
+
+  useEffect(() => {
+    if (!transferOpen || transferSourceId === '') {
+      setTransferSummary(null);
+      setSummaryError(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingSummary(true);
+    setSummaryError(null);
+    apiRequest<{ summary: UserOwnershipSummary }>(
+      `/api/v1/users/${transferSourceId}/ownership-summary`
+    )
+      .then((res) => {
+        if (!cancelled) {
+          setTransferSummary(res.summary);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setTransferSummary(null);
+          setSummaryError(
+            err instanceof Error ? err.message : 'Bestand konnte nicht geladen werden.'
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingSummary(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [transferOpen, transferSourceId]);
+
+  useEffect(() => {
+    if (transferSourceId !== '' && transferSourceId === currentUserId && deactivateSourceUser) {
+      setDeactivateSourceUser(false);
+    }
+  }, [transferSourceId, currentUserId, deactivateSourceUser]);
+
+  function openOwnershipTransfer(preselectedSourceId?: number) {
+    setError(null);
+    setFeedback(null);
+    setTransferReport(null);
+    setConfirmTransferStep(false);
+    setEditingUserId(null);
+    setSubTab('users');
+
+    const fallbackSource =
+      preselectedSourceId ??
+      users.find((u) => u.id !== currentUserId)?.id ??
+      users[0]?.id ??
+      '';
+    const nextSource = fallbackSource;
+    const nextTarget =
+      users.find((u) => u.is_active && u.id !== nextSource)?.id ?? '';
+
+    setTransferSourceId(nextSource);
+    setTransferTargetId(nextTarget);
+    setIncludeTrashedDocs(true);
+    setTransferDirectShares(true);
+    setTransferTaxonomyLinks(true);
+    setIncludeEmailAccounts(false);
+    setIncludeCalendarSyncSources(false);
+    setDeactivateSourceUser(false);
+    setTransferOpen(true);
+  }
+
+  function closeOwnershipTransfer() {
+    setTransferOpen(false);
+    setConfirmTransferStep(false);
+    setSummaryError(null);
+  }
+
+  function handleChangeTransferSource(nextId: number | '') {
+    setTransferSourceId(nextId);
+    setConfirmTransferStep(false);
+    setTransferReport(null);
+    if (nextId !== '' && transferTargetId === nextId) {
+      const replacementTarget = users.find((u) => u.is_active && u.id !== nextId)?.id ?? '';
+      setTransferTargetId(replacementTarget);
+    }
+  }
+
+  async function handleExecuteOwnershipTransfer() {
+    if (transferSourceId === '' || transferTargetId === '') return;
+    setError(null);
+    setFeedback(null);
+    setExecutingTransfer(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; report: OwnershipTransferReport }>(
+        '/api/v1/users/transfer-ownership',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            sourceUserId: transferSourceId,
+            targetUserId: transferTargetId,
+            includeTrashedDocuments: includeTrashedDocs,
+            includeEmailAccounts: canTransferMailAccounts ? includeEmailAccounts : false,
+            includeCalendarSyncSources,
+            transferDirectShares,
+            transferTaxonomyLinks,
+            deactivateSourceUser:
+              transferSourceId === currentUserId ? false : deactivateSourceUser,
+          }),
+        }
+      );
+      setTransferReport(res.report);
+      setConfirmTransferStep(false);
+      setFeedback(
+        `Besitz von ${res.report.sourceUser.displayName} (@${res.report.sourceUser.username}) wurde an ${res.report.targetUser.displayName} (@${res.report.targetUser.username}) übertragen.`
+      );
+      // Reload summary for source user to reflect remaining items
+      try {
+        const refreshed = await apiRequest<{ summary: UserOwnershipSummary }>(
+          `/api/v1/users/${transferSourceId}/ownership-summary`
+        );
+        setTransferSummary(refreshed.summary);
+      } catch {
+        // ignore secondary refresh error
+      }
+      onRefresh();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Besitzübertragung konnte nicht durchgeführt werden.'
+      );
+    } finally {
+      setExecutingTransfer(false);
+    }
+  }
+
   function inheritedPermissionsFromGroups(groupIds: number[]): Set<string> {
     const inherited = new Set<string>();
     for (const g of groups) {
@@ -85,6 +240,7 @@ export function UsersGroupsView({
   function startEditUser(u: DirectoryUser) {
     setError(null);
     setFeedback(null);
+    setTransferOpen(false);
     setEditingUserId(u.id);
     setEditUsername(u.username);
     setEditDisplayName(u.display_name);
@@ -298,9 +454,25 @@ export function UsersGroupsView({
           )}
         </div>
 
-        <p className="text-xs text-slate-500 dark:text-slate-400">
-          Zugriffsrechte ergeben sich ausschließlich aus Gruppenzugehörigkeiten und Einzelberechtigungen.
-        </p>
+        <div className="flex flex-wrap items-center gap-3">
+          {subTab === 'users' && canTransferOwnership && users.length >= 2 && (
+            <button
+              type="button"
+              onClick={() => (transferOpen ? closeOwnershipTransfer() : openOwnershipTransfer())}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                transferOpen
+                  ? 'border-teal-700 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300'
+                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              <ArrowRightLeft className="w-3.5 h-3.5" />
+              Besitz umziehen
+            </button>
+          )}
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Zugriffsrechte ergeben sich ausschließlich aus Gruppenzugehörigkeiten und Einzelberechtigungen.
+          </p>
+        </div>
       </div>
 
       {error && (
@@ -338,10 +510,15 @@ export function UsersGroupsView({
                     const directCount = u.permissions?.length ?? 0;
                     const effectiveList = u.effective_permissions ?? u.permissions ?? [];
                     const isEditing = editingUserId === u.id;
+                    const isTransferSource = transferOpen && transferSourceId === u.id;
                     return (
                       <tr
                         key={u.id}
-                        className={isEditing ? 'bg-teal-50/40 dark:bg-teal-950/20' : undefined}
+                        className={
+                          isEditing || isTransferSource
+                            ? 'bg-teal-50/40 dark:bg-teal-950/20'
+                            : undefined
+                        }
                       >
                         <td className="py-3 px-4">
                           <p className="font-medium text-slate-900 dark:text-slate-100 text-sm">
@@ -404,6 +581,15 @@ export function UsersGroupsView({
                               {isEditing ? 'Abbrechen' : 'Bearbeiten'}
                             </button>
                           )}
+                          {canTransferOwnership && users.length >= 2 && (
+                            <button
+                              type="button"
+                              onClick={() => openOwnershipTransfer(u.id)}
+                              className="text-slate-700 dark:text-slate-300 hover:underline cursor-pointer"
+                            >
+                              Besitz umziehen
+                            </button>
+                          )}
                           {canManageUsers && u.id !== currentUserId && (
                             <>
                               <button
@@ -430,6 +616,384 @@ export function UsersGroupsView({
               </table>
             </div>
           </div>
+
+          {/* Inline Ownership Transfer Panel */}
+          {canTransferOwnership && transferOpen && (() => {
+            const sourceUserObj = users.find((u) => u.id === transferSourceId) || null;
+            const targetCandidates = users.filter(
+              (u) => u.is_active && u.id !== transferSourceId
+            );
+            const targetUserObj =
+              targetCandidates.find((u) => u.id === transferTargetId) || null;
+            const isSelfSource = transferSourceId !== '' && transferSourceId === currentUserId;
+            const canSubmit =
+              Boolean(sourceUserObj && targetUserObj) &&
+              !loadingSummary &&
+              !executingTransfer;
+
+            return (
+              <div className="bg-white dark:bg-slate-900 border-2 border-teal-700/40 dark:border-teal-500/40 rounded-xl p-6 space-y-5">
+                <div className="flex items-start justify-between gap-4 pb-3 border-b border-slate-200 dark:border-slate-800">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                      <ArrowRightLeft className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                      Besitz umziehen (Mitarbeiter-Übergabe)
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                      Übertragen Sie Dokumente, Kalendereinträge und auf Wunsch weitere Bestände eines ausscheidenden Mitarbeiters vollständig an einen aktiven Nachfolger.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={closeOwnershipTransfer}
+                    className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg cursor-pointer"
+                    aria-label="Besitzumzug schließen"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label
+                      htmlFor="transfer-source-user"
+                      className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      Bisheriger Besitzer (abgebendes Konto)
+                    </label>
+                    <select
+                      id="transfer-source-user"
+                      value={transferSourceId}
+                      onChange={(e) =>
+                        handleChangeTransferSource(e.target.value ? Number(e.target.value) : '')
+                      }
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="">Benutzer wählen…</option>
+                      {users.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.display_name} (@{u.username})
+                          {!u.is_active ? ' — Gesperrt' : ''}
+                          {u.id === currentUserId ? ' (Sie)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="transfer-target-user"
+                      className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      Neuer Besitzer (aktives Zielkonto)
+                    </label>
+                    <select
+                      id="transfer-target-user"
+                      value={transferTargetId}
+                      onChange={(e) => {
+                        setTransferTargetId(e.target.value ? Number(e.target.value) : '');
+                        setConfirmTransferStep(false);
+                      }}
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="">Nachfolger wählen…</option>
+                      {targetCandidates.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.display_name} (@{u.username})
+                          {u.id === currentUserId ? ' (Sie)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                    {targetCandidates.length === 0 && transferSourceId !== '' && (
+                      <p className="text-xs text-amber-700 dark:text-amber-400 mt-1">
+                        Kein weiteres aktives Benutzerkonto als Ziel verfügbar.
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Live Ownership Summary */}
+                <div className="border-y border-slate-200 dark:border-slate-800 py-4">
+                  <p className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-3">
+                    Aktueller Bestand des abgebenden Kontos
+                  </p>
+                  {loadingSummary ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Bestand wird ermittelt…
+                    </p>
+                  ) : summaryError ? (
+                    <p className="text-xs text-red-600 dark:text-red-400">{summaryError}</p>
+                  ) : transferSummary ? (
+                    <dl className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+                      <div>
+                        <dt className="text-xs text-slate-500 dark:text-slate-400">
+                          Aktive Dokumente
+                        </dt>
+                        <dd className="text-base font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                          {transferSummary.activeDocuments}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-xs text-slate-500 dark:text-slate-400">
+                          Im Papierkorb
+                        </dt>
+                        <dd className="text-base font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                          {transferSummary.trashedDocuments}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-xs text-slate-500 dark:text-slate-400">
+                          Kalendereinträge
+                        </dt>
+                        <dd className="text-base font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                          {transferSummary.calendarEvents}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-xs text-slate-500 dark:text-slate-400">
+                          E-Mail-Postfächer
+                        </dt>
+                        <dd className="text-base font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                          {transferSummary.emailAccounts}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-xs text-slate-500 dark:text-slate-400">
+                          Kalender-Syncs
+                        </dt>
+                        <dd className="text-base font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                          {transferSummary.calendarSyncSources}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-xs text-slate-500 dark:text-slate-400">
+                          Direkte Freigaben
+                        </dt>
+                        <dd className="text-base font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                          {transferSummary.directShares}
+                        </dd>
+                      </div>
+                    </dl>
+                  ) : (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Wählen Sie ein abgebendes Benutzerkonto aus, um den Bestand zu prüfen.
+                    </p>
+                  )}
+                </div>
+
+                {/* Scope Options */}
+                <div className="space-y-3">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Aktive Dokumente sowie dokumentgebundene bzw. lokale Kalendereinträge werden immer auf den neuen Besitzer übertragen.
+                  </p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                    <label className="flex items-start gap-2.5 text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={includeTrashedDocs}
+                        onChange={(e) => {
+                          setIncludeTrashedDocs(e.target.checked);
+                          setConfirmTransferStep(false);
+                        }}
+                        className="mt-0.5 rounded text-teal-700"
+                      />
+                      <span>
+                        Dokumente im Papierkorb mit übertragen
+                        {transferSummary ? (
+                          <span className="text-slate-500 font-mono tabular-nums">
+                            {' '}
+                            ({transferSummary.trashedDocuments})
+                          </span>
+                        ) : null}
+                      </span>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={transferDirectShares}
+                        onChange={(e) => {
+                          setTransferDirectShares(e.target.checked);
+                          setConfirmTransferStep(false);
+                        }}
+                        className="mt-0.5 rounded text-teal-700"
+                      />
+                      <span>
+                        Direkte Dokumentfreigaben auf den neuen Besitzer übernehmen
+                        {transferSummary ? (
+                          <span className="text-slate-500 font-mono tabular-nums">
+                            {' '}
+                            ({transferSummary.directShares})
+                          </span>
+                        ) : null}
+                      </span>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={transferTaxonomyLinks}
+                        onChange={(e) => {
+                          setTransferTaxonomyLinks(e.target.checked);
+                          setConfirmTransferStep(false);
+                        }}
+                        className="mt-0.5 rounded text-teal-700"
+                      />
+                      <span>
+                        Persönliche Schlagwörter, Korrespondenten &amp; Dokumenttypen mitnehmen
+                      </span>
+                    </label>
+
+                    {canTransferMailAccounts && (
+                      <label className="flex items-start gap-2.5 text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={includeEmailAccounts}
+                          onChange={(e) => {
+                            setIncludeEmailAccounts(e.target.checked);
+                            setConfirmTransferStep(false);
+                          }}
+                          className="mt-0.5 rounded text-teal-700"
+                        />
+                        <span>
+                          Zugeordnete E-Mail-Postfächer inkl. Abruf-Historie übertragen
+                          {transferSummary ? (
+                            <span className="text-slate-500 font-mono tabular-nums">
+                              {' '}
+                              ({transferSummary.emailAccounts})
+                            </span>
+                          ) : null}
+                        </span>
+                      </label>
+                    )}
+
+                    <label className="flex items-start gap-2.5 text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={includeCalendarSyncSources}
+                        onChange={(e) => {
+                          setIncludeCalendarSyncSources(e.target.checked);
+                          setConfirmTransferStep(false);
+                        }}
+                        className="mt-0.5 rounded text-teal-700"
+                      />
+                      <span>
+                        Externe Kalender-Synchronisationen (CalDAV/ICS) mit übertragen
+                        {transferSummary ? (
+                          <span className="text-slate-500 font-mono tabular-nums">
+                            {' '}
+                            ({transferSummary.calendarSyncSources})
+                          </span>
+                        ) : null}
+                      </span>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-2.5 ${
+                        isSelfSource
+                          ? 'text-slate-400 dark:text-slate-600 cursor-not-allowed'
+                          : 'text-slate-700 dark:text-slate-300 cursor-pointer'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={isSelfSource}
+                        checked={deactivateSourceUser}
+                        onChange={(e) => {
+                          setDeactivateSourceUser(e.target.checked);
+                          setConfirmTransferStep(false);
+                        }}
+                        className="mt-0.5 rounded text-teal-700"
+                      />
+                      <span>
+                        Abgebendes Konto danach sofort sperren &amp; Sitzungen abmelden
+                        {isSelfSource ? ' (beim eigenen Konto nicht möglich)' : ''}
+                      </span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Transfer Report */}
+                {transferReport && (
+                  <div className="p-3.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-900 dark:text-emerald-200 space-y-1">
+                    <p className="font-medium">
+                      Übergabe abgeschlossen: {transferReport.sourceUser.displayName} →{' '}
+                      {transferReport.targetUser.displayName}
+                    </p>
+                    <p className="font-mono tabular-nums text-emerald-800 dark:text-emerald-300">
+                      {transferReport.transferred.activeDocuments} aktive Dokumente ·{' '}
+                      {transferReport.transferred.trashedDocuments} im Papierkorb ·{' '}
+                      {transferReport.transferred.calendarEvents} Kalendereinträge ·{' '}
+                      {transferReport.transferred.directShares} Freigaben ·{' '}
+                      {transferReport.transferred.emailAccounts} E-Mail-Postfächer ·{' '}
+                      {transferReport.transferred.calendarSyncSources} Kalender-Syncs
+                      {transferReport.sourceUser.deactivated
+                        ? ' · Quellkonto gesperrt'
+                        : ''}
+                    </p>
+                  </div>
+                )}
+
+                {/* 2-Step Inline Confirmation */}
+                {confirmTransferStep && sourceUserObj && targetUserObj ? (
+                  <div className="p-4 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 space-y-3">
+                    <p className="text-xs text-amber-950 dark:text-amber-200">
+                      Bestätigen Sie den Besitzumzug von{' '}
+                      <span className="font-semibold">
+                        {sourceUserObj.display_name} (@{sourceUserObj.username})
+                      </span>{' '}
+                      auf{' '}
+                      <span className="font-semibold">
+                        {targetUserObj.display_name} (@{targetUserObj.username})
+                      </span>
+                      . Diese Änderung wirkt sich sofort auf alle gewählten Dokumente und Zuordnungen aus
+                      {deactivateSourceUser && !isSelfSource
+                        ? ' und sperrt das abgebende Benutzerkonto.'
+                        : '.'}
+                    </p>
+                    <div className="flex flex-wrap items-center justify-end gap-2.5">
+                      <button
+                        type="button"
+                        disabled={executingTransfer}
+                        onClick={() => setConfirmTransferStep(false)}
+                        className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                      >
+                        Zurück
+                      </button>
+                      <button
+                        type="button"
+                        disabled={executingTransfer}
+                        onClick={() => void handleExecuteOwnershipTransfer()}
+                        className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <ArrowRightLeft className="w-3.5 h-3.5" />
+                        {executingTransfer ? 'Überträgt…' : 'Jetzt endgültig umziehen'}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-end gap-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={closeOwnershipTransfer}
+                      className="px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                    >
+                      Schließen
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canSubmit}
+                      onClick={() => setConfirmTransferStep(true)}
+                      className="px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <ArrowRightLeft className="w-4 h-4" />
+                      Umzug prüfen &amp; vorbereiten
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Inline User Editor */}
           {canManageUsers && editingUserId !== null && (

@@ -819,6 +819,8 @@ export default function App() {
               currentUserId={user.id}
               canManageUsers={canManageUsers}
               canManageGroups={canManageGroups}
+              canTransferOwnership={canManageUsers && canAssignDocs}
+              canTransferMailAccounts={canManageSettings || canManageAllDocs}
               onRefresh={() => void loadWorkspaceData()}
             />
           )}

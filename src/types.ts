@@ -758,6 +758,43 @@ export interface LocalImportRunResult {
   inspection: LocalImportInspection;
 }
 
+export interface UserOwnershipSummary {
+  userId: number;
+  username: string;
+  displayName: string;
+  isActive: boolean;
+  activeDocuments: number;
+  trashedDocuments: number;
+  calendarEvents: number;
+  emailAccounts: number;
+  calendarSyncSources: number;
+  directShares: number;
+  taxonomyLinks: number;
+}
+
+export interface OwnershipTransferReport {
+  sourceUser: {
+    id: number;
+    username: string;
+    displayName: string;
+    deactivated: boolean;
+  };
+  targetUser: {
+    id: number;
+    username: string;
+    displayName: string;
+  };
+  transferred: {
+    activeDocuments: number;
+    trashedDocuments: number;
+    calendarEvents: number;
+    emailAccounts: number;
+    calendarSyncSources: number;
+    directShares: number;
+    taxonomyLinks: number;
+  };
+}
+
 export const PERMISSION_LABELS: Record<string, string> = {
   'documents.read': 'Eigene & freigegebene Dokumente lesen',
   'documents.read_all': 'Alle Dokumente im Archiv sehen (z.B. Buchhaltung)',
