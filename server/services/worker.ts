@@ -108,16 +108,63 @@ export async function stopWorkerAndDrain(timeoutMs = 45_000): Promise<{ drained:
 
 export async function recoverStuckJobs(
   db: DbAdapter
-): Promise<{ requeuedJobs: number; recoveredDocuments: number }> {
+): Promise<{ requeuedJobs: number; failedPoisonJobs: number; recoveredDocuments: number }> {
   draining = false;
 
+  // 1. Fail poison-pill jobs that were left 'running' across restarts and already reached max_attempts.
+  //    Without this cap, a document triggering a native/worker crash would cause an infinite crash loop.
+  const poisonJobs = await db.query<{
+    id: number;
+    document_id: number | null;
+    job_type: string;
+    attempts: number;
+    max_attempts: number;
+  }>(
+    `SELECT id, document_id, job_type, attempts, max_attempts
+     FROM async_jobs
+     WHERE status = 'running'
+       AND attempts >= max_attempts`
+  );
+
+  let failedPoisonJobs = 0;
+  for (const job of poisonJobs) {
+    const poisonMsg = `Job nach ${job.attempts} unterbrochenen Versuchen automatisch gestoppt (Schutz vor Neustart-Schleife). Bitte Originaldatei prüfen oder Job manuell neu starten.`;
+    await db.run(
+      `UPDATE async_jobs
+       SET status = 'failed',
+           error_message = ?,
+           completed_at = datetime('now')
+       WHERE id = ?`,
+      [poisonMsg, job.id]
+    );
+    if (job.job_type === 'ocr_extract' && job.document_id !== null) {
+      await db.run(
+        `UPDATE documents
+         SET ocr_status = 'needs_review',
+             ocr_verification_notes = ?,
+             updated_at = datetime('now')
+         WHERE id = ? AND ocr_status = 'pending'`,
+        [
+          'Automatische OCR wurde nach wiederholten Verarbeitungsabbrüchen übersprungen. Bitte Datei prüfen oder OCR manuell erneut starten.',
+          job.document_id,
+        ]
+      );
+    }
+    failedPoisonJobs += 1;
+  }
+
+  // 2. Requeue legitimately interrupted jobs that still have retry attempts left.
   const requeued = await db.run(
-    `UPDATE async_jobs SET status = 'queued', error_message = 'Nach Server-Neustart neu eingereiht'
-     WHERE status = 'running'`
+    `UPDATE async_jobs
+     SET status = 'queued',
+         error_message = 'Nach Server-Neustart neu eingereiht'
+     WHERE status = 'running'
+       AND attempts < max_attempts`
   );
   const requeuedJobs = Number(requeued.changes || 0);
 
-  // Recover orphaned non-deleted documents still in 'pending' OCR status without any queued/running job
+  // 3. Recover orphaned non-deleted documents still in 'pending' OCR status without any queued/running
+  //    or already-failed ocr_extract job.
   const orphanedDocs = await db.query<{
     id: number;
     stored_filename: string | null;
@@ -132,6 +179,12 @@ export async function recoverStuckJobs(
          SELECT 1 FROM async_jobs j
          WHERE j.document_id = d.id
            AND j.status IN ('queued', 'running')
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM async_jobs j
+         WHERE j.document_id = d.id
+           AND j.job_type = 'ocr_extract'
+           AND j.status = 'failed'
        )
      ORDER BY d.id ASC`
   );
@@ -181,14 +234,14 @@ export async function recoverStuckJobs(
     }
   }
 
-  if (requeuedJobs > 0 || recoveredDocuments > 0) {
+  if (requeuedJobs > 0 || failedPoisonJobs > 0 || recoveredDocuments > 0) {
     console.log(
-      `[worker] Recovery nach Neustart: ${requeuedJobs} unterbrochene(r) Job(s) neu eingereiht, ${recoveredDocuments} verwaiste(s) Dokument(e) wieder aufgenommen.`
+      `[worker] Recovery nach Neustart: ${requeuedJobs} unterbrochene(r) Job(s) neu eingereiht, ${failedPoisonJobs} fehlgeschlagene(r) Job(s) nach max. Versuchen gestoppt, ${recoveredDocuments} verwaiste(s) Dokument(e) wieder aufgenommen.`
     );
   }
 
   scheduleWorkerTick(db);
-  return { requeuedJobs, recoveredDocuments };
+  return { requeuedJobs, failedPoisonJobs, recoveredDocuments };
 }
 
 async function processQueue(db: DbAdapter): Promise<void> {
@@ -239,6 +292,16 @@ async function processQueue(db: DbAdapter): Promise<void> {
              WHERE id = ?`,
             [message.slice(0, 600), durationMs, nextJob.id]
           );
+          if (nextJob.job_type === 'ocr_extract' && nextJob.document_id) {
+            await db.run(
+              `UPDATE documents
+               SET ocr_status = 'needs_review',
+                   ocr_verification_notes = ?,
+                   updated_at = datetime('now')
+               WHERE id = ? AND ocr_status = 'pending'`,
+              [`OCR-Fehler: ${message.slice(0, 280)}`, nextJob.document_id]
+            );
+          }
         }
       }
     } finally {

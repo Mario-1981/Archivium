@@ -132,6 +132,151 @@ function encodeRawPixelsToPng(
   ]);
 }
 
+type NodeWorkerLike = {
+  on?: (event: string, listener: (...args: unknown[]) => void) => void;
+  off?: (event: string, listener: (...args: unknown[]) => void) => void;
+  removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
+};
+
+type TesseractWorkerInstance = Awaited<ReturnType<typeof createWorker>>;
+
+export function isSupportedTesseractImageBuffer(buf: Buffer | null | undefined): boolean {
+  if (!buf || buf.length < 12) return false;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return true;
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return true;
+  }
+  // BMP: 42 4D ("BM")
+  if (buf[0] === 0x42 && buf[1] === 0x4d) {
+    return true;
+  }
+  // GIF: "GIF8"
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
+    return true;
+  }
+  // TIFF: little-endian (49 49 2A 00) or big-endian (4D 4D 00 2A)
+  if (
+    (buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) ||
+    (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a)
+  ) {
+    return true;
+  }
+  // WebP: "RIFF"...."WEBP"
+  if (
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return true;
+  }
+  // PNM (PBM/PGM/PPM): "P1".."P6" followed by whitespace
+  if (
+    buf[0] === 0x50 &&
+    buf[1] >= 0x31 &&
+    buf[1] <= 0x36 &&
+    (buf[2] === 0x0a || buf[2] === 0x0d || buf[2] === 0x20 || buf[2] === 0x09)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function getUnderlyingNodeWorker(worker: TesseractWorkerInstance): NodeWorkerLike | null {
+  const candidate = (worker as unknown as { worker?: NodeWorkerLike }).worker;
+  return candidate && typeof candidate.on === 'function' ? candidate : null;
+}
+
+async function createSafeTesseractWorker(ocrLanguage: string): Promise<TesseractWorkerInstance> {
+  const safeLang = /^[a-z]{3}(\+[a-z]{3}){0,4}$/.test(ocrLanguage) ? ocrLanguage : 'deu+eng';
+  // CRITICAL: Provide errorHandler so tesseract.js does NOT rethrow worker rejections as
+  // uncaught exceptions on the Node MessagePort (which would otherwise crash the whole server).
+  const worker = await createWorker(safeLang, undefined, {
+    errorHandler: (err: unknown) => {
+      console.warn('[ocr] Tesseract worker reported error:', err instanceof Error ? err.message : String(err));
+    },
+  });
+  const nodeWorker = getUnderlyingNodeWorker(worker);
+  if (nodeWorker?.on) {
+    nodeWorker.on('error', (err: unknown) => {
+      console.warn('[ocr] Tesseract worker thread error:', err instanceof Error ? err.message : String(err));
+    });
+  }
+  return worker;
+}
+
+async function recognizeWithSafeWorker(
+  worker: TesseractWorkerInstance,
+  imageBuffer: Buffer,
+  timeoutMs = 120_000
+): Promise<{ text: string; confidence: number } | null> {
+  if (!isSupportedTesseractImageBuffer(imageBuffer)) {
+    return null;
+  }
+
+  const nodeWorker = getUnderlyingNodeWorker(worker);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onWorkerError: ((err: unknown) => void) | null = null;
+  let onWorkerExit: ((code: unknown) => void) | null = null;
+
+  const detach = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const remove = nodeWorker?.off?.bind(nodeWorker) ?? nodeWorker?.removeListener?.bind(nodeWorker);
+    if (remove) {
+      if (onWorkerError) remove('error', onWorkerError);
+      if (onWorkerExit) remove('exit', onWorkerExit);
+    }
+  };
+
+  try {
+    const guardPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Tesseract OCR Timeout nach ${Math.round(timeoutMs / 1000)}s`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      if (nodeWorker?.on) {
+        onWorkerError = (err: unknown) => {
+          reject(err instanceof Error ? err : new Error(String(err || 'Tesseract worker error')));
+        };
+        onWorkerExit = (code: unknown) => {
+          reject(new Error(`Tesseract worker terminated unexpectedly (code ${String(code)})`));
+        };
+        nodeWorker.on('error', onWorkerError);
+        nodeWorker.on('exit', onWorkerExit);
+      }
+    });
+
+    const res = await Promise.race([worker.recognize(imageBuffer), guardPromise]);
+    return {
+      text: (res.data.text || '').trim(),
+      confidence: Math.round(Number(res.data.confidence || 0)),
+    };
+  } finally {
+    detach();
+  }
+}
+
 export async function extractEmbeddedImagesFromPdf(
   buffer: Buffer,
   maxPages = 25
@@ -158,12 +303,30 @@ export async function extractEmbeddedImagesFromPdf(
         const subtype = obj.dict.lookup(PDFName.of('Subtype'));
         if (subtype !== PDFName.of('Image')) continue;
         const filterObj = obj.dict.lookup(PDFName.of('Filter'));
-        const filterStr = filterObj ? String(filterObj) : '';
+        const filterStr = filterObj ? String(filterObj).replace(/\s+/g, ' ').trim() : '';
 
-        if (filterStr.includes('DCTDecode')) {
+        if (filterStr === '/DCTDecode' || filterStr === '[ /DCTDecode ]') {
           const raw = Buffer.from(obj.contents);
-          if (raw.length > 256 && (!bestImage || raw.length > bestImage.score)) {
+          const isValidJpeg = raw.length > 256 && raw[0] === 0xff && raw[1] === 0xd8 && raw[2] === 0xff;
+          if (isValidJpeg && (!bestImage || raw.length > bestImage.score)) {
             bestImage = { buffer: raw, mimeType: 'image/jpeg', score: raw.length };
+          }
+          continue;
+        }
+
+        if (filterStr === '[ /FlateDecode /DCTDecode ]') {
+          try {
+            const inflated = zlib.inflateSync(Buffer.from(obj.contents));
+            const isValidJpeg =
+              inflated.length > 256 &&
+              inflated[0] === 0xff &&
+              inflated[1] === 0xd8 &&
+              inflated[2] === 0xff;
+            if (isValidJpeg && (!bestImage || inflated.length > bestImage.score)) {
+              bestImage = { buffer: inflated, mimeType: 'image/jpeg', score: inflated.length };
+            }
+          } catch {
+            // ignore corrupt or non-standard compressed JPEG stream
           }
           continue;
         }
@@ -184,7 +347,12 @@ export async function extractEmbeddedImagesFromPdf(
             try {
               const inflated = zlib.inflateSync(Buffer.from(obj.contents));
               const png = encodeRawPixelsToPng(inflated, width, height, channels);
-              if (png && png.length > 256 && (!bestImage || width * height > bestImage.score)) {
+              if (
+                png &&
+                png.length > 256 &&
+                isSupportedTesseractImageBuffer(png) &&
+                (!bestImage || width * height > bestImage.score)
+              ) {
                 bestImage = { buffer: png, mimeType: 'image/png', score: width * height };
               }
             } catch {
@@ -242,21 +410,34 @@ export async function extractDocumentTextFromBuffer(
 
     // Fallback for image-only scanned PDFs (e.g. multi-page camera scans): OCR each embedded page image
     try {
-      const pageImages = await extractEmbeddedImagesFromPdf(buffer);
+      const pageImages = (await extractEmbeddedImagesFromPdf(buffer)).filter((img) =>
+        isSupportedTesseractImageBuffer(img.buffer)
+      );
       if (pageImages.length > 0) {
-        const safeLang = /^[a-z]{3}(\+[a-z]{3}){0,4}$/.test(ocrLanguage) ? ocrLanguage : 'deu+eng';
-        const worker = await createWorker(safeLang);
+        let worker: TesseractWorkerInstance | null = await createSafeTesseractWorker(ocrLanguage);
         try {
           const pageTexts: string[] = [];
           let confidenceSum = 0;
           let confidenceCount = 0;
           for (let i = 0; i < pageImages.length; i++) {
-            const res = await worker.recognize(pageImages[i].buffer);
-            const pageText = (res.data.text || '').trim();
-            if (pageText.length > 0) {
-              pageTexts.push(pageText);
-              confidenceSum += Number(res.data.confidence || 0);
-              confidenceCount += 1;
+            if (!worker) {
+              worker = await createSafeTesseractWorker(ocrLanguage);
+            }
+            try {
+              const res = await recognizeWithSafeWorker(worker, pageImages[i].buffer);
+              if (res && res.text.length > 0) {
+                pageTexts.push(res.text);
+                confidenceSum += res.confidence;
+                confidenceCount += 1;
+              }
+            } catch (pageErr) {
+              console.warn(
+                `Scanned PDF OCR skipped page ${pageImages[i].pageNumber}:`,
+                pageErr instanceof Error ? pageErr.message : String(pageErr)
+              );
+              // Recreate worker on next page in case the previous image left Leptonica/worker in a bad state
+              await worker.terminate().catch(() => {});
+              worker = null;
             }
           }
           if (pageTexts.length > 0) {
@@ -267,7 +448,9 @@ export async function extractDocumentTextFromBuffer(
             };
           }
         } finally {
-          await worker.terminate();
+          if (worker) {
+            await worker.terminate().catch(() => {});
+          }
         }
       }
     } catch (err) {
@@ -282,25 +465,33 @@ export async function extractDocumentTextFromBuffer(
   }
 
   if (mimeType.startsWith('image/')) {
+    if (!isSupportedTesseractImageBuffer(buffer)) {
+      console.warn(
+        `[ocr] Überspringe Tesseract-OCR für Bild (${mimeType}, ${buffer.length} Bytes): Dateiheader wird nicht unterstützt oder Datei ist beschädigt.`
+      );
+      return {
+        text: '',
+        engine: 'unsupported-image-format',
+        confidence: 0,
+      };
+    }
+
     try {
-      const safeLang = /^[a-z]{3}(\+[a-z]{3}){0,4}$/.test(ocrLanguage) ? ocrLanguage : 'deu+eng';
-      const worker = await createWorker(safeLang);
+      const worker = await createSafeTesseractWorker(ocrLanguage);
       try {
-        const result = await worker.recognize(buffer);
-        const recognized = (result.data.text || '').trim();
-        const confidence = Math.round(result.data.confidence || 0);
-        if (recognized.length >= 1) {
+        const result = await recognizeWithSafeWorker(worker, buffer);
+        if (result && result.text.length >= 1) {
           return {
-            text: recognized,
+            text: result.text,
             engine: 'tesseract-ocr',
-            confidence,
+            confidence: result.confidence,
           };
         }
       } finally {
-        await worker.terminate();
+        await worker.terminate().catch(() => {});
       }
     } catch (err) {
-      console.warn('Tesseract OCR failed:', err);
+      console.warn('Tesseract OCR failed:', err instanceof Error ? err.message : String(err));
     }
 
     return {
