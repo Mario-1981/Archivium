@@ -554,7 +554,7 @@ function formatImapError(err: unknown): string {
 
   if (anyErr.authenticationFailed || anyErr.serverResponseCode === 'AUTHENTICATIONFAILED') {
     const detail = serverText ? ` (Server: ${serverText.slice(0, 160)})` : '';
-    return `IMAP-Anmeldung fehlgeschlagen${detail}. Bitte vollständige E-Mail-Adresse als Benutzername und das Passwort bzw. App-Passwort prüfen (bei Mailcow sicherstellen, dass für das App-Passwort das Protokoll IMAP aktiviert ist).`;
+    return `IMAP-Anmeldung fehlgeschlagen${detail}. Bitte vollständige Postfach-E-Mail-Adresse (kein Alias) als Benutzername und das zugehörige Passwort bzw. App-Passwort prüfen (bei Mailcow sicherstellen, dass das App-Passwort beim richtigen Postfach aktiv ist und IMAP erlaubt ist).`;
   }
   if (code === 'ECONNREFUSED') {
     return 'Verbindung vom IMAP-Server abgelehnt (ECONNREFUSED). Bitte Host, Port (993 für SSL/TLS oder 143 für STARTTLS) und Firewall prüfen.';
@@ -637,6 +637,7 @@ export async function testImapConnectionAndListFolders(params: {
 
   try {
     await client.connect();
+
     const rawMailboxes = await client.list();
     const folders: ImapFolderInfo[] = rawMailboxes
       .map((mb) => {
@@ -2027,7 +2028,9 @@ export async function pollEmailAccount(
       polledAt,
     };
   } catch (err) {
-    client.close();
+    if (client) {
+      client.close();
+    }
     const errMsg = formatImapError(err);
     await db.run(
       `UPDATE email_accounts

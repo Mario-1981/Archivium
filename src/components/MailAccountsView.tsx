@@ -4,6 +4,8 @@ import {
   CheckCircle2,
   Clock,
   Edit3,
+  Eye,
+  EyeOff,
   FileText,
   FolderOpen,
   KeyRound,
@@ -533,6 +535,7 @@ export function MailAccountsView({
 
   // Live IMAP test & folder discovery inside modal
   const [testing, setTesting] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const [testResult, setTestResult] = useState<ImapTestResult | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
   const [discoveredFolders, setDiscoveredFolders] = useState<ImapFolderInfo[]>([]);
@@ -628,6 +631,7 @@ export function MailAccountsView({
     setForm(nextForm);
     setSelectedPresetHint(preset?.hint || null);
     setFormError(null);
+    setShowPassword(false);
     setTestResult(null);
     setTestError(null);
     setDiscoveredFolders([]);
@@ -675,6 +679,7 @@ export function MailAccountsView({
     });
     setSelectedPresetHint(null);
     setFormError(null);
+    setShowPassword(false);
     setTestResult(null);
     setTestError(null);
     setDiscoveredFolders([]);
@@ -1665,10 +1670,13 @@ export function MailAccountsView({
                       <div className="flex items-center gap-2">
                         <input
                           type="password"
+                          name="quick_imap_app_password"
+                          autoComplete="new-password"
+                          spellCheck={false}
                           value={quickPwValue}
                           onChange={(e) => setQuickPwValue(e.target.value)}
                           placeholder="IMAP-Passwort / App-Passwort"
-                          className="flex-1 px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                          className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600/30"
                         />
                         <button
                           type="button"
@@ -2114,6 +2122,9 @@ export function MailAccountsView({
                   {renderFieldLabel('IMAP-Server (Host)', 'imap_host', hostRequired)}
                   <input
                     type="text"
+                    name="imap_server_host"
+                    autoComplete="off"
+                    spellCheck={false}
                     required={hostRequired}
                     disabled={isFieldDisabledForViewer('imap_host')}
                     value={form.imap_host}
@@ -2169,6 +2180,10 @@ export function MailAccountsView({
                   {renderFieldLabel('IMAP-Benutzername', 'imap_username', usernameRequired)}
                   <input
                     type="text"
+                    name="imap_mailbox_user"
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     required={usernameRequired}
                     disabled={isFieldDisabledForViewer('imap_username')}
                     value={form.imap_username}
@@ -2190,23 +2205,62 @@ export function MailAccountsView({
                     'password',
                     passwordRequired
                   )}
-                  <input
-                    type="password"
-                    required={passwordRequired}
-                    disabled={isFieldDisabledForViewer('password')}
-                    value={form.password}
-                    onChange={(e) => setForm({ ...form, password: e.target.value })}
-                    placeholder={
-                      isFieldDisabledForViewer('password')
-                        ? 'Vom Administrator festgelegt'
-                        : isAdminPartialMode && !form.lockedFields.includes('password')
-                          ? 'Leer lassen (Benutzer trägt selbst ein)'
-                          : form.id
-                            ? 'Neues Passwort (optional)'
-                            : 'Passwort oder App-Passwort'
-                    }
-                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      name="imap_app_password"
+                      autoComplete="new-password"
+                      spellCheck={false}
+                      required={passwordRequired}
+                      disabled={isFieldDisabledForViewer('password')}
+                      value={form.password}
+                      onChange={(e) => setForm({ ...form, password: e.target.value })}
+                      placeholder={
+                        isFieldDisabledForViewer('password')
+                          ? 'Vom Administrator festgelegt'
+                          : isAdminPartialMode && !form.lockedFields.includes('password')
+                            ? 'Leer lassen (Benutzer trägt selbst ein)'
+                            : form.id
+                              ? 'Neues Passwort (optional)'
+                              : 'Passwort oder App-Passwort'
+                      }
+                      className="w-full pl-3 pr-9 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
+                    />
+                    {!isFieldDisabledForViewer('password') && (
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        title={showPassword ? 'Passwort verbergen' : 'Passwort anzeigen'}
+                        aria-label={showPassword ? 'Passwort verbergen' : 'Passwort anzeigen'}
+                        className="absolute inset-y-0 right-0 px-2.5 flex items-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        {showPassword ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    )}
+                  </div>
+                  {form.password.length > 0 &&
+                    (form.password !== form.password.trim() ||
+                      /[\u200B-\u200D\uFEFF\r\n]/.test(form.password)) && (
+                      <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-amber-700 dark:text-amber-400">
+                        <span>Passwort enthält Leerzeichen oder unsichtbare Zeichen am Rand.</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setForm((prev) => ({
+                              ...prev,
+                              password: prev.password.replace(/[\u200B-\u200D\uFEFF\r\n]/g, '').trim(),
+                            }))
+                          }
+                          className="underline font-medium hover:text-amber-900 dark:hover:text-amber-200 cursor-pointer shrink-0"
+                        >
+                          Bereinigen
+                        </button>
+                      </div>
+                    )}
                 </div>
               </div>
 
