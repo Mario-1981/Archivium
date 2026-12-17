@@ -353,16 +353,31 @@ export function DashboardView({
               <div className="divide-y divide-slate-200 dark:divide-slate-800">
                 {recentOwnDocuments.map((doc) => {
                   const ocr = OCR_STATUS_META[doc.ocr_status] || OCR_STATUS_META.pending;
+                  const isUnread = !doc.is_read;
                   return (
                     <button
                       key={doc.id}
                       type="button"
                       onClick={() => onSelectDocument(doc.id)}
-                      className="w-full text-left px-5 py-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors flex items-center justify-between gap-4 cursor-pointer"
+                      className={`w-full text-left px-5 py-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors flex items-center justify-between gap-4 cursor-pointer ${
+                        isUnread ? 'bg-teal-50/40 dark:bg-teal-950/20' : ''
+                      }`}
                     >
                       <div className="min-w-0 flex-1 space-y-1">
-                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100 leading-snug truncate">
-                          {doc.title}
+                        <p
+                          className={`text-sm leading-snug truncate flex items-center gap-2 ${
+                            isUnread
+                              ? 'font-semibold text-slate-950 dark:text-white'
+                              : 'font-normal text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          {isUnread && (
+                            <span
+                              className="w-2 h-2 rounded-full bg-teal-600 dark:bg-teal-400 shrink-0"
+                              title="Ungelesen"
+                            />
+                          )}
+                          <span className="truncate">{doc.title}</span>
                         </p>
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
                           <span className="font-mono tabular-nums text-[11px]">

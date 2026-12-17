@@ -175,6 +175,8 @@ import {
   purgeExpiredEmailLedgerEntries,
   runDueEmailPolls,
   runPeriodicEmailLedgerPurge,
+  sanitizeImapSkipTagsList,
+  sanitizeImapTag,
   saveMailAccountPassword,
   serializeImapFolders,
   testImapConnectionAndListFolders,
@@ -642,6 +644,17 @@ async function enrichDocuments(
     permsByDoc.set(p.document_id, list);
   }
 
+  const readAtByDoc = new Map<number, string>();
+  if (currentUser) {
+    const readRows = await db.query<{ document_id: number; read_at: string }>(
+      'SELECT document_id, read_at FROM document_reads WHERE user_id = ?',
+      [currentUser.id]
+    );
+    for (const r of readRows) {
+      readAtByDoc.set(Number(r.document_id), String(r.read_at));
+    }
+  }
+
   return docs.map((d) => {
     const id = Number(d.id);
     const ownerId = d.owner_id ? Number(d.owner_id) : null;
@@ -697,9 +710,23 @@ async function enrichDocuments(
     const deletedById = d.deleted_by ? Number(d.deleted_by) : null;
     const deletedByUser = deletedById ? userMap.get(deletedById) : null;
 
+    const readAt = currentUser ? readAtByDoc.get(id) ?? null : null;
+    const notesStr = typeof d.ocr_verification_notes === 'string' ? d.ocr_verification_notes : '';
+    const rawTextStr = typeof d.ocr_raw_text === 'string' ? d.ocr_raw_text : '';
+    const importSource: 'email_body' | 'email_attachment' | 'manual' =
+      notesStr.startsWith('E-Mail als PDF gesichert') ||
+      rawTextStr.includes('--- E-Mail-Inhalt ---')
+        ? 'email_body'
+        : notesStr.startsWith('Importiert aus E-Mail-Postfach')
+          ? 'email_attachment'
+          : 'manual';
+
     return {
       ...rest,
       has_embedding: Boolean(_ignored),
+      is_read: currentUser ? readAtByDoc.has(id) : false,
+      read_at: readAt,
+      import_source: importSource,
       owner_name: owner?.display_name || 'Nicht zugewiesen',
       owner_username: owner?.username || null,
       owner_email: owner?.email || null,
@@ -2430,6 +2457,8 @@ async function startServer(): Promise<void> {
     const correspondentId = req.query.correspondentId ? Number(req.query.correspondentId) : null;
     const tagId = req.query.tagId ? Number(req.query.tagId) : null;
     const ocrStatus = typeof req.query.ocrStatus === 'string' ? req.query.ocrStatus : '';
+    const readStatus = typeof req.query.readStatus === 'string' ? req.query.readStatus : '';
+    const importSource = typeof req.query.importSource === 'string' ? req.query.importSource : '';
 
     const clauses: string[] = ['d.deleted_at IS NULL'];
     const params: unknown[] = [];
@@ -2459,6 +2488,26 @@ async function startServer(): Promise<void> {
     if (tagId && Number.isInteger(tagId)) {
       clauses.push('EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id AND dt.tag_id = ?)');
       params.push(tagId);
+    }
+    if (readStatus === 'read') {
+      clauses.push('EXISTS (SELECT 1 FROM document_reads dr WHERE dr.document_id = d.id AND dr.user_id = ?)');
+      params.push(req.user!.id);
+    } else if (readStatus === 'unread') {
+      clauses.push('NOT EXISTS (SELECT 1 FROM document_reads dr WHERE dr.document_id = d.id AND dr.user_id = ?)');
+      params.push(req.user!.id);
+    }
+    if (importSource === 'email_body') {
+      clauses.push(
+        "(d.ocr_verification_notes LIKE 'E-Mail als PDF gesichert%' OR d.ocr_raw_text LIKE '%--- E-Mail-Inhalt ---%')"
+      );
+    } else if (importSource === 'email_attachment') {
+      clauses.push(
+        "(d.ocr_verification_notes LIKE 'Importiert aus E-Mail-Postfach%' AND d.ocr_raw_text NOT LIKE '%--- E-Mail-Inhalt ---%')"
+      );
+    } else if (importSource === 'manual') {
+      clauses.push(
+        "(d.ocr_verification_notes NOT LIKE 'E-Mail als PDF gesichert%' AND d.ocr_verification_notes NOT LIKE 'Importiert aus E-Mail-Postfach%' AND d.ocr_raw_text NOT LIKE '%--- E-Mail-Inhalt ---%')"
+      );
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -3029,6 +3078,61 @@ async function startServer(): Promise<void> {
     }
   );
 
+  app.post(
+    '/api/v1/documents/mark-all-read',
+    requireAuth,
+    requireAnyPermission(['documents.read', 'documents.read_all', 'documents.manage_all']),
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        documentIds: z.array(z.number().int().positive()).max(5000).optional(),
+      });
+      const parsed = schema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Ungültige Dokument-ID-Liste.' });
+        return;
+      }
+
+      const candidateIds: number[] = [];
+      if (parsed.data.documentIds && parsed.data.documentIds.length > 0) {
+        const uniqueIds = Array.from(new Set(parsed.data.documentIds));
+        for (const docId of uniqueIds) {
+          if (await canAccessDocument(db, req.user!, docId, 'read')) {
+            candidateIds.push(docId);
+          }
+        }
+      } else {
+        const unreadRows = await db.query<{ id: number }>(
+          `SELECT d.id FROM documents d
+           WHERE d.deleted_at IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM document_reads dr
+               WHERE dr.document_id = d.id AND dr.user_id = ?
+             )`,
+          [req.user!.id]
+        );
+        for (const row of unreadRows) {
+          const docId = Number(row.id);
+          if (await canAccessDocument(db, req.user!, docId, 'read')) {
+            candidateIds.push(docId);
+          }
+        }
+      }
+
+      const insertSql =
+        db.driver === 'mariadb'
+          ? 'INSERT IGNORE INTO document_reads (document_id, user_id) VALUES (?, ?)'
+          : 'INSERT OR IGNORE INTO document_reads (document_id, user_id) VALUES (?, ?)';
+
+      let markedCount = 0;
+      for (const docId of candidateIds) {
+        const result = await db.run(insertSql, [docId, req.user!.id]);
+        if (result.changes > 0) markedCount += 1;
+      }
+
+      res.json({ ok: true, markedCount });
+    }
+  );
+
   app.get('/api/v1/documents/:id', requireAuth, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id)) {
@@ -3060,6 +3164,54 @@ async function startServer(): Promise<void> {
         )
       : [];
     res.json({ document, jobs, events });
+  });
+
+  app.post('/api/v1/documents/:id/read', requireAuth, async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Ungültige Dokument-ID.' });
+      return;
+    }
+    if (!(await canAccessDocument(db, req.user!, id, 'read'))) {
+      res.status(403).json({ error: 'Kein Lesezugriff auf dieses Dokument.' });
+      return;
+    }
+    const schema = z.object({
+      read: z.boolean().optional().default(true),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Ungültiger Lesestatus.' });
+      return;
+    }
+
+    const exists = await db.get<{ id: number }>(
+      'SELECT id FROM documents WHERE id = ? AND deleted_at IS NULL',
+      [id]
+    );
+    if (!exists) {
+      res.status(404).json({ error: 'Dokument nicht gefunden.' });
+      return;
+    }
+
+    if (parsed.data.read) {
+      const insertSql =
+        db.driver === 'mariadb'
+          ? 'INSERT IGNORE INTO document_reads (document_id, user_id) VALUES (?, ?)'
+          : 'INSERT OR IGNORE INTO document_reads (document_id, user_id) VALUES (?, ?)';
+      await db.run(insertSql, [id, req.user!.id]);
+      const readRow = await db.get<{ read_at: string }>(
+        'SELECT read_at FROM document_reads WHERE document_id = ? AND user_id = ?',
+        [id, req.user!.id]
+      );
+      res.json({ ok: true, id, is_read: true, read_at: readRow?.read_at ?? new Date().toISOString() });
+    } else {
+      await db.run('DELETE FROM document_reads WHERE document_id = ? AND user_id = ?', [
+        id,
+        req.user!.id,
+      ]);
+      res.json({ ok: true, id, is_read: false, read_at: null });
+    }
   });
 
   app.post('/api/v1/documents/:id/unlock-pdf', requireAuth, async (req: AuthedRequest, res) => {
@@ -3614,6 +3766,309 @@ async function startServer(): Promise<void> {
       res.status(500).json({ error: 'Papierkorb konnte nicht geleert werden.' });
     }
   });
+
+  // =========================================================================
+  // Duplikate (Duplicate Detection & Safe Bulk Cleanup to Trash)
+  // =========================================================================
+
+  type DuplicateMatchType = 'exact' | 'content';
+
+  interface DuplicateGroupPayload {
+    key: string;
+    matchType: DuplicateMatchType;
+    checksum: string | null;
+    ownerId: number | null;
+    ownerName: string | null;
+    fileSize: number;
+    duplicateCount: number;
+    reclaimableBytes: number;
+    documents: Array<Record<string, unknown>>;
+  }
+
+  function normalizeTextForDuplicateHash(raw: unknown): string {
+    if (typeof raw !== 'string') return '';
+    return raw
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function buildDuplicateGroups(
+    enrichedDocs: Array<Record<string, unknown>>,
+    options: { crossUser: boolean; includeContent: boolean }
+  ): {
+    groups: DuplicateGroupPayload[];
+    summary: {
+      totalGroups: number;
+      exactGroupCount: number;
+      contentGroupCount: number;
+      exactDuplicateDocs: number;
+      contentDuplicateDocs: number;
+      deletableExactDuplicateDocs: number;
+      reclaimableExactBytes: number;
+    };
+  } {
+    const sortChrono = (a: Record<string, unknown>, b: Record<string, unknown>) => {
+      const ca = String(a.created_at || '');
+      const cb = String(b.created_at || '');
+      if (ca !== cb) return ca.localeCompare(cb);
+      return Number(a.id) - Number(b.id);
+    };
+
+    // 1. Exact file duplicates by SHA-256 checksum
+    const exactBuckets = new Map<string, Array<Record<string, unknown>>>();
+    for (const doc of enrichedDocs) {
+      const checksum = typeof doc.checksum === 'string' ? doc.checksum.trim() : '';
+      if (!checksum) continue;
+      const ownerPart = options.crossUser
+        ? 'all'
+        : doc.owner_id != null
+          ? String(doc.owner_id)
+          : 'unassigned';
+      const bucketKey = `exact:${ownerPart}:${checksum}`;
+      const list = exactBuckets.get(bucketKey) || [];
+      list.push(doc);
+      exactBuckets.set(bucketKey, list);
+    }
+
+    const groups: DuplicateGroupPayload[] = [];
+    let exactGroupCount = 0;
+    let exactDuplicateDocs = 0;
+    let deletableExactDuplicateDocs = 0;
+    let reclaimableExactBytes = 0;
+
+    for (const [key, list] of exactBuckets.entries()) {
+      if (list.length < 2) continue;
+      list.sort(sortChrono);
+      exactGroupCount += 1;
+      const surplus = list.slice(1);
+      const groupReclaimBytes = surplus.reduce((sum, d) => sum + Number(d.file_size || 0), 0);
+      exactDuplicateDocs += surplus.length;
+      reclaimableExactBytes += groupReclaimBytes;
+      for (const d of surplus) {
+        const access = d.access as { canDelete?: boolean } | undefined;
+        if (access?.canDelete) {
+          deletableExactDuplicateDocs += 1;
+        }
+      }
+      const first = list[0];
+      groups.push({
+        key,
+        matchType: 'exact',
+        checksum: typeof first.checksum === 'string' ? first.checksum : null,
+        ownerId: options.crossUser ? null : first.owner_id != null ? Number(first.owner_id) : null,
+        ownerName: options.crossUser
+          ? null
+          : typeof first.owner_name === 'string'
+            ? first.owner_name
+            : null,
+        fileSize: Number(first.file_size || 0),
+        duplicateCount: surplus.length,
+        reclaimableBytes: groupReclaimBytes,
+        documents: list,
+      });
+    }
+
+    // 2. Content-identical duplicates (same normalized OCR text >= 120 chars, different file checksums)
+    let contentGroupCount = 0;
+    let contentDuplicateDocs = 0;
+    if (options.includeContent) {
+      const contentBuckets = new Map<string, Array<Record<string, unknown>>>();
+      for (const doc of enrichedDocs) {
+        const verified = normalizeTextForDuplicateHash(doc.ocr_verified_text);
+        const raw = normalizeTextForDuplicateHash(doc.ocr_raw_text);
+        const text = verified.length >= 120 ? verified : raw.length >= 120 ? raw : '';
+        if (!text) continue;
+        const textHash = crypto.createHash('sha256').update(text).digest('hex').slice(0, 16);
+        const ownerPart = options.crossUser
+          ? 'all'
+          : doc.owner_id != null
+            ? String(doc.owner_id)
+            : 'unassigned';
+        const bucketKey = `content:${ownerPart}:${textHash}`;
+        const list = contentBuckets.get(bucketKey) || [];
+        list.push(doc);
+        contentBuckets.set(bucketKey, list);
+      }
+
+      for (const [key, list] of contentBuckets.entries()) {
+        if (list.length < 2) continue;
+        // Skip if all docs already share the exact same checksum (already listed under 'exact')
+        const distinctChecksums = new Set(
+          list.map((d) => (typeof d.checksum === 'string' ? d.checksum.trim() : '')).filter(Boolean)
+        );
+        if (distinctChecksums.size <= 1) continue;
+        list.sort(sortChrono);
+        contentGroupCount += 1;
+        const surplus = list.slice(1);
+        const groupReclaimBytes = surplus.reduce((sum, d) => sum + Number(d.file_size || 0), 0);
+        contentDuplicateDocs += surplus.length;
+        const first = list[0];
+        groups.push({
+          key,
+          matchType: 'content',
+          checksum: null,
+          ownerId: options.crossUser ? null : first.owner_id != null ? Number(first.owner_id) : null,
+          ownerName: options.crossUser
+            ? null
+            : typeof first.owner_name === 'string'
+              ? first.owner_name
+              : null,
+          fileSize: Number(first.file_size || 0),
+          duplicateCount: surplus.length,
+          reclaimableBytes: groupReclaimBytes,
+          documents: list,
+        });
+      }
+    }
+
+    groups.sort((a, b) => {
+      if (a.matchType !== b.matchType) return a.matchType === 'exact' ? -1 : 1;
+      if (b.duplicateCount !== a.duplicateCount) return b.duplicateCount - a.duplicateCount;
+      const aLatest = String(a.documents[a.documents.length - 1]?.created_at || '');
+      const bLatest = String(b.documents[b.documents.length - 1]?.created_at || '');
+      return bLatest.localeCompare(aLatest);
+    });
+
+    return {
+      groups,
+      summary: {
+        totalGroups: groups.length,
+        exactGroupCount,
+        contentGroupCount,
+        exactDuplicateDocs,
+        contentDuplicateDocs,
+        deletableExactDuplicateDocs,
+        reclaimableExactBytes,
+      },
+    };
+  }
+
+  app.get(
+    '/api/v1/duplicates',
+    requireAuth,
+    requireAnyPermission(['documents.read', 'documents.read_all', 'documents.manage_all']),
+    async (req: AuthedRequest, res) => {
+      try {
+        const canCrossUser =
+          hasPermission(req.user!, 'documents.manage_all') ||
+          hasPermission(req.user!, 'documents.read_all');
+        const crossUser =
+          canCrossUser && (req.query.crossUser === '1' || req.query.crossUser === 'true');
+        const includeContent = req.query.includeContent !== '0' && req.query.includeContent !== 'false';
+
+        const rows = await db.query<Record<string, unknown>>(
+          'SELECT d.* FROM documents d WHERE d.deleted_at IS NULL ORDER BY d.created_at ASC, d.id ASC'
+        );
+        const allowed: Array<Record<string, unknown>> = [];
+        for (const row of rows) {
+          if (await canAccessDocument(db, req.user!, Number(row.id), 'read')) {
+            allowed.push(row);
+          }
+        }
+        const enriched = await enrichDocuments(db, allowed, req.user!);
+        const { groups, summary } = buildDuplicateGroups(enriched, { crossUser, includeContent });
+        const retentionCfg = await loadEffectiveTrashRetentionConfig(db);
+
+        res.json({
+          groups,
+          summary,
+          canCrossUser,
+          retentionDays: retentionCfg.retentionDays,
+        });
+      } catch (err: unknown) {
+        console.error('List duplicates error:', err);
+        res.status(500).json({ error: 'Duplikate konnten nicht ermittelt werden.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/duplicates/delete-all',
+    requireAuth,
+    requireAnyPermission(['documents.delete', 'documents.manage_all']),
+    async (req: AuthedRequest, res) => {
+      try {
+        const schema = z.object({
+          keepStrategy: z.enum(['oldest', 'newest']).optional().default('oldest'),
+          crossUser: z.boolean().optional().default(false),
+          groupKeys: z.array(z.string().max(120)).max(1000).optional(),
+        });
+        const parsed = schema.safeParse(req.body ?? {});
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Ungültige Anfrage zum Löschen von Duplikaten.' });
+          return;
+        }
+
+        const canCrossUser = hasPermission(req.user!, 'documents.manage_all');
+        const crossUser = canCrossUser && parsed.data.crossUser;
+        const keepStrategy = parsed.data.keepStrategy;
+        const keyFilter =
+          parsed.data.groupKeys && parsed.data.groupKeys.length > 0
+            ? new Set(parsed.data.groupKeys)
+            : null;
+
+        const rows = await db.query<Record<string, unknown>>(
+          'SELECT d.* FROM documents d WHERE d.deleted_at IS NULL ORDER BY d.created_at ASC, d.id ASC'
+        );
+        const allowed: Array<Record<string, unknown>> = [];
+        for (const row of rows) {
+          if (await canAccessDocument(db, req.user!, Number(row.id), 'read')) {
+            allowed.push(row);
+          }
+        }
+        const enriched = await enrichDocuments(db, allowed, req.user!);
+        // Bulk delete ONLY targets exact file-checksum duplicates for maximum safety
+        const { groups } = buildDuplicateGroups(enriched, { crossUser, includeContent: false });
+
+        const deletedAt = formatSqlUtcTimestamp(new Date());
+        let trashedCount = 0;
+        let skippedNoPermissionCount = 0;
+        let keptCount = 0;
+        let freedBytes = 0;
+
+        for (const group of groups) {
+          if (keyFilter && !keyFilter.has(group.key)) continue;
+          if (group.documents.length < 2) continue;
+
+          // Always preserve at least one original copy per group
+          const keepIndex = keepStrategy === 'newest' ? group.documents.length - 1 : 0;
+          keptCount += 1;
+
+          for (let i = 0; i < group.documents.length; i += 1) {
+            if (i === keepIndex) continue;
+            const doc = group.documents[i];
+            const docId = Number(doc.id);
+            if (!(await canAccessDocument(db, req.user!, docId, 'delete'))) {
+              skippedNoPermissionCount += 1;
+              continue;
+            }
+            const updateRes = await db.run(
+              'UPDATE documents SET deleted_at = ?, deleted_by = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
+              [deletedAt, req.user!.id, deletedAt, docId]
+            );
+            if (updateRes.changes > 0) {
+              trashedCount += 1;
+              freedBytes += Number(doc.file_size || 0);
+            }
+          }
+        }
+
+        const retentionCfg = await loadEffectiveTrashRetentionConfig(db);
+        res.json({
+          ok: true,
+          trashedCount,
+          skippedNoPermissionCount,
+          keptCount,
+          freedBytes,
+          retentionDays: retentionCfg.retentionDays,
+        });
+      } catch (err: unknown) {
+        console.error('Bulk delete duplicates error:', err);
+        res.status(500).json({ error: 'Duplikate konnten nicht gelöscht werden.' });
+      }
+    }
+  );
 
   app.post('/api/v1/documents/:id/archive-pdf', requireAuth, async (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
@@ -8190,15 +8645,13 @@ async function startServer(): Promise<void> {
     sender_filter: z.string().trim().max(1000).optional().default(''),
     subject_filter: z.string().trim().max(1000).optional().default(''),
     attachment_only: z.boolean().default(true),
-    save_matching_email_as_pdf: z.boolean().default(true),
-    email_pdf_keywords: z
-      .string()
-      .trim()
-      .max(1000)
-      .optional()
-      .default(DEFAULT_EMAIL_PDF_KEYWORDS),
+    save_matching_email_as_pdf: z.boolean().default(false),
+    email_pdf_senders: z.string().trim().max(2000).optional().default(''),
+    email_pdf_keywords: z.string().trim().max(1000).optional().default(''),
     post_action: z.enum(['mark_read', 'none', 'move_folder', 'delete']).default('mark_read'),
     move_to_folder: z.string().trim().max(255).optional().default(''),
+    imap_tag: z.string().trim().max(64).optional().default(''),
+    skip_imap_tags: z.string().trim().max(512).optional().default(''),
     auto_poll_minutes: z.coerce.number().int().min(0).max(10080).default(15),
     run_ai_pipeline: z.boolean().default(true),
     default_tag_id: z.number().int().positive().nullable().optional().default(null),
@@ -8270,12 +8723,33 @@ async function startServer(): Promise<void> {
         Boolean(incoming.save_matching_email_as_pdf) !== (existing.save_matching_email_as_pdf !== 0)
       ),
       checkField(
+        'email_pdf_senders',
+        (incoming.email_pdf_senders || '') !== (existing.email_pdf_senders || '')
+      ),
+      checkField(
         'email_pdf_keywords',
-        (incoming.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS) !==
-          (existing.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS)
+        (incoming.email_pdf_keywords || '') !== (existing.email_pdf_keywords || '')
       ),
       checkField('post_action', incoming.post_action !== existing.post_action),
       checkField('move_to_folder', (incoming.move_to_folder || '') !== (existing.move_to_folder || '')),
+      checkField(
+        'imap_tag',
+        String(incoming.imap_tag || '').trim().replace(/^\\+/, '') !==
+          String(existing.imap_tag || '').trim().replace(/^\\+/, '')
+      ),
+      checkField(
+        'skip_imap_tags',
+        String(incoming.skip_imap_tags || '')
+          .split(/[,;\r\n]+/)
+          .map((t) => t.trim().replace(/^\\+/, ''))
+          .filter(Boolean)
+          .join(', ') !==
+          String(existing.skip_imap_tags || '')
+            .split(/[,;\r\n]+/)
+            .map((t) => t.trim().replace(/^\\+/, ''))
+            .filter(Boolean)
+            .join(', ')
+      ),
       checkField(
         'auto_poll_minutes',
         Number(incoming.auto_poll_minutes) !== Number(existing.auto_poll_minutes)
@@ -8362,11 +8836,14 @@ async function startServer(): Promise<void> {
         only_unread: Boolean(acc.only_unread),
         sender_filter: acc.sender_filter,
         subject_filter: acc.subject_filter,
-        attachment_only: Boolean(acc.attachment_only),
+        attachment_only: true,
         save_matching_email_as_pdf: acc.save_matching_email_as_pdf !== 0,
-        email_pdf_keywords: acc.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS,
+        email_pdf_senders: acc.email_pdf_senders || '',
+        email_pdf_keywords: acc.email_pdf_keywords || '',
         post_action: acc.post_action,
         move_to_folder: acc.move_to_folder,
+        imap_tag: acc.imap_tag || '',
+        skip_imap_tags: acc.skip_imap_tags || '',
         auto_poll_minutes: Number(acc.auto_poll_minutes),
         run_ai_pipeline: Boolean(acc.run_ai_pipeline),
         default_tag_id: acc.default_tag_id ? Number(acc.default_tag_id) : null,
@@ -8639,6 +9116,8 @@ async function startServer(): Promise<void> {
       }
 
       const safeHost = d.imap_host.trim() ? await assertSafeImapHost(d.imap_host) : '';
+      const cleanImapTag = sanitizeImapTag(d.imap_tag);
+      const cleanSkipImapTags = sanitizeImapSkipTagsList(d.skip_imap_tags);
 
       if (d.default_tag_id) {
         const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
@@ -8652,11 +9131,11 @@ async function startServer(): Promise<void> {
         `INSERT INTO email_accounts (
           owner_id, name, email_address, imap_host, imap_port, imap_security,
           imap_username, folder, only_unread, sender_filter, subject_filter,
-          attachment_only, save_matching_email_as_pdf, email_pdf_keywords,
-          post_action, move_to_folder, auto_poll_minutes,
+          attachment_only, save_matching_email_as_pdf, email_pdf_senders, email_pdf_keywords,
+          post_action, move_to_folder, imap_tag, skip_imap_tags, auto_poll_minutes,
           run_ai_pipeline, default_tag_id, enabled,
           managed_by_admin, locked_fields_json, created_by_admin_id, last_poll_message
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
         [
           targetOwnerId,
           d.name,
@@ -8669,11 +9148,14 @@ async function startServer(): Promise<void> {
           d.only_unread ? 1 : 0,
           d.sender_filter,
           d.subject_filter,
-          d.attachment_only ? 1 : 0,
+          1,
           d.save_matching_email_as_pdf ? 1 : 0,
-          d.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS,
+          d.email_pdf_senders,
+          d.email_pdf_keywords,
           d.post_action as MailPostAction,
           d.move_to_folder,
+          cleanImapTag,
+          cleanSkipImapTags,
           d.auto_poll_minutes,
           d.run_ai_pipeline ? 1 : 0,
           d.default_tag_id,
@@ -8725,9 +9207,12 @@ async function startServer(): Promise<void> {
           subject_filter: z.string().trim().max(1000).optional(),
           attachment_only: z.boolean().optional(),
           save_matching_email_as_pdf: z.boolean().optional(),
+          email_pdf_senders: z.string().trim().max(2000).optional(),
           email_pdf_keywords: z.string().trim().max(1000).optional(),
           post_action: z.enum(['mark_read', 'none', 'move_folder', 'delete']).optional(),
           move_to_folder: z.string().trim().max(255).optional(),
+          imap_tag: z.string().trim().max(64).optional(),
+          skip_imap_tags: z.string().trim().max(512).optional(),
           auto_poll_minutes: z.coerce.number().int().min(0).max(10080).optional(),
           run_ai_pipeline: z.boolean().optional(),
           enabled: z.boolean().optional(),
@@ -8798,9 +9283,12 @@ async function startServer(): Promise<void> {
               if (item.save_matching_email_as_pdf !== undefined) {
                 autoLocked.push('save_matching_email_as_pdf');
               }
+              if (item.email_pdf_senders) autoLocked.push('email_pdf_senders');
               if (item.email_pdf_keywords) autoLocked.push('email_pdf_keywords');
               if (item.post_action !== undefined) autoLocked.push('post_action');
               if (item.move_to_folder) autoLocked.push('move_to_folder');
+              if (item.imap_tag) autoLocked.push('imap_tag');
+              if (item.skip_imap_tags) autoLocked.push('skip_imap_tags');
               if (item.auto_poll_minutes !== undefined) autoLocked.push('auto_poll_minutes');
               if (item.run_ai_pipeline !== undefined) autoLocked.push('run_ai_pipeline');
               if (item.enabled !== undefined) autoLocked.push('enabled');
@@ -8819,6 +9307,8 @@ async function startServer(): Promise<void> {
             }
 
             const safeHost = hostRaw ? await assertSafeImapHost(hostRaw) : '';
+            const cleanImapTag = sanitizeImapTag(item.imap_tag);
+            const cleanSkipImapTags = sanitizeImapSkipTagsList(item.skip_imap_tags);
             const postAction: MailPostAction = item.post_action ?? 'mark_read';
             const moveToFolder = item.move_to_folder ?? '';
             if (postAction === 'move_folder' && fullyLocked && !moveToFolder.trim()) {
@@ -8830,11 +9320,11 @@ async function startServer(): Promise<void> {
               `INSERT INTO email_accounts (
                 owner_id, name, email_address, imap_host, imap_port, imap_security,
                 imap_username, folder, only_unread, sender_filter, subject_filter,
-                attachment_only, save_matching_email_as_pdf, email_pdf_keywords,
-                post_action, move_to_folder, auto_poll_minutes,
+                attachment_only, save_matching_email_as_pdf, email_pdf_senders, email_pdf_keywords,
+                post_action, move_to_folder, imap_tag, skip_imap_tags, auto_poll_minutes,
                 run_ai_pipeline, default_tag_id, enabled,
                 managed_by_admin, locked_fields_json, created_by_admin_id, last_poll_message
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, '')`,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, '')`,
               [
                 owner.id,
                 item.name,
@@ -8847,11 +9337,14 @@ async function startServer(): Promise<void> {
                 item.only_unread === false ? 0 : 1,
                 item.sender_filter ?? '',
                 item.subject_filter ?? '',
-                item.attachment_only === false ? 0 : 1,
-                item.save_matching_email_as_pdf === false ? 0 : 1,
-                item.email_pdf_keywords?.trim() || DEFAULT_EMAIL_PDF_KEYWORDS,
+                1,
+                item.save_matching_email_as_pdf === true ? 1 : 0,
+                item.email_pdf_senders?.trim() || '',
+                item.email_pdf_keywords?.trim() || '',
                 postAction,
                 moveToFolder,
+                cleanImapTag,
+                cleanSkipImapTags,
                 item.auto_poll_minutes ?? 15,
                 item.run_ai_pipeline === false ? 0 : 1,
                 item.enabled === false ? 0 : 1,
@@ -9022,6 +9515,8 @@ async function startServer(): Promise<void> {
       }
 
       const safeHost = d.imap_host.trim() ? await assertSafeImapHost(d.imap_host) : '';
+      const cleanImapTag = sanitizeImapTag(d.imap_tag);
+      const cleanSkipImapTags = sanitizeImapSkipTagsList(d.skip_imap_tags);
 
       if (d.default_tag_id && d.default_tag_id !== existing.default_tag_id) {
         const visibleTax = await getVisibleTaxonomyIdSets(db, req.user!);
@@ -9036,9 +9531,9 @@ async function startServer(): Promise<void> {
          SET owner_id = ?, name = ?, email_address = ?, imap_host = ?, imap_port = ?,
              imap_security = ?, imap_username = ?, folder = ?, only_unread = ?,
              sender_filter = ?, subject_filter = ?, attachment_only = ?,
-             save_matching_email_as_pdf = ?, email_pdf_keywords = ?,
-             post_action = ?, move_to_folder = ?, auto_poll_minutes = ?,
-             run_ai_pipeline = ?, default_tag_id = ?, enabled = ?,
+             save_matching_email_as_pdf = ?, email_pdf_senders = ?, email_pdf_keywords = ?,
+             post_action = ?, move_to_folder = ?, imap_tag = ?, skip_imap_tags = ?,
+             auto_poll_minutes = ?, run_ai_pipeline = ?, default_tag_id = ?, enabled = ?,
              managed_by_admin = ?, locked_fields_json = ?, created_by_admin_id = ?
          WHERE id = ?`,
         [
@@ -9055,11 +9550,14 @@ async function startServer(): Promise<void> {
           d.only_unread ? 1 : 0,
           d.sender_filter,
           d.subject_filter,
-          d.attachment_only ? 1 : 0,
+          1,
           d.save_matching_email_as_pdf ? 1 : 0,
-          d.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS,
+          d.email_pdf_senders,
+          d.email_pdf_keywords,
           d.post_action as MailPostAction,
           d.move_to_folder,
+          cleanImapTag,
+          cleanSkipImapTags,
           d.auto_poll_minutes,
           d.run_ai_pipeline ? 1 : 0,
           d.default_tag_id,

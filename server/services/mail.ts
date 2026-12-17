@@ -57,9 +57,12 @@ export const LOCKABLE_MAIL_FIELDS = [
   'subject_filter',
   'attachment_only',
   'save_matching_email_as_pdf',
+  'email_pdf_senders',
   'email_pdf_keywords',
   'post_action',
   'move_to_folder',
+  'imap_tag',
+  'skip_imap_tags',
   'auto_poll_minutes',
   'run_ai_pipeline',
   'default_tag_id',
@@ -83,10 +86,13 @@ export const MAIL_FIELD_LABELS_DE: Record<LockableMailField, string> = {
   sender_filter: 'Absender-Filter',
   subject_filter: 'Betreff-Filter',
   attachment_only: 'Nur E-Mails mit Anhängen',
-  save_matching_email_as_pdf: 'Rechnungs-E-Mails als PDF',
-  email_pdf_keywords: 'E-Mail-als-PDF-Schlagwörter',
+  save_matching_email_as_pdf: 'E-Mails ohne Anhang als PDF (Ausnahme)',
+  email_pdf_senders: 'Erlaubte Absender für E-Mails ohne Anhang',
+  email_pdf_keywords: 'Schlagwörter für E-Mails ohne Anhang',
   post_action: 'Aktion nach Import',
   move_to_folder: 'Zielordner',
+  imap_tag: 'IMAP-Tag nach Import',
+  skip_imap_tags: 'IMAP-Tags überspringen',
   auto_poll_minutes: 'Abruf-Intervall',
   run_ai_pipeline: 'KI-Analyse',
   default_tag_id: 'Standard-Tag',
@@ -109,9 +115,12 @@ export interface EmailAccountRow {
   subject_filter: string;
   attachment_only: number;
   save_matching_email_as_pdf: number;
+  email_pdf_senders?: string;
   email_pdf_keywords: string;
   post_action: MailPostAction;
   move_to_folder: string;
+  imap_tag?: string;
+  skip_imap_tags?: string;
   auto_poll_minutes: number;
   run_ai_pipeline: number;
   default_tag_id: number | null;
@@ -226,6 +235,65 @@ export function parseImapFolders(raw: string | string[] | null | undefined): str
     }
   }
   return result.length > 0 ? result : ['INBOX'];
+}
+
+const VALID_IMAP_KEYWORD_RE = /^[A-Za-z0-9._$+-]{1,64}$/;
+
+export function sanitizeImapTag(raw: string | null | undefined): string {
+  const cleaned = String(raw || '').trim().replace(/^\\+/, '');
+  if (!cleaned) return '';
+  if (!VALID_IMAP_KEYWORD_RE.test(cleaned)) {
+    throw new Error(
+      `Ungültiger IMAP-Tag „${cleaned}“. Erlaubt sind Buchstaben, Ziffern sowie . _ $ + - (ohne Leer- oder Sonderzeichen, max. 64 Zeichen).`
+    );
+  }
+  return cleaned;
+}
+
+export function parseImapSkipTags(
+  raw: string | null | undefined,
+  autoIncludeTag?: string | null
+): string[] {
+  const tokens = String(raw || '')
+    .split(/[,;\r\n]+/)
+    .map((t) => t.trim().replace(/^\\+/, ''))
+    .filter(Boolean);
+
+  if (autoIncludeTag) {
+    const cleanAuto = autoIncludeTag.trim().replace(/^\\+/, '');
+    if (cleanAuto) tokens.push(cleanAuto);
+  }
+
+  const result: string[] = [];
+  const seenLower = new Set<string>();
+  for (const token of tokens) {
+    if (!VALID_IMAP_KEYWORD_RE.test(token)) continue;
+    const lower = token.toLowerCase();
+    if (!seenLower.has(lower)) {
+      seenLower.add(lower);
+      result.push(token);
+    }
+  }
+  return result;
+}
+
+export function sanitizeImapSkipTagsList(raw: string | null | undefined): string {
+  const parts = String(raw || '')
+    .split(/[,;\r\n]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const valid: string[] = [];
+  const seenLower = new Set<string>();
+  for (const part of parts) {
+    const tag = sanitizeImapTag(part);
+    if (!tag) continue;
+    const lower = tag.toLowerCase();
+    if (!seenLower.has(lower)) {
+      seenLower.add(lower);
+      valid.push(tag);
+    }
+  }
+  return valid.join(', ');
 }
 
 export function serializeImapFolders(raw: string | string[] | null | undefined): string {
@@ -921,19 +989,60 @@ export interface EmailDocumentMatchResult {
   matchedIn: 'subject' | 'body' | null;
 }
 
+export function matchesEmailPdfSender(
+  fromAddress: string,
+  rawSenders?: string | null
+): { matched: boolean; matchedRule: string | null; hasRules: boolean } {
+  const rules = (rawSenders || '')
+    .split(/[,\n;]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+
+  if (rules.length === 0) {
+    return { matched: false, matchedRule: null, hasRules: false };
+  }
+
+  const addrLower = (fromAddress || '').trim().toLowerCase();
+  if (!addrLower) {
+    return { matched: false, matchedRule: null, hasRules: true };
+  }
+
+  for (const rule of rules) {
+    const ruleLower = rule.toLowerCase();
+    if (ruleLower.startsWith('@')) {
+      // Domain suffix match (e.g. @telekom.de)
+      if (addrLower.endsWith(ruleLower)) {
+        return { matched: true, matchedRule: rule, hasRules: true };
+      }
+    } else if (ruleLower.includes('@')) {
+      // Exact sender email address match (e.g. rechnung@amazon.de)
+      if (addrLower === ruleLower) {
+        return { matched: true, matchedRule: rule, hasRules: true };
+      }
+    } else {
+      // Domain or subdomain match (e.g. telekom.de -> user@telekom.de or user@mail.telekom.de)
+      if (addrLower.endsWith(`@${ruleLower}`) || addrLower.endsWith(`.${ruleLower}`)) {
+        return { matched: true, matchedRule: rule, hasRules: true };
+      }
+    }
+  }
+
+  return { matched: false, matchedRule: null, hasRules: true };
+}
+
 export function detectEmailDocumentMatch(
   subject: string,
   bodyText: string,
   rawKeywords?: string | null
 ): EmailDocumentMatchResult {
-  const configuredTokens = (rawKeywords || '')
+  const keywords = (rawKeywords || '')
     .split(/[,\n;]+/)
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
-  const keywords =
-    configuredTokens.length > 0
-      ? configuredTokens
-      : DEFAULT_EMAIL_PDF_KEYWORDS.split(',').map((s) => s.trim());
+
+  if (keywords.length === 0) {
+    return { matched: false, matchedKeyword: null, matchedIn: null };
+  }
 
   const subjectLower = (subject || '').toLowerCase();
   const bodyLower = (bodyText || '').toLowerCase();
@@ -1364,7 +1473,35 @@ export async function ingestMailItemAsDocuments(
     };
   }
 
-  // No supported document attachment found — inspect email body for invoice/document keywords or general archival
+  // No supported document attachment found — strictly skip unless BOTH:
+  // (1) email-without-attachment PDF exception is enabled,
+  // (2) sender email matches the user's configured allowlist (`email_pdf_senders`), AND
+  // (3) at least one configured keyword (`email_pdf_keywords`) occurs in subject or body.
+  const autoEmailPdfEnabled = account.save_matching_email_as_pdf !== 0;
+  if (!autoEmailPdfEnabled) {
+    return {
+      createdDocIds: [],
+      duplicateCount: 0,
+      skippedReason: 'Keine unterstützten Dokument-Anhänge enthalten',
+    };
+  }
+
+  const senderCheck = matchesEmailPdfSender(fromAddress, account.email_pdf_senders);
+  if (!senderCheck.hasRules) {
+    return {
+      createdDocIds: [],
+      duplicateCount: 0,
+      skippedReason: 'Keine Anhänge und keine erlaubten Absender für E-Mails ohne Anhang hinterlegt',
+    };
+  }
+  if (!senderCheck.matched) {
+    return {
+      createdDocIds: [],
+      duplicateCount: 0,
+      skippedReason: 'Keine Anhänge und Absender steht nicht auf der erlaubten Absender-Liste',
+    };
+  }
+
   const plainText = (parsed.text || '').trim();
   const htmlText = typeof parsed.html === 'string' ? stripHtmlToPlainText(parsed.html) : '';
   const bodyText =
@@ -1372,18 +1509,22 @@ export async function ingestMailItemAsDocuments(
       ? htmlText
       : plainText || htmlText;
 
-  const autoEmailPdfEnabled = account.save_matching_email_as_pdf !== 0;
-  const emailMatch = autoEmailPdfEnabled
-    ? detectEmailDocumentMatch(subject, bodyText, account.email_pdf_keywords)
-    : { matched: false, matchedKeyword: null, matchedIn: null };
-
-  if (account.attachment_only === 1 && !emailMatch.matched) {
+  const configuredKeywords = parseFilterTokens(account.email_pdf_keywords || '');
+  if (configuredKeywords.length === 0) {
     return {
       createdDocIds: [],
       duplicateCount: 0,
-      skippedReason: autoEmailPdfEnabled
-        ? 'Keine unterstützten Anhänge und kein Dokument-Schlagwort in Betreff/Text erkannt'
-        : 'Keine unterstützten Dokument-Anhänge (PDF/Bild/Text) enthalten',
+      skippedReason: 'Keine Anhänge und keine Schlagwörter für E-Mails ohne Anhang hinterlegt',
+    };
+  }
+
+  const emailMatch = detectEmailDocumentMatch(subject, bodyText, account.email_pdf_keywords);
+  if (!emailMatch.matched) {
+    return {
+      createdDocIds: [],
+      duplicateCount: 0,
+      skippedReason:
+        'Keine Anhänge und keines der festgelegten Schlagwörter in Betreff oder E-Mail-Text gefunden',
     };
   }
 
@@ -1395,11 +1536,9 @@ export async function ingestMailItemAsDocuments(
     };
   }
 
-  const triggerLabel = emailMatch.matched
-    ? `Schlagwort „${emailMatch.matchedKeyword}“ ${
-        emailMatch.matchedIn === 'subject' ? 'im Betreff' : 'im E-Mail-Text'
-      } erkannt (kein PDF-Anhang)`
-    : 'Vollständige E-Mail-Archivierung als PDF';
+  const triggerLabel = `Absender „${senderCheck.matchedRule}“ + Schlagwort „${emailMatch.matchedKeyword}“ ${
+    emailMatch.matchedIn === 'subject' ? 'im Betreff' : 'im E-Mail-Text'
+  } erkannt (kein Anhang)`;
 
   const formattedBody = [
     `Betreff: ${subject}`,
@@ -1749,9 +1888,50 @@ export async function pollEmailAccount(
             ? String(mailboxObj.uidValidity)
             : '0';
 
-        const searchCriteria = account.only_unread ? { seen: false } : { all: true };
-        const matchedUidsRaw = await client.search(searchCriteria, { uid: true });
-        const unseenUids = (Array.isArray(matchedUidsRaw) ? matchedUidsRaw : []).filter((uid) => {
+        const configuredImapTag = (() => {
+          try {
+            return sanitizeImapTag(account.imap_tag);
+          } catch {
+            return '';
+          }
+        })();
+        const effectiveSkipTags = parseImapSkipTags(account.skip_imap_tags, configuredImapTag);
+        const effectiveSkipTagSetLower = new Set(effectiveSkipTags.map((t) => t.toLowerCase()));
+
+        // Layer 4 (Server-side IMAP keyword exclusion, e.g. Paperless/Archivium tags)
+        const baseCriteria = account.only_unread ? { seen: false } : { all: true };
+        let matchedUids: number[] = [];
+        if (effectiveSkipTags.length > 0) {
+          try {
+            let intersected: Set<number> | null = null;
+            for (const skipTag of effectiveSkipTags) {
+              const tagSearchRaw = await client.search(
+                { ...baseCriteria, unKeyword: skipTag },
+                { uid: true }
+              );
+              const tagUids = Array.isArray(tagSearchRaw) ? tagSearchRaw : [];
+              if (intersected === null) {
+                intersected = new Set(tagUids);
+              } else {
+                const currentSet = new Set(tagUids);
+                for (const id of Array.from(intersected)) {
+                  if (!currentSet.has(id)) intersected.delete(id);
+                }
+              }
+              if (intersected.size === 0) break;
+            }
+            matchedUids = intersected ? Array.from(intersected).sort((a, b) => a - b) : [];
+          } catch {
+            // Fallback if IMAP server does not support UNKEYWORD search: fetch flags in Layer 2
+            const fallbackRaw = await client.search(baseCriteria, { uid: true });
+            matchedUids = Array.isArray(fallbackRaw) ? fallbackRaw : [];
+          }
+        } else {
+          const matchedUidsRaw = await client.search(baseCriteria, { uid: true });
+          matchedUids = Array.isArray(matchedUidsRaw) ? matchedUidsRaw : [];
+        }
+
+        const unseenUids = matchedUids.filter((uid) => {
           const uidKey = `${folderPath}:${uidValidity}:${uid}`;
           const legacyUidKey = `${folderPath}:${uid}`;
           return !knownUidKeys.has(uidKey) && !knownUidKeys.has(legacyUidKey);
@@ -1765,16 +1945,29 @@ export async function pollEmailAccount(
           const uidKey = `${folderPath}:${uidValidity}:${uid}`;
           const legacyUidKey = `${folderPath}:${uid}`;
 
-          // Layer 2 (Lightweight Envelope check): verify immutable RFC 5322 Message-ID / envelope
-          // fingerprint BEFORE downloading full email source & attachments.
-          // Protects against user marking unread, moving folders, or IMAP UID changes.
+          // Layer 2 (Lightweight Envelope + Flags check): verify IMAP tags & immutable RFC 5322
+          // Message-ID / envelope fingerprint BEFORE downloading full email source & attachments.
           const envMsg = await client.fetchOne(
             String(uid),
-            { uid: true, envelope: true },
+            { uid: true, envelope: true, flags: true },
             { uid: true }
           );
           if (!envMsg) {
             continue;
+          }
+
+          // Layer 4 safety check on message flags (handles case differences & servers without UNKEYWORD)
+          if (effectiveSkipTagSetLower.size > 0 && envMsg.flags) {
+            let hasSkipTag = false;
+            for (const flag of envMsg.flags) {
+              if (effectiveSkipTagSetLower.has(String(flag).toLowerCase())) {
+                hasSkipTag = true;
+                break;
+              }
+            }
+            if (hasSkipTag) {
+              continue;
+            }
           }
 
           const envFromAddr = envMsg.envelope?.from?.[0]?.address || '';
@@ -1930,6 +2123,18 @@ export async function pollEmailAccount(
           if (ingestRes.createdDocIds.length > 0) {
             importedDocuments += ingestRes.createdDocIds.length;
             createdDocumentIds.push(...ingestRes.createdDocIds);
+
+            // Layer 4: Set optional IMAP keyword/tag on imported email (before moving folders)
+            if (configuredImapTag && account.post_action !== 'delete') {
+              try {
+                await client.messageFlagsAdd(String(uid), [configuredImapTag], { uid: true });
+              } catch (tagErr) {
+                console.warn(
+                  `IMAP tag (${configuredImapTag}) failed for UID ${uid}:`,
+                  tagErr instanceof Error ? tagErr.message : tagErr
+                );
+              }
+            }
 
             // Apply optional post-processing action on IMAP server after successful import
             try {

@@ -1,21 +1,34 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
+  Check,
+  CheckCheck,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
   Eye,
   FileUp,
+  Inbox,
   Lock,
+  Mail,
+  MailOpen,
   RotateCcw,
   Search,
   SlidersHorizontal,
   Tags,
+  Trash2,
+  X,
 } from 'lucide-react';
 import { formatBytes, formatDateDe } from '../lib/api';
 import { SearchableFilterSelect, type SearchableFilterOption } from './SearchableFilterSelect';
-import type { DocumentRecord, TagItem, TaxonomyItem, TaxonomyKind } from '../types';
+import type {
+  DocumentImportSource,
+  DocumentRecord,
+  TagItem,
+  TaxonomyItem,
+  TaxonomyKind,
+} from '../types';
 
 interface DocumentsViewProps {
   documents: DocumentRecord[];
@@ -25,11 +38,28 @@ interface DocumentsViewProps {
   loading: boolean;
   canWrite: boolean;
   onSelectDocument: (id: number) => void;
+  onToggleDocumentRead?: (id: number, read: boolean) => void;
+  onMarkAllRead?: (documentIds?: number[]) => void;
+  onDeleteDocument?: (id: number) => Promise<void>;
   onOpenUpload: () => void;
   onOpenTaxonomyManager?: (tab: TaxonomyKind) => void;
 }
 
 type DateFilterMode = 'all' | 'after' | 'before' | 'range' | 'on';
+type SourceFilterMode = 'all' | DocumentImportSource;
+
+function getDocumentImportSource(doc: DocumentRecord): DocumentImportSource {
+  if (doc.import_source) return doc.import_source;
+  const notes = doc.ocr_verification_notes || '';
+  const raw = doc.ocr_raw_text || '';
+  if (notes.startsWith('E-Mail als PDF gesichert') || raw.includes('--- E-Mail-Inhalt ---')) {
+    return 'email_body';
+  }
+  if (notes.startsWith('Importiert aus E-Mail-Postfach')) {
+    return 'email_attachment';
+  }
+  return 'manual';
+}
 
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100] as const;
 const DEFAULT_PAGE_SIZE = 25;
@@ -100,11 +130,16 @@ export function DocumentsView({
   loading,
   canWrite,
   onSelectDocument,
+  onToggleDocumentRead,
+  onMarkAllRead,
+  onDeleteDocument,
   onOpenUpload,
   onOpenTaxonomyManager,
 }: DocumentsViewProps) {
   const [search, setSearch] = useState('');
   const [scopeFilter, setScopeFilter] = useState<'all' | 'own' | 'shared'>('all');
+  const [readFilter, setReadFilter] = useState<'all' | 'unread' | 'read'>('all');
+  const [sourceFilter, setSourceFilter] = useState<SourceFilterMode>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<string>('');
   const [correspondentFilter, setCorrespondentFilter] = useState<string>('');
@@ -115,6 +150,8 @@ export function DocumentsView({
   const [dateTo, setDateTo] = useState<string>('');
   const [pageSize, setPageSize] = useState<number>(() => loadSavedPageSize());
   const [currentPage, setCurrentPage] = useState<number>(1);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   const hasNonOwnDocs = useMemo(
@@ -272,6 +309,8 @@ export function DocumentsView({
   const hasActiveFilters =
     Boolean(search.trim()) ||
     scopeFilter !== 'all' ||
+    readFilter !== 'all' ||
+    sourceFilter !== 'all' ||
     statusFilter !== 'all' ||
     Boolean(typeFilter) ||
     Boolean(correspondentFilter) ||
@@ -282,6 +321,8 @@ export function DocumentsView({
   function resetAllFilters() {
     setSearch('');
     setScopeFilter('all');
+    setReadFilter('all');
+    setSourceFilter('all');
     setStatusFilter('all');
     setTypeFilter('');
     setCorrespondentFilter('');
@@ -292,11 +333,25 @@ export function DocumentsView({
     setDateTo('');
   }
 
+  async function handleQuickDelete(id: number) {
+    if (!onDeleteDocument) return;
+    setDeletingId(id);
+    try {
+      await onDeleteDocument(id);
+      setConfirmDeleteId(null);
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return documents.filter((doc) => {
       if (scopeFilter === 'own' && doc.access && !doc.access.isOwner) return false;
       if (scopeFilter === 'shared' && doc.access && doc.access.isOwner) return false;
+      if (readFilter === 'unread' && doc.is_read) return false;
+      if (readFilter === 'read' && !doc.is_read) return false;
+      if (sourceFilter !== 'all' && getDocumentImportSource(doc) !== sourceFilter) return false;
       if (statusFilter === 'extracted') {
         if (doc.ocr_status !== 'extracted' && doc.ocr_status !== 'ai_verified') return false;
       } else if (statusFilter !== 'all' && doc.ocr_status !== statusFilter) {
@@ -336,6 +391,8 @@ export function DocumentsView({
     documents,
     search,
     scopeFilter,
+    readFilter,
+    sourceFilter,
     statusFilter,
     typeFilter,
     correspondentFilter,
@@ -355,6 +412,8 @@ export function DocumentsView({
   }, [
     search,
     scopeFilter,
+    readFilter,
+    sourceFilter,
     statusFilter,
     typeFilter,
     correspondentFilter,
@@ -411,14 +470,30 @@ export function DocumentsView({
 
   const stats = useMemo(() => {
     const total = documents.length;
+    const unread = documents.filter((d) => !d.is_read).length;
+    const read = total - unread;
     const ocrReady = documents.filter(
       (d) => d.ocr_status === 'extracted' || d.ocr_status === 'ai_verified'
     ).length;
     const categorized = documents.filter((d) => d.ai_categorized === 1 || d.document_type_id).length;
     const embedded = documents.filter((d) => d.has_embedding).length;
     const locked = documents.filter((d) => d.ocr_status === 'password_required').length;
-    return { total, ocrReady, categorized, embedded, locked };
+    let emailBody = 0;
+    let emailAttachment = 0;
+    let manual = 0;
+    for (const d of documents) {
+      const src = getDocumentImportSource(d);
+      if (src === 'email_body') emailBody += 1;
+      else if (src === 'email_attachment') emailAttachment += 1;
+      else manual += 1;
+    }
+    return { total, unread, read, ocrReady, categorized, embedded, locked, emailBody, emailAttachment, manual };
   }, [documents]);
+
+  const filteredUnreadIds = useMemo(
+    () => filtered.filter((d) => !d.is_read).map((d) => d.id),
+    [filtered]
+  );
 
   return (
     <div className="space-y-6">
@@ -491,6 +566,35 @@ export function DocumentsView({
               </div>
             )}
 
+            <div
+              className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800/80 rounded-lg"
+              role="group"
+              aria-label="Nach Lesestatus filtern"
+            >
+              {(
+                [
+                  ['all', 'Alle'],
+                  ['unread', stats.unread > 0 ? `Ungelesen (${stats.unread})` : 'Ungelesen'],
+                  ['read', 'Gelesen'],
+                ] as const
+              ).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => setReadFilter(val)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    readFilter === val
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : val === 'unread' && stats.unread > 0
+                        ? 'text-teal-700 dark:text-teal-400 hover:text-teal-900 dark:hover:text-teal-300'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
             <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800/80 rounded-lg">
               {(
                 [
@@ -518,6 +622,24 @@ export function DocumentsView({
                 </button>
               ))}
             </div>
+
+            {onMarkAllRead && filteredUnreadIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  onMarkAllRead(hasActiveFilters ? filteredUnreadIds : undefined)
+                }
+                className="min-h-[36px] px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                title={
+                  hasActiveFilters
+                    ? `${filteredUnreadIds.length} gefilterte ungelesene Dokumente als gelesen markieren`
+                    : 'Alle ungelesenen Dokumente als gelesen markieren'
+                }
+              >
+                <CheckCheck className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                Alle gelesen
+              </button>
+            )}
 
             {canWrite && onOpenTaxonomyManager && (
               <button
@@ -574,6 +696,45 @@ export function DocumentsView({
               onChange={setOwnerFilter}
             />
           )}
+
+          {/* Import Source Filter (e.g. Emails without attachments saved as PDF) */}
+          <div
+            className={`inline-flex items-center min-h-[38px] rounded-lg border text-xs transition-colors ${
+              sourceFilter !== 'all'
+                ? 'border-teal-600/60 dark:border-teal-500/60 bg-teal-50/70 dark:bg-teal-950/40 text-teal-900 dark:text-teal-200'
+                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+            }`}
+          >
+            <Inbox className="w-3.5 h-3.5 ml-2.5 text-slate-400 shrink-0 pointer-events-none" />
+            <select
+              aria-label="Nach Importquelle filtern"
+              value={sourceFilter}
+              onChange={(e) => setSourceFilter(e.target.value as SourceFilterMode)}
+              className="pl-1.5 pr-2.5 py-1.5 bg-transparent text-xs font-medium text-inherit focus:outline-none cursor-pointer"
+            >
+              <option value="all" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                Alle Quellen
+              </option>
+              <option
+                value="email_body"
+                className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              >
+                E-Mail ohne Anhang (als PDF) ({stats.emailBody})
+              </option>
+              <option
+                value="email_attachment"
+                className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              >
+                E-Mail-Anhang ({stats.emailAttachment})
+              </option>
+              <option
+                value="manual"
+                className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              >
+                Upload / Ordner / Scan ({stats.manual})
+              </option>
+            </select>
+          </div>
 
           {/* Date Filter Group */}
           <div className="flex flex-wrap items-center gap-1.5">
@@ -732,22 +893,40 @@ export function DocumentsView({
           ) : (
             paginated.map((doc) => {
               const ocr = OCR_LABEL[doc.ocr_status] || OCR_LABEL.pending;
+              const isUnread = !doc.is_read;
               return (
                 <button
                   key={doc.id}
                   type="button"
                   onClick={() => onSelectDocument(doc.id)}
-                  className="w-full text-left p-4 min-h-[72px] flex items-center justify-between gap-3 active:bg-slate-50 dark:active:bg-slate-800/60 transition-colors cursor-pointer"
+                  className={`w-full text-left p-4 min-h-[72px] flex items-center justify-between gap-3 active:bg-slate-50 dark:active:bg-slate-800/60 transition-colors cursor-pointer ${
+                    isUnread ? 'bg-teal-50/40 dark:bg-teal-950/20' : ''
+                  }`}
                 >
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                      <span>{doc.archive_serial_number}</span>
+                      {isUnread && (
+                        <span
+                          className="w-2 h-2 rounded-full bg-teal-600 dark:bg-teal-400 shrink-0"
+                          title="Ungelesen"
+                          aria-label="Ungelesen"
+                        />
+                      )}
+                      <span className={isUnread ? 'font-semibold text-slate-800 dark:text-slate-200' : ''}>
+                        {doc.archive_serial_number}
+                      </span>
                       <span aria-hidden="true">·</span>
                       <span>{formatDateDe(doc.document_date || doc.created_at)}</span>
                       <span aria-hidden="true">·</span>
                       <span>{formatBytes(doc.file_size)}</span>
                     </div>
-                    <p className="text-sm font-medium text-slate-900 dark:text-slate-100 leading-snug line-clamp-2">
+                    <p
+                      className={`text-sm leading-snug line-clamp-2 ${
+                        isUnread
+                          ? 'font-semibold text-slate-950 dark:text-white'
+                          : 'font-normal text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
                       {doc.title}
                     </p>
                     <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
@@ -756,6 +935,14 @@ export function DocumentsView({
                       <span className="truncate max-w-[180px]">
                         {doc.correspondent_name || 'Unbekannter Absender'}
                       </span>
+                      {getDocumentImportSource(doc) === 'email_body' && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-amber-700 dark:text-amber-400 font-medium">
+                            E-Mail ohne Anhang
+                          </span>
+                        </>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span className={`font-medium ${ocr.cls}`}>{ocr.text}</span>
                     </div>
@@ -820,23 +1007,59 @@ export function DocumentsView({
               ) : (
                 paginated.map((doc) => {
                   const ocr = OCR_LABEL[doc.ocr_status] || OCR_LABEL.pending;
+                  const isUnread = !doc.is_read;
                   return (
                     <tr
                       key={doc.id}
                       onClick={() => onSelectDocument(doc.id)}
-                      className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+                      className={`hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer ${
+                        isUnread ? 'bg-teal-50/40 dark:bg-teal-950/20' : ''
+                      }`}
                     >
-                      <td className="py-3 px-4 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap align-top">
-                        {doc.archive_serial_number}
+                      <td className="py-3 px-4 font-mono text-xs tabular-nums whitespace-nowrap align-top">
+                        <div className="inline-flex items-center gap-2">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              isUnread
+                                ? 'bg-teal-600 dark:bg-teal-400'
+                                : 'bg-transparent'
+                            }`}
+                            title={isUnread ? 'Ungelesen' : 'Gelesen'}
+                            aria-hidden={!isUnread}
+                          />
+                          <span
+                            className={
+                              isUnread
+                                ? 'font-semibold text-slate-900 dark:text-slate-100'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }
+                          >
+                            {doc.archive_serial_number}
+                          </span>
+                        </div>
                       </td>
                       <td className="py-3 px-4 align-top max-w-xl">
-                        <p className="font-medium text-slate-900 dark:text-slate-100 leading-snug">
+                        <p
+                          className={`leading-snug ${
+                            isUnread
+                              ? 'font-semibold text-slate-950 dark:text-white'
+                              : 'font-normal text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
                           {doc.title}
                         </p>
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 mt-1">
                           <span>{doc.document_type_name || 'Ohne Typ'}</span>
                           <span aria-hidden="true">·</span>
                           <span>{doc.correspondent_name || 'Unbekannter Absender'}</span>
+                          {getDocumentImportSource(doc) === 'email_body' && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-amber-700 dark:text-amber-400 font-medium">
+                                E-Mail ohne Anhang
+                              </span>
+                            </>
+                          )}
                           {doc.tags.length > 0 && (
                             <>
                               <span aria-hidden="true">·</span>
@@ -880,18 +1103,79 @@ export function DocumentsView({
                         {formatBytes(doc.file_size)}
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap align-top">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onSelectDocument(doc.id);
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/50 rounded-md transition-colors cursor-pointer"
-                          title="Dokumentenvorschau öffnen"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                          Vorschau
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-1">
+                          {onToggleDocumentRead && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onToggleDocumentRead(doc.id, isUnread);
+                              }}
+                              className="inline-flex items-center justify-center p-1.5 text-slate-500 dark:text-slate-400 hover:text-teal-700 dark:hover:text-teal-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+                              title={isUnread ? 'Als gelesen markieren' : 'Als ungelesen markieren'}
+                              aria-label={isUnread ? 'Als gelesen markieren' : 'Als ungelesen markieren'}
+                            >
+                              {isUnread ? (
+                                <MailOpen className="w-3.5 h-3.5" />
+                              ) : (
+                                <Mail className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectDocument(doc.id);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/50 rounded-md transition-colors cursor-pointer"
+                            title="Dokumentenvorschau öffnen"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            Vorschau
+                          </button>
+                          {onDeleteDocument && doc.access?.canDelete && (
+                            confirmDeleteId === doc.id ? (
+                              <div
+                                className="inline-flex items-center gap-1"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  disabled={deletingId === doc.id}
+                                  onClick={() => void handleQuickDelete(doc.id)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md transition-colors cursor-pointer disabled:opacity-50"
+                                  title="Wirklich in den Papierkorb verschieben"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  {deletingId === doc.id ? '…' : 'Löschen'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={deletingId === doc.id}
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="inline-flex items-center justify-center p-1 text-slate-500 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                                  aria-label="Löschen abbrechen"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteId(doc.id);
+                                }}
+                                className="inline-flex items-center justify-center p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-md transition-colors cursor-pointer"
+                                title="In den Papierkorb verschieben"
+                                aria-label="Dokument löschen"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );

@@ -86,6 +86,8 @@ export interface DocumentAccess {
   isOwner: boolean;
 }
 
+export type DocumentImportSource = 'email_body' | 'email_attachment' | 'manual';
+
 export interface DocumentRecord {
   id: number;
   archive_serial_number: string;
@@ -103,6 +105,9 @@ export interface DocumentRecord {
   owner_email: string | null;
   correspondent_id: number | null;
   correspondent_name: string | null;
+  is_read?: boolean;
+  read_at?: string | null;
+  import_source?: DocumentImportSource;
   document_type_id: number | null;
   document_type_name: string | null;
   document_date: string | null;
@@ -140,6 +145,37 @@ export interface TrashPurgeResult {
   deletedCount: number;
   freedBytes: number;
   remainingCount: number;
+}
+
+export type DuplicateMatchType = 'exact' | 'content';
+
+export interface DuplicateGroup {
+  key: string;
+  matchType: DuplicateMatchType;
+  checksum: string | null;
+  ownerId: number | null;
+  ownerName: string | null;
+  fileSize: number;
+  duplicateCount: number;
+  reclaimableBytes: number;
+  documents: DocumentRecord[];
+}
+
+export interface DuplicateSummary {
+  totalGroups: number;
+  exactGroupCount: number;
+  contentGroupCount: number;
+  exactDuplicateDocs: number;
+  contentDuplicateDocs: number;
+  deletableExactDuplicateDocs: number;
+  reclaimableExactBytes: number;
+}
+
+export interface DuplicatesResponse {
+  groups: DuplicateGroup[];
+  summary: DuplicateSummary;
+  canCrossUser: boolean;
+  retentionDays: number;
 }
 
 export interface CalendarEventRecord {
@@ -211,9 +247,12 @@ export type LockableMailField =
   | 'subject_filter'
   | 'attachment_only'
   | 'save_matching_email_as_pdf'
+  | 'email_pdf_senders'
   | 'email_pdf_keywords'
   | 'post_action'
   | 'move_to_folder'
+  | 'imap_tag'
+  | 'skip_imap_tags'
   | 'auto_poll_minutes'
   | 'run_ai_pipeline'
   | 'default_tag_id'
@@ -237,9 +276,12 @@ export interface EmailAccountRecord {
   subject_filter: string;
   attachment_only: boolean;
   save_matching_email_as_pdf: boolean;
+  email_pdf_senders?: string;
   email_pdf_keywords: string;
   post_action: MailPostAction;
   move_to_folder: string;
+  imap_tag?: string;
+  skip_imap_tags?: string;
   auto_poll_minutes: number;
   run_ai_pipeline: boolean;
   default_tag_id: number | null;

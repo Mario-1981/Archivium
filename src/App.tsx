@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Calendar,
+  Copy,
   FileText,
   FileUp,
   LayoutDashboard,
@@ -23,6 +24,7 @@ import { apiRequest, setAuthToken } from './lib/api';
 import { AuthScreen } from './components/AuthScreen';
 import { DashboardView } from './components/DashboardView';
 import { DocumentsView } from './components/DocumentsView';
+import { DuplicatesView } from './components/DuplicatesView';
 import { SemanticSearchView } from './components/SemanticSearchView';
 import { CalendarView } from './components/CalendarView';
 import { MailAccountsView } from './components/MailAccountsView';
@@ -55,6 +57,7 @@ import {
 type NavKey =
   | 'dashboard'
   | 'documents'
+  | 'duplicates'
   | 'search'
   | 'calendar'
   | 'mail'
@@ -98,6 +101,7 @@ const NAV_ITEMS: Array<{
   { key: 'calendar', label: 'Kalender', icon: Calendar },
   { key: 'mail', label: 'E-Mail-Abruf', icon: Mail },
   { key: 'jobs', label: 'Aufgaben', icon: Activity },
+  { key: 'duplicates', label: 'Duplikate', icon: Copy },
   { key: 'trash', label: 'Papierkorb', icon: Trash2 },
   { key: 'users', label: 'Benutzer & Gruppen', icon: Users },
   { key: 'security', label: 'System & Verwaltung', icon: Shield },
@@ -158,6 +162,7 @@ export default function App() {
   const [groups, setGroups] = useState<UserGroup[]>([]);
   const [systemSettings, setSystemSettings] = useState<SystemSettingsPayload | null>(null);
   const [dataLoading, setDataLoading] = useState(false);
+  const [duplicatesRefreshSignal, setDuplicatesRefreshSignal] = useState(0);
 
   // Modals
   const [uploadOpen, setUploadOpen] = useState(false);
@@ -349,6 +354,7 @@ export default function App() {
       setAvailablePermissions(userRes.availablePermissions);
       setGroups(groupRes.groups);
       setSystemSettings(sysRes);
+      setDuplicatesRefreshSignal((n) => n + 1);
     } catch (err) {
       console.error('Failed to refresh workspace:', err);
     } finally {
@@ -477,6 +483,68 @@ export default function App() {
     void loadAuthStatus();
   }
 
+  const handleSetDocumentRead = useCallback(
+    async (id: number, read: boolean) => {
+      const nowIso = read ? new Date().toISOString() : null;
+      setDocuments((prev) =>
+        prev.map((doc) => (doc.id === id ? { ...doc, is_read: read, read_at: nowIso } : doc))
+      );
+      try {
+        await apiRequest(`/api/v1/documents/${id}/read`, {
+          method: 'POST',
+          body: JSON.stringify({ read }),
+        });
+      } catch {
+        void loadWorkspaceData();
+      }
+    },
+    [loadWorkspaceData]
+  );
+
+  const handleOpenDocument = useCallback(
+    (id: number) => {
+      setSelectedDocumentId(id);
+      const existing = documents.find((d) => d.id === id);
+      if (!existing || !existing.is_read) {
+        void handleSetDocumentRead(id, true);
+      }
+    },
+    [documents, handleSetDocumentRead]
+  );
+
+  const handleMarkAllRead = useCallback(
+    async (documentIds?: number[]) => {
+      const nowIso = new Date().toISOString();
+      const targetSet = documentIds && documentIds.length > 0 ? new Set(documentIds) : null;
+      setDocuments((prev) =>
+        prev.map((doc) =>
+          !targetSet || targetSet.has(doc.id) ? { ...doc, is_read: true, read_at: nowIso } : doc
+        )
+      );
+      try {
+        await apiRequest('/api/v1/documents/mark-all-read', {
+          method: 'POST',
+          body: JSON.stringify(documentIds && documentIds.length > 0 ? { documentIds } : {}),
+        });
+      } catch {
+        void loadWorkspaceData();
+      }
+    },
+    [loadWorkspaceData]
+  );
+
+  const handleDeleteDocument = useCallback(
+    async (id: number) => {
+      await apiRequest(`/api/v1/documents/${id}`, { method: 'DELETE' });
+      setDocuments((prev) => prev.filter((doc) => doc.id !== id));
+      if (selectedDocumentId === id) {
+        setSelectedDocumentId(null);
+      }
+      void loadWorkspaceData();
+    },
+    [loadWorkspaceData, selectedDocumentId]
+  );
+
   // Refresh live permissions & visible calendar entries whenever switching to the calendar view
   useEffect(() => {
     if (!user || activeNav !== 'calendar') return;
@@ -522,6 +590,7 @@ export default function App() {
         case 'dashboard':
           return canReadDocs || canReadCalendar;
         case 'documents':
+        case 'duplicates':
         case 'search':
           return canReadDocs;
         case 'calendar':
@@ -620,6 +689,21 @@ export default function App() {
 
   const aiEnabled = systemSettings?.ai.enabled ?? false;
 
+  const exactDuplicateCount = (() => {
+    const counts = new Map<string, number>();
+    for (const d of documents) {
+      const checksum = (d.checksum || '').trim();
+      if (!checksum) continue;
+      const key = `${d.owner_id ?? 'unassigned'}:${checksum}`;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    let surplus = 0;
+    for (const c of counts.values()) {
+      if (c > 1) surplus += c - 1;
+    }
+    return surplus;
+  })();
+
   const activeJobCount = jobs.filter((j) => j.status === 'queued' || j.status === 'running').length;
   const activeNavLabel =
     activeNav === 'account'
@@ -660,12 +744,17 @@ export default function App() {
           {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeNav === item.key;
+            const unreadDocCount = documents.reduce((acc, d) => acc + (d.is_read ? 0 : 1), 0);
             const countText =
-              item.key === 'jobs' && activeJobCount > 0
-                ? String(activeJobCount)
-                : item.key === 'trash' && trashDocuments.length > 0
-                  ? String(trashDocuments.length)
-                  : null;
+              item.key === 'documents' && unreadDocCount > 0
+                ? String(unreadDocCount)
+                : item.key === 'duplicates' && exactDuplicateCount > 0
+                  ? String(exactDuplicateCount)
+                  : item.key === 'jobs' && activeJobCount > 0
+                    ? String(activeJobCount)
+                    : item.key === 'trash' && trashDocuments.length > 0
+                      ? String(trashDocuments.length)
+                      : null;
             return (
               <button
                 key={item.key}
@@ -685,7 +774,14 @@ export default function App() {
                   <span className="truncate">{item.label}</span>
                 </span>
                 {countText && (
-                  <span className="font-mono text-xs tabular-nums text-amber-700 dark:text-amber-400">
+                  <span
+                    className={`font-mono text-xs tabular-nums ${
+                      item.key === 'documents'
+                        ? 'text-teal-700 dark:text-teal-400 font-semibold'
+                        : 'text-amber-700 dark:text-amber-400'
+                    }`}
+                    title={item.key === 'documents' ? `${unreadDocCount} ungelesene Dokumente` : undefined}
+                  >
                     {countText}
                   </span>
                 )}
@@ -843,7 +939,7 @@ export default function App() {
               canReadCalendar={canReadCalendar}
               canReadTrash={canReadDocs || canDeleteDocs}
               canReadJobs={canReadJobs}
-              onSelectDocument={(id) => setSelectedDocumentId(id)}
+              onSelectDocument={handleOpenDocument}
               onOpenUpload={() => setUploadOpen(true)}
               onNavigate={(tab) => setActiveNav(tab)}
             />
@@ -857,7 +953,10 @@ export default function App() {
               tags={tags}
               loading={dataLoading && documents.length === 0}
               canWrite={canWriteDocs}
-              onSelectDocument={(id) => setSelectedDocumentId(id)}
+              onSelectDocument={handleOpenDocument}
+              onToggleDocumentRead={(id, read) => void handleSetDocumentRead(id, read)}
+              onMarkAllRead={(ids) => void handleMarkAllRead(ids)}
+              onDeleteDocument={handleDeleteDocument}
               onOpenUpload={() => setUploadOpen(true)}
               onOpenTaxonomyManager={(tab) => setTaxonomyModalTab(tab)}
             />
@@ -866,7 +965,7 @@ export default function App() {
           {activeNav === 'search' && canReadDocs && (
             <SemanticSearchView
               aiEnabled={aiEnabled}
-              onSelectDocument={(id) => setSelectedDocumentId(id)}
+              onSelectDocument={handleOpenDocument}
             />
           )}
 
@@ -877,7 +976,7 @@ export default function App() {
               calendarCategories={calendarCategories}
               canWrite={canWriteCalendar}
               onRefresh={() => void loadWorkspaceData()}
-              onSelectDocument={(id) => setSelectedDocumentId(id)}
+              onSelectDocument={handleOpenDocument}
               onOpenCategoryManager={() => setTaxonomyModalTab('calendar_categories')}
             />
           )}
@@ -890,7 +989,7 @@ export default function App() {
               canSelfConfigure={canSelfConfigureMail}
               isMailAdmin={canManageSettings}
               aiEnabled={aiEnabled}
-              onSelectDocument={(id) => setSelectedDocumentId(id)}
+              onSelectDocument={handleOpenDocument}
               onWorkspaceRefresh={() => void loadWorkspaceData()}
             />
           )}
@@ -899,7 +998,17 @@ export default function App() {
             <JobsView
               jobs={jobs}
               onRefresh={() => void loadWorkspaceData()}
-              onSelectDocument={(id) => setSelectedDocumentId(id)}
+              onSelectDocument={handleOpenDocument}
+            />
+          )}
+
+          {activeNav === 'duplicates' && canReadDocs && (
+            <DuplicatesView
+              canDelete={canDeleteDocs}
+              canManageAllDocs={canManageAllDocs}
+              refreshSignal={duplicatesRefreshSignal}
+              onSelectDocument={handleOpenDocument}
+              onWorkspaceRefresh={() => void loadWorkspaceData()}
             />
           )}
 
@@ -977,7 +1086,13 @@ export default function App() {
                           : item.key === 'jobs'
                             ? 'Aufgaben'
                             : item.label;
-              const count = item.key === 'jobs' ? activeJobCount : 0;
+              const unreadCount = documents.reduce((acc, d) => acc + (d.is_read ? 0 : 1), 0);
+              const count =
+                item.key === 'documents'
+                  ? unreadCount
+                  : item.key === 'jobs'
+                    ? activeJobCount
+                    : 0;
               return (
                 <button
                   key={item.key}
@@ -995,8 +1110,12 @@ export default function App() {
                   <span className="relative flex items-center justify-center">
                     <Icon className="w-5 h-5" />
                     {count > 0 && (
-                      <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-600 text-white font-mono text-[10px] leading-4 tabular-nums text-center">
-                        {count > 9 ? '9+' : count}
+                      <span
+                        className={`absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full text-white font-mono text-[10px] leading-4 tabular-nums text-center ${
+                          item.key === 'documents' ? 'bg-teal-700' : 'bg-amber-600'
+                        }`}
+                      >
+                        {count > 99 ? '99+' : count}
                       </span>
                     )}
                   </span>
@@ -1012,6 +1131,8 @@ export default function App() {
               className={`flex-1 min-h-[44px] flex flex-col items-center justify-center gap-0.5 px-1 transition-colors cursor-pointer ${
                 mobileNavOpen ||
                 activeNav === 'account' ||
+                activeNav === 'duplicates' ||
+                activeNav === 'trash' ||
                 activeNav === 'users' ||
                 activeNav === 'security' ||
                 activeNav === 'mail'
@@ -1067,6 +1188,7 @@ export default function App() {
       {selectedDocumentId !== null && (
         <DocumentDetailModal
           documentId={selectedDocumentId}
+          isRead={documents.find((d) => d.id === selectedDocumentId)?.is_read}
           users={users}
           groups={groups}
           correspondents={correspondents}
@@ -1078,6 +1200,7 @@ export default function App() {
           aiEnabled={aiEnabled}
           onClose={() => setSelectedDocumentId(null)}
           onUpdated={() => void loadWorkspaceData()}
+          onToggleRead={handleSetDocumentRead}
           onOpenTaxonomyManager={(tab) => setTaxonomyModalTab(tab)}
         />
       )}

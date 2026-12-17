@@ -216,9 +216,12 @@ interface AccountFormState {
   subject_filter: string;
   attachment_only: boolean;
   save_matching_email_as_pdf: boolean;
+  email_pdf_senders: string;
   email_pdf_keywords: string;
   post_action: MailPostAction;
   move_to_folder: string;
+  imap_tag: string;
+  skip_imap_tags: string;
   auto_poll_minutes: number;
   run_ai_pipeline: boolean;
   default_tag_id: number | null;
@@ -241,6 +244,8 @@ interface ParsedBulkAccount {
   folder?: string;
   post_action?: MailPostAction;
   move_to_folder?: string;
+  imap_tag?: string;
+  skip_imap_tags?: string;
   auto_poll_minutes?: number;
   only_unread?: boolean;
   run_ai_pipeline?: boolean;
@@ -373,6 +378,12 @@ function parseBulkMailboxInput(rawText: string): {
         if (r.move_to_folder) {
           item.move_to_folder = String(r.move_to_folder).trim();
         }
+        if (r.imap_tag) {
+          item.imap_tag = String(r.imap_tag).trim();
+        }
+        if (r.skip_imap_tags) {
+          item.skip_imap_tags = String(r.skip_imap_tags).trim();
+        }
         if (r.auto_poll_minutes !== undefined && String(r.auto_poll_minutes).trim()) {
           const m = Number(r.auto_poll_minutes);
           if (Number.isInteger(m) && m >= 0) item.auto_poll_minutes = m;
@@ -452,6 +463,8 @@ function parseBulkMailboxInput(rawText: string): {
       item.post_action = post;
     }
     if (map.move_to_folder) item.move_to_folder = map.move_to_folder.trim();
+    if (map.imap_tag) item.imap_tag = map.imap_tag.trim();
+    if (map.skip_imap_tags) item.skip_imap_tags = map.skip_imap_tags.trim();
     if (map.auto_poll_minutes) {
       const m = Number(map.auto_poll_minutes);
       if (Number.isInteger(m) && m >= 0) item.auto_poll_minutes = m;
@@ -580,10 +593,13 @@ export function MailAccountsView({
       sender_filter: '',
       subject_filter: '',
       attachment_only: true,
-      save_matching_email_as_pdf: true,
-      email_pdf_keywords: DEFAULT_EMAIL_PDF_KEYWORDS,
+      save_matching_email_as_pdf: false,
+      email_pdf_senders: '',
+      email_pdf_keywords: '',
       post_action: 'mark_read',
       move_to_folder: 'Archivium',
+      imap_tag: '',
+      skip_imap_tags: '',
       auto_poll_minutes: 15,
       run_ai_pipeline: aiOn,
       default_tag_id: null,
@@ -664,11 +680,14 @@ export function MailAccountsView({
       only_unread: account.only_unread,
       sender_filter: account.sender_filter,
       subject_filter: account.subject_filter,
-      attachment_only: account.attachment_only,
-      save_matching_email_as_pdf: account.save_matching_email_as_pdf ?? true,
-      email_pdf_keywords: account.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS,
+      attachment_only: true,
+      save_matching_email_as_pdf: account.save_matching_email_as_pdf ?? false,
+      email_pdf_senders: account.email_pdf_senders || '',
+      email_pdf_keywords: account.email_pdf_keywords || '',
       post_action: account.post_action,
       move_to_folder: account.move_to_folder,
+      imap_tag: account.imap_tag || '',
+      skip_imap_tags: account.skip_imap_tags || '',
       auto_poll_minutes: account.auto_poll_minutes,
       run_ai_pipeline: account.run_ai_pipeline,
       default_tag_id: account.default_tag_id,
@@ -724,11 +743,15 @@ export function MailAccountsView({
     if (form.folder.trim()) nextLocked.push('folder');
     if (form.sender_filter.trim()) nextLocked.push('sender_filter');
     if (form.subject_filter.trim()) nextLocked.push('subject_filter');
+    if (form.email_pdf_senders.trim()) nextLocked.push('email_pdf_senders');
+    if (form.email_pdf_keywords.trim()) nextLocked.push('email_pdf_keywords');
     if (form.post_action === 'move_folder' && form.move_to_folder.trim()) {
       nextLocked.push('post_action', 'move_to_folder');
     } else {
       nextLocked.push('post_action');
     }
+    if (form.imap_tag.trim()) nextLocked.push('imap_tag');
+    if (form.skip_imap_tags.trim()) nextLocked.push('skip_imap_tags');
     nextLocked.push('auto_poll_minutes');
     if (form.default_tag_id) nextLocked.push('default_tag_id');
     setForm((prev) => ({
@@ -922,11 +945,14 @@ export function MailAccountsView({
         only_unread: form.only_unread,
         sender_filter: form.sender_filter,
         subject_filter: form.subject_filter,
-        attachment_only: form.attachment_only,
+        attachment_only: true,
         save_matching_email_as_pdf: form.save_matching_email_as_pdf,
+        email_pdf_senders: form.email_pdf_senders,
         email_pdf_keywords: form.email_pdf_keywords,
         post_action: form.post_action,
         move_to_folder: form.move_to_folder,
+        imap_tag: form.imap_tag,
+        skip_imap_tags: form.skip_imap_tags,
         auto_poll_minutes: Number(form.auto_poll_minutes),
         run_ai_pipeline: form.run_ai_pipeline,
         default_tag_id: form.default_tag_id,
@@ -982,11 +1008,14 @@ export function MailAccountsView({
         only_unread: account.only_unread,
         sender_filter: account.sender_filter,
         subject_filter: account.subject_filter,
-        attachment_only: account.attachment_only,
+        attachment_only: true,
         save_matching_email_as_pdf: account.save_matching_email_as_pdf,
-        email_pdf_keywords: account.email_pdf_keywords,
+        email_pdf_senders: account.email_pdf_senders || '',
+        email_pdf_keywords: account.email_pdf_keywords || '',
         post_action: account.post_action,
         move_to_folder: account.move_to_folder,
+        imap_tag: account.imap_tag || '',
+        skip_imap_tags: account.skip_imap_tags || '',
         auto_poll_minutes: account.auto_poll_minutes,
         run_ai_pipeline: account.run_ai_pipeline,
         default_tag_id: account.default_tag_id,
@@ -1563,11 +1592,11 @@ export function MailAccountsView({
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                     <span>
                       Modus: {acc.only_unread ? 'Nur ungelesen' : 'Alle E-Mails'} ·{' '}
-                      {acc.attachment_only
-                        ? acc.save_matching_email_as_pdf
-                          ? 'Anhänge + Rechnungs-Mails als PDF'
-                          : 'Nur Anhänge'
-                        : 'Anhänge + alle E-Mails als PDF'}
+                      {acc.save_matching_email_as_pdf &&
+                      (acc.email_pdf_senders || '').trim() &&
+                      (acc.email_pdf_keywords || '').trim()
+                        ? 'Nur Anhänge (+ Ausnahme-Mails als PDF)'
+                        : 'Nur Anhänge'}
                     </span>
                     <span>
                       Danach: {POST_ACTION_LABELS[acc.post_action]}
@@ -1614,8 +1643,25 @@ export function MailAccountsView({
                   {/* Filters Summary */}
                   {(acc.sender_filter ||
                     acc.subject_filter ||
-                    (acc.attachment_only && acc.save_matching_email_as_pdf)) && (
+                    acc.imap_tag ||
+                    acc.skip_imap_tags ||
+                    (acc.save_matching_email_as_pdf &&
+                      Boolean((acc.email_pdf_senders || '').trim() || (acc.email_pdf_keywords || '').trim()))) && (
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-0.5">
+                      {acc.imap_tag && (
+                        <p className="truncate">
+                          IMAP-Tag nach Import:{' '}
+                          <span className="font-mono text-teal-700 dark:text-teal-400">
+                            {acc.imap_tag}
+                          </span>
+                        </p>
+                      )}
+                      {acc.skip_imap_tags && (
+                        <p className="truncate">
+                          IMAP-Tags überspringen:{' '}
+                          <span className="font-mono">{acc.skip_imap_tags}</span>
+                        </p>
+                      )}
                       {acc.sender_filter && (
                         <p className="truncate">
                           Absender-Filter: <span className="font-mono">{acc.sender_filter}</span>
@@ -1626,12 +1672,16 @@ export function MailAccountsView({
                           Betreff-Filter: <span className="font-mono">{acc.subject_filter}</span>
                         </p>
                       )}
-                      {acc.attachment_only && acc.save_matching_email_as_pdf && (
+                      {acc.save_matching_email_as_pdf && (acc.email_pdf_senders || '').trim() && (
                         <p className="truncate">
-                          E-Mail-als-PDF-Schlagwörter:{' '}
-                          <span className="font-mono">
-                            {acc.email_pdf_keywords || DEFAULT_EMAIL_PDF_KEYWORDS}
-                          </span>
+                          Ohne Anhang – Erlaubte Absender:{' '}
+                          <span className="font-mono">{acc.email_pdf_senders}</span>
+                        </p>
+                      )}
+                      {acc.save_matching_email_as_pdf && (acc.email_pdf_keywords || '').trim() && (
+                        <p className="truncate">
+                          Ohne Anhang – Schlagwörter:{' '}
+                          <span className="font-mono">{acc.email_pdf_keywords}</span>
                         </p>
                       )}
                     </div>
@@ -2604,6 +2654,55 @@ export function MailAccountsView({
                 )}
               </div>
 
+              {/* IMAP Tagging & Deduplication (Layer 4, Paperless-compatible) */}
+              <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-3">
+                <div>
+                  <p className="font-medium text-slate-800 dark:text-slate-200">
+                    IMAP-Tags (Duplikatschutz direkt am Mailserver)
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    Zusätzlich zur Datenbank-Prüfung können importierte E-Mails direkt auf dem
+                    IMAP-Server getaggt und bereits getaggte E-Mails (z. B. aus Paperless) beim
+                    Abruf automatisch übersprungen werden.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div>
+                    {renderFieldLabel('IMAP-Tag nach Import setzen (optional)', 'imap_tag')}
+                    <input
+                      type="text"
+                      disabled={isFieldDisabledForViewer('imap_tag')}
+                      value={form.imap_tag}
+                      onChange={(e) => setForm({ ...form, imap_tag: e.target.value })}
+                      placeholder="z. B. archivium oder paperless"
+                      className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
+                    />
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      Wird nach erfolgreichem Import gesetzt und beim nächsten Abruf automatisch
+                      übersprungen (ohne Leerzeichen).
+                    </p>
+                  </div>
+                  <div>
+                    {renderFieldLabel(
+                      'E-Mails mit IMAP-Tags überspringen (optional)',
+                      'skip_imap_tags'
+                    )}
+                    <input
+                      type="text"
+                      disabled={isFieldDisabledForViewer('skip_imap_tags')}
+                      value={form.skip_imap_tags}
+                      onChange={(e) => setForm({ ...form, skip_imap_tags: e.target.value })}
+                      placeholder="z. B. paperless, archivium"
+                      className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
+                    />
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      Kommagetrennt. E-Mails mit einem dieser IMAP-Tags werden direkt serverseitig
+                      ausgelassen.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
               {/* Optional Filters */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
@@ -2654,25 +2753,6 @@ export function MailAccountsView({
                 <label className="flex items-start gap-2.5 cursor-pointer">
                   <input
                     type="checkbox"
-                    disabled={isFieldDisabledForViewer('attachment_only')}
-                    checked={form.attachment_only}
-                    onChange={(e) => setForm({ ...form, attachment_only: e.target.checked })}
-                    className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600 disabled:opacity-50"
-                  />
-                  <span>
-                    <span className="font-medium text-slate-800 dark:text-slate-200 inline-flex items-center flex-wrap">
-                      Standardmäßig nur E-Mails mit Anhängen
-                      {renderCheckboxLockToggle('attachment_only')}
-                    </span>
-                    <span className="text-[11px] text-slate-500 block">
-                      Deaktivieren, um jede E-Mail ohne Anhang als PDF zu archivieren.
-                    </span>
-                  </span>
-                </label>
-
-                <label className="flex items-start gap-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
                     disabled={isFieldDisabledForViewer('save_matching_email_as_pdf')}
                     checked={form.save_matching_email_as_pdf}
                     onChange={(e) =>
@@ -2682,11 +2762,12 @@ export function MailAccountsView({
                   />
                   <span>
                     <span className="font-medium text-slate-800 dark:text-slate-200 inline-flex items-center flex-wrap">
-                      Rechnungs-E-Mails als PDF sichern
+                      Ausnahme: E-Mails ohne Anhang als PDF sichern
                       {renderCheckboxLockToggle('save_matching_email_as_pdf')}
                     </span>
                     <span className="text-[11px] text-slate-500 block">
-                      Erkennt Schlagwörter (z. B. „Rechnung“) und erzeugt automatisch eine PDF.
+                      Standardmäßig werden nur Anhänge importiert. Aktivieren, um E-Mails ohne
+                      Anhang nur bei passendem Absender <strong>und</strong> Schlagwort zu sichern.
                     </span>
                   </span>
                 </label>
@@ -2733,32 +2814,71 @@ export function MailAccountsView({
               </div>
 
               {form.save_matching_email_as_pdf && (
-                <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    {renderFieldLabel(
-                      'Schlagwörter für E-Mail-als-PDF (kommagetrennt)',
-                      'email_pdf_keywords'
-                    )}
-                    {!isFieldDisabledForViewer('email_pdf_keywords') && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setForm({ ...form, email_pdf_keywords: DEFAULT_EMAIL_PDF_KEYWORDS })
-                        }
-                        className="text-[11px] text-teal-700 dark:text-teal-400 hover:underline cursor-pointer shrink-0 mb-1"
-                      >
-                        Standard wiederherstellen
-                      </button>
-                    )}
+                <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 space-y-3">
+                  <div>
+                    <p className="font-medium text-slate-800 dark:text-slate-200">
+                      Regel für E-Mails ohne Anhang (Absender UND Schlagwort)
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Eine E-Mail ohne Anhang wird ausschließlich dann als PDF importiert, wenn der
+                      Absender auf deiner Liste steht <strong>und</strong> mindestens eines deiner
+                      Schlagwörter im Betreff oder E-Mail-Text vorkommt.
+                    </p>
                   </div>
-                  <input
-                    type="text"
-                    disabled={isFieldDisabledForViewer('email_pdf_keywords')}
-                    value={form.email_pdf_keywords}
-                    onChange={(e) => setForm({ ...form, email_pdf_keywords: e.target.value })}
-                    placeholder={DEFAULT_EMAIL_PDF_KEYWORDS}
-                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
-                  />
+
+                  <div>
+                    {renderFieldLabel(
+                      'Erlaubte Absender-E-Mails / Domains (komma- oder zeilengetrennt)',
+                      'email_pdf_senders'
+                    )}
+                    <textarea
+                      rows={2}
+                      disabled={isFieldDisabledForViewer('email_pdf_senders')}
+                      value={form.email_pdf_senders}
+                      onChange={(e) => setForm({ ...form, email_pdf_senders: e.target.value })}
+                      placeholder="z. B. rechnung@amazon.de, service@paypal.de, @telekom.de"
+                      className="w-full px-3 py-2 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
+                    />
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      Exakte Adresse (z. B. <span className="font-mono">billing@firma.de</span>)
+                      oder ganze Domain (z. B. <span className="font-mono">@telekom.de</span>).
+                    </p>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      {renderFieldLabel(
+                        'Schlagwörter in Betreff oder E-Mail-Text (komma- oder zeilengetrennt)',
+                        'email_pdf_keywords'
+                      )}
+                      {!isFieldDisabledForViewer('email_pdf_keywords') && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setForm({ ...form, email_pdf_keywords: DEFAULT_EMAIL_PDF_KEYWORDS })
+                          }
+                          className="text-[11px] text-teal-700 dark:text-teal-400 hover:underline cursor-pointer shrink-0 mb-1"
+                        >
+                          Beispiele einfügen
+                        </button>
+                      )}
+                    </div>
+                    <textarea
+                      rows={2}
+                      disabled={isFieldDisabledForViewer('email_pdf_keywords')}
+                      value={form.email_pdf_keywords}
+                      onChange={(e) => setForm({ ...form, email_pdf_keywords: e.target.value })}
+                      placeholder="z. B. Rechnung, Quittung, Beleg, Zahlungsbestätigung"
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/30 disabled:opacity-60 disabled:bg-slate-100 dark:disabled:bg-slate-900"
+                    />
+                  </div>
+
+                  {(!form.email_pdf_senders.trim() || !form.email_pdf_keywords.trim()) && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                      Hinweis: Solange die Absender-Liste oder die Schlagwort-Liste leer ist,
+                      werden keine E-Mails ohne Anhang importiert.
+                    </p>
+                  )}
                 </div>
               )}
 

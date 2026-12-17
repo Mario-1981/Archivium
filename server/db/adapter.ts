@@ -187,6 +187,15 @@ CREATE TABLE IF NOT EXISTS document_permissions (
   UNIQUE(document_id, principal_type, principal_id)
 );
 
+CREATE TABLE IF NOT EXISTS document_reads (
+  document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  read_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (document_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_document_reads_user ON document_reads(user_id);
+
 CREATE TABLE IF NOT EXISTS calendar_sync_sources (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -265,10 +274,13 @@ CREATE TABLE IF NOT EXISTS email_accounts (
   sender_filter TEXT NOT NULL DEFAULT '',
   subject_filter TEXT NOT NULL DEFAULT '',
   attachment_only INTEGER NOT NULL DEFAULT 1,
-  save_matching_email_as_pdf INTEGER NOT NULL DEFAULT 1,
+  save_matching_email_as_pdf INTEGER NOT NULL DEFAULT 0,
+  email_pdf_senders TEXT NOT NULL DEFAULT '',
   email_pdf_keywords TEXT NOT NULL DEFAULT 'Rechnung, Invoice, Beleg, Quittung, Gutschrift, Zahlungsbeleg, Bestellbestätigung, Abrechnung, Mahnung, Zahlungserinnerung',
   post_action TEXT NOT NULL DEFAULT 'mark_read',
   move_to_folder TEXT NOT NULL DEFAULT '',
+  imap_tag TEXT NOT NULL DEFAULT '',
+  skip_imap_tags TEXT NOT NULL DEFAULT '',
   auto_poll_minutes INTEGER NOT NULL DEFAULT 15,
   run_ai_pipeline INTEGER NOT NULL DEFAULT 1,
   default_tag_id INTEGER REFERENCES tags(id) ON DELETE SET NULL,
@@ -542,6 +554,16 @@ CREATE TABLE IF NOT EXISTS document_permissions (
   CONSTRAINT fk_dp_doc FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS document_reads (
+  document_id BIGINT NOT NULL,
+  user_id BIGINT NOT NULL,
+  read_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (document_id, user_id),
+  INDEX idx_document_reads_user (user_id),
+  CONSTRAINT fk_dr_doc FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
+  CONSTRAINT fk_dr_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS calendar_sync_sources (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   owner_id BIGINT NOT NULL,
@@ -629,10 +651,13 @@ CREATE TABLE IF NOT EXISTS email_accounts (
   sender_filter TEXT NOT NULL DEFAULT '',
   subject_filter TEXT NOT NULL DEFAULT '',
   attachment_only TINYINT(1) NOT NULL DEFAULT 1,
-  save_matching_email_as_pdf TINYINT(1) NOT NULL DEFAULT 1,
+  save_matching_email_as_pdf TINYINT(1) NOT NULL DEFAULT 0,
+  email_pdf_senders TEXT NOT NULL DEFAULT '',
   email_pdf_keywords TEXT NOT NULL DEFAULT '',
   post_action VARCHAR(32) NOT NULL DEFAULT 'mark_read',
   move_to_folder VARCHAR(255) NOT NULL DEFAULT '',
+  imap_tag VARCHAR(128) NOT NULL DEFAULT '',
+  skip_imap_tags VARCHAR(512) NOT NULL DEFAULT '',
   auto_poll_minutes INT NOT NULL DEFAULT 15,
   run_ai_pipeline TINYINT(1) NOT NULL DEFAULT 1,
   default_tag_id BIGINT NULL,
@@ -1508,8 +1533,11 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
       const mailNames = new Set(mailCols.map((c) => c.name));
       if (!mailNames.has('save_matching_email_as_pdf')) {
         await adapter.exec(
-          'ALTER TABLE email_accounts ADD COLUMN save_matching_email_as_pdf INTEGER NOT NULL DEFAULT 1'
+          'ALTER TABLE email_accounts ADD COLUMN save_matching_email_as_pdf INTEGER NOT NULL DEFAULT 0'
         );
+      }
+      if (!mailNames.has('email_pdf_senders')) {
+        await adapter.exec("ALTER TABLE email_accounts ADD COLUMN email_pdf_senders TEXT NOT NULL DEFAULT ''");
       }
       if (!mailNames.has('email_pdf_keywords')) {
         await adapter.exec(
@@ -1527,6 +1555,12 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
       }
       if (!mailNames.has('created_by_admin_id')) {
         await adapter.exec('ALTER TABLE email_accounts ADD COLUMN created_by_admin_id INTEGER REFERENCES users(id) ON DELETE SET NULL');
+      }
+      if (!mailNames.has('imap_tag')) {
+        await adapter.exec("ALTER TABLE email_accounts ADD COLUMN imap_tag TEXT NOT NULL DEFAULT ''");
+      }
+      if (!mailNames.has('skip_imap_tags')) {
+        await adapter.exec("ALTER TABLE email_accounts ADD COLUMN skip_imap_tags TEXT NOT NULL DEFAULT ''");
       }
     }
 
@@ -1772,8 +1806,19 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
   if (mailColNamesMaria.size > 0) {
     if (!mailColNamesMaria.has('save_matching_email_as_pdf')) {
       await adapter.exec(
-        'ALTER TABLE email_accounts ADD COLUMN save_matching_email_as_pdf TINYINT(1) NOT NULL DEFAULT 1'
+        'ALTER TABLE email_accounts ADD COLUMN save_matching_email_as_pdf TINYINT(1) NOT NULL DEFAULT 0'
       );
+    }
+    if (!mailColNamesMaria.has('email_pdf_senders')) {
+      try {
+        await adapter.exec("ALTER TABLE email_accounts ADD COLUMN email_pdf_senders TEXT NOT NULL DEFAULT ''");
+      } catch {
+        await adapter.exec('ALTER TABLE email_accounts ADD COLUMN email_pdf_senders TEXT NULL');
+        await adapter.run("UPDATE email_accounts SET email_pdf_senders = '' WHERE email_pdf_senders IS NULL");
+        await adapter
+          .exec('ALTER TABLE email_accounts MODIFY COLUMN email_pdf_senders TEXT NOT NULL')
+          .catch(() => {});
+      }
     }
     if (!mailColNamesMaria.has('email_pdf_keywords')) {
       await adapter.exec('ALTER TABLE email_accounts ADD COLUMN email_pdf_keywords TEXT NULL');
@@ -1809,6 +1854,12 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
     }
     if (!mailColNamesMaria.has('created_by_admin_id')) {
       await adapter.exec('ALTER TABLE email_accounts ADD COLUMN created_by_admin_id BIGINT NULL');
+    }
+    if (!mailColNamesMaria.has('imap_tag')) {
+      await adapter.exec("ALTER TABLE email_accounts ADD COLUMN imap_tag VARCHAR(128) NOT NULL DEFAULT ''");
+    }
+    if (!mailColNamesMaria.has('skip_imap_tags')) {
+      await adapter.exec("ALTER TABLE email_accounts ADD COLUMN skip_imap_tags VARCHAR(512) NOT NULL DEFAULT ''");
     }
   }
 
@@ -1906,6 +1957,7 @@ async function ensureSchemaUpgrades(adapter: DbAdapter): Promise<void> {
     { table: 'email_accounts', column: 'locked_fields_json', sqlType: 'TEXT', defaultValue: '[]' },
     { table: 'email_accounts', column: 'sender_filter', sqlType: 'TEXT', defaultValue: '' },
     { table: 'email_accounts', column: 'subject_filter', sqlType: 'TEXT', defaultValue: '' },
+    { table: 'email_accounts', column: 'email_pdf_senders', sqlType: 'TEXT', defaultValue: '' },
     { table: 'email_accounts', column: 'email_pdf_keywords', sqlType: 'TEXT', defaultValue: '' },
     { table: 'email_accounts', column: 'last_poll_message', sqlType: 'TEXT', defaultValue: '' },
     { table: 'email_import_logs', column: 'document_ids_json', sqlType: 'TEXT', defaultValue: '[]' },

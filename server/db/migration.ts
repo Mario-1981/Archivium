@@ -48,6 +48,7 @@ const MIGRATION_TABLES = [
   'documents',
   'document_tags',
   'document_permissions',
+  'document_reads',
   'calendar_sync_sources',
   'calendar_events',
   'calendar_feed_tokens',

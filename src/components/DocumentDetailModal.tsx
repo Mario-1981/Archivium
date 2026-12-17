@@ -11,6 +11,8 @@ import {
   FileText,
   KeyRound,
   Lock,
+  Mail,
+  MailOpen,
   Maximize2,
   Minimize2,
   Plus,
@@ -48,6 +50,7 @@ import type {
 
 interface DocumentDetailModalProps {
   documentId: number;
+  isRead?: boolean;
   users: DirectoryUser[];
   groups: UserGroup[];
   correspondents: TaxonomyItem[];
@@ -59,6 +62,7 @@ interface DocumentDetailModalProps {
   aiEnabled: boolean;
   onClose: () => void;
   onUpdated: () => void;
+  onToggleRead?: (id: number, read: boolean) => Promise<void> | void;
   onOpenTaxonomyManager?: (tab: TaxonomyKind) => void;
 }
 
@@ -90,6 +94,7 @@ function buildArchiveDownloadName(originalFilename: string, asn: string): string
 
 export function DocumentDetailModal({
   documentId,
+  isRead,
   users,
   groups,
   correspondents,
@@ -101,6 +106,7 @@ export function DocumentDetailModal({
   aiEnabled,
   onClose,
   onUpdated,
+  onToggleRead,
   onOpenTaxonomyManager,
 }: DocumentDetailModalProps) {
   const [tab, setTab] = useState<'preview' | 'meta' | 'ocr' | 'acl' | 'history'>('preview');
@@ -110,6 +116,7 @@ export function DocumentDetailModal({
   const [events, setEvents] = useState<CalendarEventRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [togglingRead, setTogglingRead] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -565,6 +572,37 @@ export function DocumentDetailModal({
     }
   }
 
+  const effectiveIsRead = isRead ?? doc?.is_read ?? false;
+
+  async function handleToggleReadState() {
+    if (!doc || togglingRead) return;
+    const nextRead = !effectiveIsRead;
+    setTogglingRead(true);
+    setDoc((prev) =>
+      prev ? { ...prev, is_read: nextRead, read_at: nextRead ? new Date().toISOString() : null } : prev
+    );
+    try {
+      if (onToggleRead) {
+        await onToggleRead(doc.id, nextRead);
+      } else {
+        await apiRequest(`/api/v1/documents/${doc.id}/read`, {
+          method: 'POST',
+          body: JSON.stringify({ read: nextRead }),
+        });
+      }
+      setFeedback(
+        nextRead ? 'Dokument als gelesen markiert.' : 'Dokument als ungelesen markiert.'
+      );
+    } catch (err: unknown) {
+      setDoc((prev) => (prev ? { ...prev, is_read: !nextRead } : prev));
+      setError(
+        err instanceof Error ? err.message : 'Lesestatus konnte nicht aktualisiert werden.'
+      );
+    } finally {
+      setTogglingRead(false);
+    }
+  }
+
   async function handleDelete() {
     if (!doc) return;
     setSaving(true);
@@ -678,6 +716,27 @@ export function DocumentDetailModal({
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 flex-wrap justify-end w-full sm:w-auto">
+            {doc && (
+              <button
+                type="button"
+                disabled={togglingRead}
+                onClick={() => void handleToggleReadState()}
+                title={effectiveIsRead ? 'Als ungelesen markieren' : 'Als gelesen markieren'}
+                className="min-h-[40px] px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                {effectiveIsRead ? (
+                  <>
+                    <Mail className="w-3.5 h-3.5" />
+                    Ungelesen
+                  </>
+                ) : (
+                  <>
+                    <MailOpen className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                    Gelesen
+                  </>
+                )}
+              </button>
+            )}
             {doc && effectiveCanDownload && (
               <>
                 <button
