@@ -61,6 +61,11 @@ import {
   type StorageDriver,
 } from './server/services/storage.ts';
 import {
+  inspectLocalImportDirectory,
+  saveConfiguredLocalImportDir,
+  validateLocalImportPath,
+} from './server/services/localImport.ts';
+import {
   ALL_PERMISSIONS,
   assertSafeExternalUrl,
   buildTotpSetupPayload,
@@ -7094,6 +7099,336 @@ async function startServer(): Promise<void> {
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Dateimigration fehlgeschlagen.';
         res.status(400).json({ error: msg });
+      }
+    }
+  );
+
+  // ===========================================================================
+  // ADMIN LOCAL FOLDER IMPORT (strict permission validation + import & delete)
+  // ===========================================================================
+  let localImportRunning = false;
+
+  app.get(
+    '/api/v1/system/local-import/status',
+    requireAuth,
+    requirePermission('settings.manage'),
+    requirePermission('documents.manage_all'),
+    async (_req, res) => {
+      try {
+        const inspection = await inspectLocalImportDirectory(db, {
+          allowedExtensions: ALLOWED_EXTENSIONS,
+          maxFileBytes: MAX_UPLOAD_BYTES,
+          ensureDefaultDir: true,
+        });
+        res.json({ inspection });
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Status des lokalen Import-Ordners konnte nicht ermittelt werden.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/system/local-import/configure',
+    requireAuth,
+    requirePermission('settings.manage'),
+    requirePermission('documents.manage_all'),
+    async (req, res) => {
+      try {
+        const schema = z.object({
+          path: z.string().max(500),
+        });
+        const parsed = schema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Ungültiger Pfad für den lokalen Import-Ordner.' });
+          return;
+        }
+
+        if ((process.env.LOCAL_IMPORT_DIR || '').trim().length > 0) {
+          res.status(409).json({
+            error:
+              'Der Import-Ordner ist über die Umgebungsvariable LOCAL_IMPORT_DIR fest vorgegeben und kann hier nicht überschrieben werden.',
+          });
+          return;
+        }
+
+        const trimmedPath = parsed.data.path.trim();
+        if (trimmedPath.length > 0) {
+          const check = validateLocalImportPath(trimmedPath);
+          if (!check.ok) {
+            res.status(400).json({ error: check.error });
+            return;
+          }
+        }
+
+        await saveConfiguredLocalImportDir(db, trimmedPath);
+        const inspection = await inspectLocalImportDirectory(db, {
+          allowedExtensions: ALLOWED_EXTENSIONS,
+          maxFileBytes: MAX_UPLOAD_BYTES,
+          ensureDefaultDir: true,
+        });
+        res.json({ ok: true, inspection });
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Import-Ordner konnte nicht gespeichert werden.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/system/local-import/run',
+    requireAuth,
+    requirePermission('settings.manage'),
+    requirePermission('documents.manage_all'),
+    async (req: AuthedRequest, res) => {
+      if (localImportRunning) {
+        res.status(409).json({
+          error: 'Ein lokaler Ordner-Import läuft bereits. Bitte warten Sie, bis dieser abgeschlossen ist.',
+        });
+        return;
+      }
+
+      const schema = z.object({
+        ownerId: z.coerce.number().int().positive(),
+        runAi: z.boolean().optional().default(true),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Bitte wählen Sie einen gültigen Besitzer für die Dokumente aus.' });
+        return;
+      }
+
+      localImportRunning = true;
+      try {
+        const ownerRow = await db.get<{
+          id: number;
+          username: string;
+          display_name: string;
+          is_active: number;
+        }>('SELECT id, username, display_name, is_active FROM users WHERE id = ?', [
+          parsed.data.ownerId,
+        ]);
+        if (!ownerRow || !ownerRow.is_active) {
+          res.status(400).json({
+            error: 'Der ausgewählte Besitzer existiert nicht oder ist deaktiviert.',
+          });
+          return;
+        }
+
+        const inspection = await inspectLocalImportDirectory(db, {
+          allowedExtensions: ALLOWED_EXTENSIONS,
+          maxFileBytes: MAX_UPLOAD_BYTES,
+          ensureDefaultDir: true,
+        });
+
+        // Strict permission gate: block completely and warn if ANY permission issue exists
+        if (!inspection.permissionsOk) {
+          res.status(422).json({
+            error:
+              'Import aus Sicherheitsgründen blockiert: Die Berechtigungen des Import-Ordners oder einzelner Dateien sind fehlerhaft. Es wurden keine Dateien importiert oder gelöscht.',
+            permissionBlocked: true,
+            inspection,
+          });
+          return;
+        }
+
+        const importableFiles = inspection.files.filter(
+          (f) =>
+            f.supported &&
+            !f.oversized &&
+            !f.isSymlink &&
+            f.size > 0 &&
+            f.readable &&
+            f.deletable &&
+            f.permissionIssues.length === 0
+        );
+        const skippedCount = inspection.files.length - importableFiles.length;
+
+        const imported: Array<{
+          id: number;
+          asn: string;
+          title: string;
+          originalFilename: string;
+          deletedSource: boolean;
+          pdfPasswordRequired: boolean;
+        }> = [];
+        const errors: string[] = [];
+        let deletedCount = 0;
+
+        for (const entry of importableFiles) {
+          const safeName = path.basename(entry.name);
+          const fullPath = path.resolve(inspection.resolvedPath, safeName);
+          if (
+            safeName !== entry.name ||
+            !fullPath.startsWith(inspection.resolvedPath + path.sep)
+          ) {
+            errors.push(`Ungültiger Dateipfad übersprungen: „${entry.name}“.`);
+            continue;
+          }
+
+          let storedFilename: string | null = null;
+          let insertedDocId: number | null = null;
+          try {
+            // Re-validate file right before read to prevent TOCTOU / symlink swap
+            const liveStat = await fs.promises.lstat(fullPath);
+            if (liveStat.isSymbolicLink() || !liveStat.isFile()) {
+              errors.push(`„${entry.name}“ ist keine reguläre Datei und wurde übersprungen.`);
+              continue;
+            }
+            if (liveStat.size <= 0 || liveStat.size > MAX_UPLOAD_BYTES) {
+              errors.push(`„${entry.name}“ hat eine unzulässige Dateigröße und wurde übersprungen.`);
+              continue;
+            }
+
+            let fileBufferToStore: Buffer = await fs.promises.readFile(fullPath);
+            if (fileBufferToStore.length === 0 || fileBufferToStore.length > MAX_UPLOAD_BYTES) {
+              errors.push(`„${entry.name}“ konnte aufgrund der Dateigröße nicht importiert werden.`);
+              continue;
+            }
+
+            const originalFilename = safeName.replace(/[\r\n\0]/g, '').slice(0, 240);
+            const magicMime = detectMimeFromMagicBytes(fileBufferToStore);
+            let mimeType =
+              magicMime || inferMimeFromFilename(originalFilename, 'application/octet-stream');
+            const ext = path.extname(originalFilename).toLowerCase();
+            const fallbackExt = inferExtFromMime(mimeType);
+            let safeExt = ALLOWED_EXTENSIONS.has(ext)
+              ? ext
+              : ALLOWED_EXTENSIONS.has(fallbackExt)
+                ? fallbackExt
+                : '.bin';
+
+            let pdfPasswordRequired = false;
+            let initialVerificationNotes = '';
+            if (isPdfBuffer(fileBufferToStore, mimeType, originalFilename)) {
+              mimeType = 'application/pdf';
+              safeExt = '.pdf';
+              const pdfResult = await processIncomingPdfBuffer(db, fileBufferToStore, {
+                oneTimePassword: null,
+                autoTryUserId: ownerRow.id === req.user!.id ? req.user!.id : null,
+              });
+              if (pdfResult.status === 'unlocked') {
+                fileBufferToStore = pdfResult.buffer;
+                if (pdfResult.method === 'password_list') {
+                  initialVerificationNotes = pdfResult.matchedLabel
+                    ? `PDF-Passwortschutz beim Ordner-Import über persönliche Passwortliste („${pdfResult.matchedLabel}“) entfernt.`
+                    : 'PDF-Passwortschutz beim Ordner-Import über persönliche Passwortliste entfernt.';
+                } else {
+                  initialVerificationNotes =
+                    'PDF-Eigentümerbeschränkungen beim Ordner-Import automatisch entfernt.';
+                }
+              } else if (pdfResult.status === 'password_required') {
+                pdfPasswordRequired = true;
+                initialVerificationNotes =
+                  'Dieses PDF ist passwortgeschützt. Öffnen Sie das Dokument, um das Passwort einmalig einzugeben oder Ihre persönliche Passwortliste anzuwenden.';
+              }
+            }
+
+            const asn = await generateNextAsn(db);
+            storedFilename = `${crypto.randomUUID()}${safeExt}`;
+            const fileSize = fileBufferToStore.length;
+            const checksum = crypto
+              .createHash('sha256')
+              .update(fileBufferToStore)
+              .digest('hex')
+              .slice(0, 16);
+            const title = path.parse(originalFilename).name.slice(0, 300) || asn;
+            const initialOcrStatus = pdfPasswordRequired ? 'password_required' : 'pending';
+
+            await storeDocumentFile('uploads', storedFilename, fileBufferToStore);
+
+            const inserted = await db.run(
+              `INSERT INTO documents (
+                archive_serial_number, title, original_filename, stored_filename, mime_type,
+                file_size, checksum, owner_id, correspondent_id, document_type_id, document_date,
+                ocr_raw_text, ocr_verified_text, ocr_status, ocr_verification_notes, ocr_confidence, ai_summary
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, '', '', ?, ?, 0, '')`,
+              [
+                asn,
+                title,
+                originalFilename,
+                storedFilename,
+                mimeType,
+                fileSize,
+                checksum,
+                ownerRow.id,
+                initialOcrStatus,
+                initialVerificationNotes,
+              ]
+            );
+            insertedDocId = inserted.lastInsertRowid;
+
+            if (!pdfPasswordRequired) {
+              await enqueueDocumentPipeline(db, insertedDocId, {
+                hasFile: true,
+                runAi: parsed.data.runAi,
+              });
+            }
+
+            // Only delete source file AFTER storage + DB insert succeeded
+            let deletedSource = false;
+            try {
+              await fs.promises.unlink(fullPath);
+              deletedSource = true;
+              deletedCount += 1;
+            } catch (unlinkErr: unknown) {
+              const uMsg =
+                unlinkErr instanceof Error ? unlinkErr.message : 'Unbekannter Löschfehler.';
+              errors.push(
+                `„${originalFilename}“ wurde als ${asn} importiert, aber die Quelldatei konnte nicht gelöscht werden: ${uMsg}`
+              );
+            }
+
+            imported.push({
+              id: insertedDocId,
+              asn,
+              title,
+              originalFilename,
+              deletedSource,
+              pdfPasswordRequired,
+            });
+          } catch (fileErr: unknown) {
+            if (storedFilename && !insertedDocId) {
+              await deleteDocumentFile('uploads', storedFilename).catch(() => {});
+            }
+            const fMsg =
+              fileErr instanceof Error ? fileErr.message : 'Unbekannter Importfehler.';
+            errors.push(`„${entry.name}“ konnte nicht importiert werden (Quelldatei unverändert): ${fMsg}`);
+          }
+        }
+
+        const afterInspection = await inspectLocalImportDirectory(db, {
+          allowedExtensions: ALLOWED_EXTENSIONS,
+          maxFileBytes: MAX_UPLOAD_BYTES,
+          ensureDefaultDir: true,
+        });
+
+        res.json({
+          ok: true,
+          importedCount: imported.length,
+          deletedCount,
+          skippedCount,
+          owner: {
+            id: ownerRow.id,
+            username: ownerRow.username,
+            displayName: ownerRow.display_name,
+          },
+          imported,
+          errors,
+          inspection: afterInspection,
+        });
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error ? err.message : 'Lokaler Ordner-Import ist fehlgeschlagen.';
+        res.status(500).json({ error: msg });
+      } finally {
+        localImportRunning = false;
       }
     }
   );

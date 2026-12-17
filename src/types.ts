@@ -631,6 +631,71 @@ export interface SystemSettingsPayload {
   };
 }
 
+export interface LocalImportFileEntry {
+  name: string;
+  size: number;
+  ext: string;
+  modifiedAt: string;
+  modeOctal: string;
+  uid: number;
+  gid: number;
+  supported: boolean;
+  oversized: boolean;
+  readable: boolean;
+  deletable: boolean;
+  isSymlink: boolean;
+  permissionIssues: string[];
+}
+
+export interface LocalImportInspection {
+  configuredPath: string;
+  resolvedPath: string;
+  defaultPath: string;
+  envLocked: boolean;
+  exists: boolean;
+  isDirectory: boolean;
+  dirReadable: boolean;
+  dirWritable: boolean;
+  dirExecutable: boolean;
+  writeDeleteProbeOk: boolean;
+  dirModeOctal: string | null;
+  dirUid: number | null;
+  dirGid: number | null;
+  processUid: number | null;
+  processGid: number | null;
+  permissionsOk: boolean;
+  permissionErrors: string[];
+  warnings: string[];
+  files: LocalImportFileEntry[];
+  importableCount: number;
+  unsupportedCount: number;
+  oversizedCount: number;
+  subdirectoriesIgnored: number;
+  maxFileBytes: number;
+}
+
+export interface LocalImportRunResult {
+  ok: boolean;
+  importedCount: number;
+  deletedCount: number;
+  skippedCount: number;
+  owner: {
+    id: number;
+    username: string;
+    displayName: string;
+  };
+  imported: Array<{
+    id: number;
+    asn: string;
+    title: string;
+    originalFilename: string;
+    deletedSource: boolean;
+    pdfPasswordRequired: boolean;
+  }>;
+  errors: string[];
+  inspection: LocalImportInspection;
+}
+
 export const PERMISSION_LABELS: Record<string, string> = {
   'documents.read': 'Eigene & freigegebene Dokumente lesen',
   'documents.read_all': 'Alle Dokumente im Archiv sehen (z.B. Buchhaltung)',

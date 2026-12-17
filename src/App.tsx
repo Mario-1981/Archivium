@@ -402,6 +402,7 @@ export default function App() {
   const canManageGroups = hasPerm('groups.manage');
   const canManageAi = hasPerm('ai.manage');
   const canManageSettings = hasPerm('settings.manage');
+  const canManageAllDocs = hasPerm('documents.manage_all');
 
   const visibleNavItems = useMemo(() => {
     if (!user) return [];
@@ -774,8 +775,10 @@ export default function App() {
           {activeNav === 'security' && (canManageSettings || canManageAi) && (
             <SecuritySystemView
               groups={groups}
+              users={users}
               canManageAi={canManageAi}
               canManageSettings={canManageSettings}
+              canManageDocuments={canManageAllDocs}
               systemSettings={systemSettings}
               onRefreshAll={() => void loadWorkspaceData()}
             />

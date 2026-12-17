@@ -8,23 +8,30 @@ import {
   Cpu,
   Database,
   Download,
+  FileText,
+  FolderInput,
   Globe,
   HardDrive,
   KeyRound,
   Lock,
   RefreshCw,
   Server,
+  ShieldAlert,
   ShieldCheck,
   Sliders,
   Trash2,
+  UserCheck,
 } from 'lucide-react';
 import { apiRequest, downloadAuthenticatedFile, formatBytes } from '../lib/api';
 import type {
   AiConnectionTestResult,
   DatabaseConversionReport,
   DatabasePublicStatus,
+  DirectoryUser,
   EmailLedgerPurgeResult,
   EmailLedgerStats,
+  LocalImportInspection,
+  LocalImportRunResult,
   MariaDbTestResult,
   OidcProviderTestReport,
   SsoProviderRecord,
@@ -39,22 +46,27 @@ import type {
 
 interface SecuritySystemViewProps {
   groups: UserGroup[];
+  users: DirectoryUser[];
   canManageAi: boolean;
   canManageSettings: boolean;
+  canManageDocuments: boolean;
   systemSettings: SystemSettingsPayload | null;
   onRefreshAll: () => void;
 }
 
-type SystemSection = 'ai' | 'sso' | 'database' | 'storage' | 'variables';
+type SystemSection = 'ai' | 'sso' | 'database' | 'storage' | 'local_import' | 'variables';
 
 export function SecuritySystemView({
   groups,
+  users,
   canManageAi,
   canManageSettings,
+  canManageDocuments,
   systemSettings,
   onRefreshAll,
 }: SecuritySystemViewProps) {
   const canEditAi = canManageAi || canManageSettings;
+  const canUseLocalImport = canManageSettings && canManageDocuments;
   const availableSections: Array<{ key: SystemSection; label: string }> = [
     ...(canEditAi ? [{ key: 'ai' as const, label: 'KI & OCR-Pipeline' }] : []),
     ...(canManageSettings
@@ -62,6 +74,9 @@ export function SecuritySystemView({
           { key: 'sso' as const, label: 'SSO (OIDC / SAML)' },
           { key: 'database' as const, label: 'Datenbank (SQLite / MariaDB)' },
           { key: 'storage' as const, label: 'Dateispeicher (S3 / WebDAV)' },
+          ...(canUseLocalImport
+            ? [{ key: 'local_import' as const, label: 'Ordner-Import' }]
+            : []),
           { key: 'variables' as const, label: 'Systemvariablen' },
         ]
       : []),
@@ -79,7 +94,7 @@ export function SecuritySystemView({
         setSection(availableSections[0].key);
       }
     }
-  }, [section, canEditAi, canManageSettings]);
+  }, [section, canEditAi, canManageSettings, canUseLocalImport]);
 
   // SSO state
   const [ssoProviders, setSsoProviders] = useState<SsoProviderRecord[]>([]);
@@ -385,11 +400,123 @@ export function SecuritySystemView({
     }
   }
 
+  // Local Folder Import state (Admin only)
+  const [localImportInspection, setLocalImportInspection] =
+    useState<LocalImportInspection | null>(null);
+  const [localImportLoading, setLocalImportLoading] = useState(false);
+  const [localImportSavingPath, setLocalImportSavingPath] = useState(false);
+  const [localImportRunning, setLocalImportRunning] = useState(false);
+  const [localImportPathInput, setLocalImportPathInput] = useState('');
+  const [localImportOwnerId, setLocalImportOwnerId] = useState<string>('');
+  const [localImportRunAi, setLocalImportRunAi] = useState(true);
+  const [localImportResult, setLocalImportResult] = useState<LocalImportRunResult | null>(null);
+
+  const activeUsers = users.filter((u) => Boolean(u.is_active));
+
+  useEffect(() => {
+    if (!localImportOwnerId && activeUsers.length > 0) {
+      setLocalImportOwnerId(String(activeUsers[0].id));
+    }
+  }, [localImportOwnerId, activeUsers]);
+
+  async function loadLocalImportStatus() {
+    if (!canUseLocalImport) return;
+    setLocalImportLoading(true);
+    try {
+      const res = await apiRequest<{ inspection: LocalImportInspection }>(
+        '/api/v1/system/local-import/status'
+      );
+      setLocalImportInspection(res.inspection);
+      setLocalImportPathInput(res.inspection.configuredPath);
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Status des lokalen Import-Ordners konnte nicht geladen werden.'
+      );
+    } finally {
+      setLocalImportLoading(false);
+    }
+  }
+
+  async function saveLocalImportPath(e: React.FormEvent, overridePath?: string) {
+    e.preventDefault();
+    if (!canUseLocalImport) return;
+    setError(null);
+    setFeedback(null);
+    setLocalImportSavingPath(true);
+    try {
+      const nextPath = overridePath !== undefined ? overridePath : localImportPathInput.trim();
+      const res = await apiRequest<{ ok: boolean; inspection: LocalImportInspection }>(
+        '/api/v1/system/local-import/configure',
+        {
+          method: 'POST',
+          body: JSON.stringify({ path: nextPath }),
+        }
+      );
+      setLocalImportInspection(res.inspection);
+      setLocalImportPathInput(res.inspection.configuredPath);
+      setLocalImportResult(null);
+      setFeedback(
+        nextPath
+          ? 'Import-Ordner gespeichert und Berechtigungen geprüft.'
+          : 'Auf den Standard-Import-Ordner zurückgesetzt und Berechtigungen geprüft.'
+      );
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Import-Ordner konnte nicht gespeichert werden.'
+      );
+    } finally {
+      setLocalImportSavingPath(false);
+    }
+  }
+
+  async function runLocalImport(e: React.FormEvent) {
+    e.preventDefault();
+    if (!canUseLocalImport) return;
+    setError(null);
+    setFeedback(null);
+    setLocalImportResult(null);
+
+    const parsedOwnerId = Number(localImportOwnerId);
+    if (!Number.isInteger(parsedOwnerId) || parsedOwnerId <= 0) {
+      setError('Bitte wählen Sie zuerst einen gültigen Besitzer für die Dokumente aus.');
+      return;
+    }
+
+    setLocalImportRunning(true);
+    try {
+      const res = await apiRequest<LocalImportRunResult>('/api/v1/system/local-import/run', {
+        method: 'POST',
+        body: JSON.stringify({
+          ownerId: parsedOwnerId,
+          runAi: localImportRunAi,
+        }),
+      });
+      setLocalImportResult(res);
+      setLocalImportInspection(res.inspection);
+      setFeedback(
+        res.importedCount > 0
+          ? `${res.importedCount} Dokument(e) für ${res.owner.displayName} importiert und ${res.deletedCount} Quelldatei(en) gelöscht.`
+          : 'Keine importierbaren Dateien im Ordner gefunden.'
+      );
+      onRefreshAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Ordner-Import ist fehlgeschlagen.');
+      await loadLocalImportStatus();
+    } finally {
+      setLocalImportRunning(false);
+    }
+  }
+
   useEffect(() => {
     if (section === 'variables' && canManageSettings) {
       void loadSystemVariables();
     }
-  }, [section, canManageSettings]);
+    if (section === 'local_import' && canUseLocalImport) {
+      void loadLocalImportStatus();
+    }
+  }, [section, canManageSettings, canUseLocalImport]);
 
   async function loadSecurityData() {
     if (!canManageSettings) return;
@@ -4134,6 +4261,417 @@ MARIADB_DATABASE=${mariaDatabase.trim() || 'archivium'}${mariaSsl ? '\nMARIADB_S
               </div>
             )}
           </form>
+        </div>
+      )}
+
+      {section === 'local_import' && canUseLocalImport && (
+        <div className="space-y-6">
+          {/* Card 1: Folder Configuration & Strict Permission Audit */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <FolderInput className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                  Lokaler Ordner-Import (Admin)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-2xl">
+                  Legen Sie Dokumente lokal im Server-Import-Ordner ab, wählen Sie den gewünschten
+                  Besitzer und starten Sie den Import. Alle unterstützten Dateien werden in das
+                  Archiv übernommen und anschließend automatisch aus dem Import-Ordner gelöscht.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={localImportLoading || localImportRunning}
+                onClick={() => void loadLocalImportStatus()}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 rounded-lg flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${localImportLoading ? 'animate-spin' : ''}`}
+                />
+                Ordner &amp; Rechte prüfen
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void saveLocalImportPath(e)} className="space-y-3">
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <div className="flex-1">
+                  <label
+                    htmlFor="local-import-dir-input"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Lokaler Import-Pfad auf dem Server
+                  </label>
+                  <input
+                    id="local-import-dir-input"
+                    type="text"
+                    value={localImportPathInput}
+                    onChange={(e) => setLocalImportPathInput(e.target.value)}
+                    disabled={
+                      localImportInspection?.envLocked ||
+                      localImportSavingPath ||
+                      localImportRunning
+                    }
+                    placeholder="./data/import"
+                    className="w-full px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                  />
+                </div>
+                {!localImportInspection?.envLocked && (
+                  <div className="flex items-end gap-2">
+                    <button
+                      type="submit"
+                      disabled={localImportSavingPath || localImportRunning}
+                      className="px-3.5 py-2 text-xs font-medium text-white bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      {localImportSavingPath ? 'Speichert…' : 'Pfad speichern'}
+                    </button>
+                    {localImportInspection &&
+                      localImportInspection.resolvedPath !==
+                        localImportInspection.defaultPath && (
+                        <button
+                          type="button"
+                          disabled={localImportSavingPath || localImportRunning}
+                          onClick={(e) => void saveLocalImportPath(e, '')}
+                          className="px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          Standard
+                        </button>
+                      )}
+                  </div>
+                )}
+              </div>
+
+              {localImportInspection && (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span>
+                    Aufgelöster Pfad:{' '}
+                    <code className="font-mono text-slate-700 dark:text-slate-300">
+                      {localImportInspection.resolvedPath}
+                    </code>
+                  </span>
+                  {localImportInspection.envLocked && (
+                    <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-medium">
+                      <Lock className="w-3 h-3" /> Durch ENV{' '}
+                      <code className="font-mono">LOCAL_IMPORT_DIR</code> festgelegt
+                    </span>
+                  )}
+                </div>
+              )}
+            </form>
+
+            {/* Strict Permission Status Banner */}
+            {localImportInspection && !localImportInspection.permissionsOk && (
+              <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 space-y-2.5">
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1.5 flex-1">
+                    <h4 className="text-xs font-semibold text-red-900 dark:text-red-200">
+                      Import blockiert — Dateisystem-Berechtigungen nicht ausreichend
+                    </h4>
+                    <p className="text-xs text-red-800 dark:text-red-300">
+                      Es wurden Berechtigungs- oder Sicherheitsprobleme im Import-Ordner erkannt.
+                      Der Import ist gesperrt, damit keine Dateien halb importiert oder ohne
+                      Löschmöglichkeit zurückbleiben. Bitte korrigieren Sie die Rechte auf dem
+                      Server und prüfen Sie den Ordner erneut.
+                    </p>
+                    <ul className="list-disc pl-4 space-y-1 text-xs text-red-800 dark:text-red-200">
+                      {localImportInspection.permissionErrors.map((permErr, idx) => (
+                        <li key={idx}>{permErr}</li>
+                      ))}
+                    </ul>
+                    <div className="pt-2 border-t border-red-200 dark:border-red-900/70 flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-red-700 dark:text-red-300 tabular-nums">
+                      <span>Modus: {localImportInspection.dirModeOctal ?? '—'}</span>
+                      <span>
+                        Ordner UID:GID:{' '}
+                        {localImportInspection.dirUid !== null
+                          ? `${localImportInspection.dirUid}:${localImportInspection.dirGid}`
+                          : '—'}
+                      </span>
+                      <span>
+                        Server-Prozess UID:GID:{' '}
+                        {localImportInspection.processUid !== null
+                          ? `${localImportInspection.processUid}:${localImportInspection.processGid}`
+                          : '—'}
+                      </span>
+                      <span>
+                        R/W/X:{' '}
+                        {`${localImportInspection.dirReadable ? 'r' : '-'}${
+                          localImportInspection.dirWritable ? 'w' : '-'
+                        }${localImportInspection.dirExecutable ? 'x' : '-'}`}
+                      </span>
+                      <span>
+                        Schreib-/Löschtest:{' '}
+                        {localImportInspection.writeDeleteProbeOk ? 'OK' : 'Fehlgeschlagen'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {localImportInspection && localImportInspection.permissionsOk && (
+              <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs text-emerald-900 dark:text-emerald-200 font-medium">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>
+                    Ordner- und Dateiberechtigungen vollständig geprüft (Lesen, Schreiben &amp;
+                    Löschen verifiziert)
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-mono text-emerald-800 dark:text-emerald-300 tabular-nums">
+                  <span>Modus: {localImportInspection.dirModeOctal ?? '—'}</span>
+                  {localImportInspection.dirUid !== null && (
+                    <span>
+                      UID:GID {localImportInspection.dirUid}:{localImportInspection.dirGid}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {localImportInspection && localImportInspection.warnings.length > 0 && (
+              <div className="p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 space-y-1">
+                <p className="text-xs font-medium text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  Hinweise zum Ordnerinhalt
+                </p>
+                <ul className="list-disc pl-5 text-xs text-amber-800 dark:text-amber-300 space-y-0.5">
+                  {localImportInspection.warnings.map((w, idx) => (
+                    <li key={idx}>{w}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+
+          {/* Card 2: Owner Assignment & Import Trigger */}
+          <form
+            onSubmit={(e) => void runLocalImport(e)}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4"
+          >
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <UserCheck className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                Besitzer festlegen &amp; Import ausführen
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Alle importierbaren Dateien werden dem gewählten Benutzer zugeordnet, in die
+                Verarbeitungspipeline eingereiht und nach erfolgreichem Speichern im Import-Ordner
+                gelöscht.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+              <div>
+                <label
+                  htmlFor="local-import-owner"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Dokument-Besitzer
+                </label>
+                <select
+                  id="local-import-owner"
+                  value={localImportOwnerId}
+                  onChange={(e) => setLocalImportOwnerId(e.target.value)}
+                  disabled={localImportRunning || activeUsers.length === 0}
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                >
+                  {activeUsers.length === 0 ? (
+                    <option value="">Keine aktiven Benutzer verfügbar</option>
+                  ) : (
+                    activeUsers.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.display_name} (@{u.username})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 py-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={localImportRunAi}
+                  onChange={(e) => setLocalImportRunAi(e.target.checked)}
+                  disabled={localImportRunning}
+                  className="rounded border-slate-300 text-teal-700"
+                />
+                <span>KI-Kategorisierung, Termine &amp; OCR automatisch ausführen</span>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                type="submit"
+                disabled={
+                  localImportRunning ||
+                  localImportLoading ||
+                  !localImportInspection?.permissionsOk ||
+                  (localImportInspection?.importableCount ?? 0) === 0 ||
+                  !localImportOwnerId
+                }
+                className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap cursor-pointer"
+              >
+                <FolderInput className="w-3.5 h-3.5" />
+                {localImportRunning
+                  ? 'Importiert & löscht Quelldateien…'
+                  : `Import starten & Quelldateien löschen (${
+                      localImportInspection?.importableCount ?? 0
+                    })`}
+              </button>
+              {localImportInspection && !localImportInspection.permissionsOk && (
+                <span className="text-xs text-red-600 dark:text-red-400 font-medium">
+                  Import gesperrt — bitte zuerst die Berechtigungsfehler oben beheben.
+                </span>
+              )}
+              {localImportInspection &&
+                localImportInspection.permissionsOk &&
+                localImportInspection.importableCount === 0 && (
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    Derzeit keine importierbaren Dateien im Ordner vorhanden.
+                  </span>
+                )}
+            </div>
+
+            {localImportResult && (
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-semibold text-slate-900 dark:text-slate-100">
+                    Import-Bericht für {localImportResult.owner.displayName} (@
+                    {localImportResult.owner.username})
+                  </p>
+                  <span className="font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-300">
+                    Importiert: {localImportResult.importedCount} · Gelöscht:{' '}
+                    {localImportResult.deletedCount} · Übersprungen:{' '}
+                    {localImportResult.skippedCount}
+                  </span>
+                </div>
+
+                {localImportResult.imported.length > 0 && (
+                  <ul className="space-y-1 text-slate-700 dark:text-slate-300">
+                    {localImportResult.imported.map((item) => (
+                      <li
+                        key={item.id}
+                        className="flex flex-wrap items-center justify-between gap-2 py-1 border-t border-slate-200/70 dark:border-slate-800/70"
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <span className="font-mono text-[11px] text-teal-700 dark:text-teal-400 shrink-0">
+                            {item.asn}
+                          </span>
+                          <span className="truncate">{item.originalFilename}</span>
+                        </span>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {item.deletedSource
+                            ? 'Quelldatei gelöscht'
+                            : 'Quelldatei noch vorhanden'}
+                          {item.pdfPasswordRequired ? ' · PDF passwortgeschützt' : ''}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {localImportResult.errors.length > 0 && (
+                  <ul className="list-disc pl-4 space-y-0.5 text-red-600 dark:text-red-400 pt-1">
+                    {localImportResult.errors.map((errLine, idx) => (
+                      <li key={idx}>{errLine}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </form>
+
+          {/* Card 3: Preview of Files Currently in Import Folder */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-6 py-3.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold tracking-wide text-slate-700 dark:text-slate-300 uppercase flex items-center gap-2">
+                <FileText className="w-3.5 h-3.5 text-slate-500" />
+                Dateien im Import-Ordner
+              </h4>
+              <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                {localImportInspection
+                  ? `${localImportInspection.importableCount} importierbar / ${localImportInspection.files.length} gesamt`
+                  : '—'}
+              </span>
+            </div>
+
+            {!localImportInspection || localImportInspection.files.length === 0 ? (
+              <div className="px-6 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                {localImportLoading
+                  ? 'Import-Ordner wird geprüft…'
+                  : 'Keine Dateien im Import-Ordner gefunden. Legen Sie PDF-, Bild- oder Textdateien im angegebenen Verzeichnis ab und klicken Sie auf „Ordner & Rechte prüfen“.'}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50/60 dark:bg-slate-950/40">
+                      <th className="py-2.5 px-6 font-medium">Dateiname</th>
+                      <th className="py-2.5 px-4 font-medium">Größe</th>
+                      <th className="py-2.5 px-4 font-medium">Rechte / UID:GID</th>
+                      <th className="py-2.5 px-6 font-medium">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+                    {localImportInspection.files.map((file) => {
+                      const hasPermIssue = file.isSymlink || file.permissionIssues.length > 0;
+                      const isReady =
+                        !hasPermIssue &&
+                        file.supported &&
+                        !file.oversized &&
+                        file.size > 0 &&
+                        file.readable &&
+                        file.deletable;
+                      return (
+                        <tr
+                          key={file.name}
+                          className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                        >
+                          <td className="py-2.5 px-6 font-mono text-slate-900 dark:text-slate-100 break-all">
+                            {file.name}
+                          </td>
+                          <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                            {formatBytes(file.size)}
+                          </td>
+                          <td className="py-2.5 px-4 font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                            {file.modeOctal} · {file.uid}:{file.gid}
+                          </td>
+                          <td className="py-2.5 px-6">
+                            {hasPermIssue ? (
+                              <span className="text-red-600 dark:text-red-400 font-medium">
+                                {file.permissionIssues.join(' ') || 'Berechtigungsfehler'}
+                              </span>
+                            ) : !file.supported ? (
+                              <span className="text-slate-500 dark:text-slate-400">
+                                Nicht unterstützter Dateityp (bleibt liegen)
+                              </span>
+                            ) : file.oversized ? (
+                              <span className="text-amber-700 dark:text-amber-400">
+                                Überschreitet Größenlimit (bleibt liegen)
+                              </span>
+                            ) : file.size === 0 ? (
+                              <span className="text-amber-700 dark:text-amber-400">
+                                Leere Datei (wird übersprungen)
+                              </span>
+                            ) : isReady ? (
+                              <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                                Bereit zum Import &amp; Löschen
+                              </span>
+                            ) : (
+                              <span className="text-red-600 dark:text-red-400">
+                                Nicht importierbar
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
