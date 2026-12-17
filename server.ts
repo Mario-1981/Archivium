@@ -126,7 +126,9 @@ import {
 import {
   enqueueDocumentPipeline,
   enqueueJob,
+  isWorkerBusy,
   recoverStuckJobs,
+  stopWorkerAndDrain,
   type JobType,
 } from './server/services/worker.ts';
 import { seedInitialWorkspaceData } from './server/seed.ts';
@@ -710,6 +712,27 @@ async function startServer(): Promise<void> {
   }
 
   const app = express();
+  let shuttingDown = false;
+
+  app.use((req, res, next) => {
+    if (!shuttingDown) {
+      next();
+      return;
+    }
+    res.setHeader('Connection', 'close');
+    if (req.path === '/api/v1/health') {
+      res.status(503).json({
+        status: 'shutting_down',
+        dbDriver: db.driver,
+      });
+      return;
+    }
+    res.status(503).json({
+      error:
+        'Server wird gerade heruntergefahren oder aktualisiert. Bitte versuchen Sie es in wenigen Sekunden erneut.',
+    });
+  });
+
   const defaultJsonParser = express.json({ limit: '5mb' });
   app.use((req, res, next) => {
     if (
@@ -9170,6 +9193,8 @@ async function startServer(): Promise<void> {
 
   const httpServer = http.createServer(app);
 
+  let viteServer: { close: () => Promise<void> } | null = null;
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -9180,6 +9205,7 @@ async function startServer(): Promise<void> {
       },
       appType: 'spa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
@@ -9202,6 +9228,7 @@ async function startServer(): Promise<void> {
 
   // Periodic auto-sync for enabled external calendars, IMAP email accounts, email ledger & trash retention purge
   const backgroundSyncTimer = setInterval(() => {
+    if (shuttingDown) return;
     void runDueCalendarSyncs(db).catch((err) => {
       console.warn('Scheduled calendar sync tick error:', err);
     });
@@ -9223,12 +9250,64 @@ async function startServer(): Promise<void> {
   });
 
   const gracefulShutdown = (signal: string) => {
-    console.log(`Received ${signal}, shutting down Archivium gracefully...`);
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(
+      `Received ${signal}, shutting down Archivium gracefully (active worker job: ${isWorkerBusy() ? 'yes' : 'no'})...`
+    );
     clearInterval(backgroundSyncTimer);
-    httpServer.close(() => {
-      process.exit(0);
+
+    const HARD_EXIT_MS = 55_000;
+    const DRAIN_TIMEOUT_MS = 45_000;
+
+    const forceTimer = setTimeout(() => {
+      console.error('Graceful shutdown timed out — forcing exit.');
+      process.exit(1);
+    }, HARD_EXIT_MS);
+    forceTimer.unref();
+
+    const closeHttpPromise = new Promise<void>((resolve) => {
+      let resolved = false;
+      const done = () => {
+        if (resolved) return;
+        resolved = true;
+        resolve();
+      };
+      httpServer.close(() => done());
+      // Drop idle keep-alive sockets immediately while allowing active uploads/requests to finish
+      httpServer.closeIdleConnections?.();
+      const httpTimeout = setTimeout(() => {
+        httpServer.closeAllConnections?.();
+        done();
+      }, DRAIN_TIMEOUT_MS);
+      httpTimeout.unref();
     });
-    setTimeout(() => process.exit(1), 10_000).unref();
+
+    const drainWorkerPromise = stopWorkerAndDrain(DRAIN_TIMEOUT_MS).then(({ drained }) => {
+      if (!drained) {
+        console.warn(
+          '[worker] Laufender Job konnte im Shutdown-Zeitfenster nicht beendet werden — wird nach Neustart automatisch neu eingereiht.'
+        );
+      }
+    });
+
+    void Promise.allSettled([closeHttpPromise, drainWorkerPromise])
+      .then(async () => {
+        if (viteServer) {
+          await viteServer.close().catch(() => {});
+        }
+        await db.close().catch((err) => {
+          console.warn('Database close warning during shutdown:', err);
+        });
+        clearTimeout(forceTimer);
+        console.log('Archivium shutdown complete.');
+        process.exit(0);
+      })
+      .catch((err) => {
+        console.error('Error during graceful shutdown:', err);
+        clearTimeout(forceTimer);
+        process.exit(1);
+      });
   };
 
   process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));

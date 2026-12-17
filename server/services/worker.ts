@@ -25,6 +25,16 @@ export type JobType =
 
 let processing = false;
 let scheduled = false;
+let draining = false;
+let activeProcessingPromise: Promise<void> | null = null;
+
+export function isWorkerBusy(): boolean {
+  return processing;
+}
+
+export function isWorkerDraining(): boolean {
+  return draining;
+}
 
 export async function enqueueJob(
   db: DbAdapter,
@@ -67,73 +77,178 @@ export async function enqueueDocumentPipeline(
 }
 
 export function scheduleWorkerTick(db: DbAdapter): void {
-  if (scheduled) return;
+  if (draining || scheduled) return;
   scheduled = true;
   setImmediate(() => {
     scheduled = false;
+    if (draining) return;
     void processQueue(db);
   });
 }
 
-export async function recoverStuckJobs(db: DbAdapter): Promise<void> {
-  await db.run(
+export async function stopWorkerAndDrain(timeoutMs = 45_000): Promise<{ drained: boolean }> {
+  draining = true;
+  if (!activeProcessingPromise) {
+    return { drained: true };
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const drained = await Promise.race<boolean>([
+      activeProcessingPromise.then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), Math.max(100, timeoutMs));
+        timer.unref?.();
+      }),
+    ]);
+    return { drained };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function recoverStuckJobs(
+  db: DbAdapter
+): Promise<{ requeuedJobs: number; recoveredDocuments: number }> {
+  draining = false;
+
+  const requeued = await db.run(
     `UPDATE async_jobs SET status = 'queued', error_message = 'Nach Server-Neustart neu eingereiht'
      WHERE status = 'running'`
   );
+  const requeuedJobs = Number(requeued.changes || 0);
+
+  // Recover orphaned non-deleted documents still in 'pending' OCR status without any queued/running job
+  const orphanedDocs = await db.query<{
+    id: number;
+    stored_filename: string | null;
+    ai_categorized: number | null;
+    embedding_json: string | null;
+  }>(
+    `SELECT d.id, d.stored_filename, d.ai_categorized, d.embedding_json
+     FROM documents d
+     WHERE d.deleted_at IS NULL
+       AND d.ocr_status = 'pending'
+       AND NOT EXISTS (
+         SELECT 1 FROM async_jobs j
+         WHERE j.document_id = d.id
+           AND j.status IN ('queued', 'running')
+       )
+     ORDER BY d.id ASC`
+  );
+
+  let recoveredDocuments = 0;
+  if (orphanedDocs.length > 0) {
+    const aiStatus = await getAiRuntimeStatus(db);
+    for (const doc of orphanedDocs) {
+      await db.run(
+        `INSERT INTO async_jobs (document_id, job_type, status, payload_json, result_summary, error_message)
+         VALUES (?, 'ocr_extract', 'queued', '{}', '', 'Nach Server-Neustart automatisch nachgezogen')`,
+        [doc.id]
+      );
+
+      if (aiStatus.enabled) {
+        if (aiStatus.autoCategorize && !doc.ai_categorized) {
+          await db.run(
+            `INSERT INTO async_jobs (document_id, job_type, status, payload_json, result_summary, error_message)
+             VALUES (?, 'ai_categorize', 'queued', '{}', '', '')`,
+            [doc.id]
+          );
+        }
+        if (aiStatus.autoEmbed && !doc.embedding_json) {
+          await db.run(
+            `INSERT INTO async_jobs (document_id, job_type, status, payload_json, result_summary, error_message)
+             VALUES (?, 'ai_embed', 'queued', '{}', '', '')`,
+            [doc.id]
+          );
+        }
+        if (aiStatus.autoCalendarExtract) {
+          const doneCal = await db.get<{ id: number }>(
+            `SELECT id FROM async_jobs
+             WHERE document_id = ? AND job_type = 'ai_calendar_extract' AND status = 'completed'
+             LIMIT 1`,
+            [doc.id]
+          );
+          if (!doneCal) {
+            await db.run(
+              `INSERT INTO async_jobs (document_id, job_type, status, payload_json, result_summary, error_message)
+               VALUES (?, 'ai_calendar_extract', 'queued', '{}', '', '')`,
+              [doc.id]
+            );
+          }
+        }
+      }
+      recoveredDocuments += 1;
+    }
+  }
+
+  if (requeuedJobs > 0 || recoveredDocuments > 0) {
+    console.log(
+      `[worker] Recovery nach Neustart: ${requeuedJobs} unterbrochene(r) Job(s) neu eingereiht, ${recoveredDocuments} verwaiste(s) Dokument(e) wieder aufgenommen.`
+    );
+  }
+
   scheduleWorkerTick(db);
+  return { requeuedJobs, recoveredDocuments };
 }
 
 async function processQueue(db: DbAdapter): Promise<void> {
-  if (processing) return;
+  if (processing || draining) return;
   processing = true;
-  try {
-    while (true) {
-      const nextJob = await db.get<{
-        id: number;
-        document_id: number;
-        job_type: string;
-        attempts: number;
-        max_attempts: number;
-      }>(
-        `SELECT id, document_id, job_type, attempts, max_attempts
-         FROM async_jobs
-         WHERE status = 'queued'
-         ORDER BY id ASC
-         LIMIT 1`
-      );
-      if (!nextJob) break;
 
-      const startMs = Date.now();
-      await db.run(
-        `UPDATE async_jobs
-         SET status = 'running', attempts = attempts + 1, started_at = datetime('now'), error_message = ''
-         WHERE id = ?`,
-        [nextJob.id]
-      );
+  const runLoop = async () => {
+    try {
+      while (!draining) {
+        const nextJob = await db.get<{
+          id: number;
+          document_id: number;
+          job_type: string;
+          attempts: number;
+          max_attempts: number;
+        }>(
+          `SELECT id, document_id, job_type, attempts, max_attempts
+           FROM async_jobs
+           WHERE status = 'queued'
+           ORDER BY id ASC
+           LIMIT 1`
+        );
+        if (!nextJob || draining) break;
 
-      try {
-        const summary = await executeSingleJob(db, nextJob.document_id, nextJob.job_type);
-        const durationMs = Date.now() - startMs;
+        const startMs = Date.now();
         await db.run(
           `UPDATE async_jobs
-           SET status = 'completed', result_summary = ?, duration_ms = ?, completed_at = datetime('now')
+           SET status = 'running', attempts = attempts + 1, started_at = datetime('now'), error_message = ''
            WHERE id = ?`,
-          [summary, durationMs, nextJob.id]
+          [nextJob.id]
         );
-      } catch (err: unknown) {
-        const durationMs = Date.now() - startMs;
-        const message = err instanceof Error ? err.message : 'Unbekannter Verarbeitungsfehler';
-        await db.run(
-          `UPDATE async_jobs
-           SET status = 'failed', error_message = ?, duration_ms = ?, completed_at = datetime('now')
-           WHERE id = ?`,
-          [message.slice(0, 600), durationMs, nextJob.id]
-        );
+
+        try {
+          const summary = await executeSingleJob(db, nextJob.document_id, nextJob.job_type);
+          const durationMs = Date.now() - startMs;
+          await db.run(
+            `UPDATE async_jobs
+             SET status = 'completed', result_summary = ?, duration_ms = ?, completed_at = datetime('now')
+             WHERE id = ?`,
+            [summary, durationMs, nextJob.id]
+          );
+        } catch (err: unknown) {
+          const durationMs = Date.now() - startMs;
+          const message = err instanceof Error ? err.message : 'Unbekannter Verarbeitungsfehler';
+          await db.run(
+            `UPDATE async_jobs
+             SET status = 'failed', error_message = ?, duration_ms = ?, completed_at = datetime('now')
+             WHERE id = ?`,
+            [message.slice(0, 600), durationMs, nextJob.id]
+          );
+        }
       }
+    } finally {
+      processing = false;
+      activeProcessingPromise = null;
     }
-  } finally {
-    processing = false;
-  }
+  };
+
+  activeProcessingPromise = runLoop();
+  await activeProcessingPromise;
 }
 
 async function getOrCreateByName(
