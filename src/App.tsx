@@ -4,6 +4,7 @@ import {
   Calendar,
   FileText,
   FileUp,
+  LayoutDashboard,
   LogOut,
   Mail,
   Menu,
@@ -20,6 +21,7 @@ import {
 } from 'lucide-react';
 import { apiRequest, setAuthToken } from './lib/api';
 import { AuthScreen } from './components/AuthScreen';
+import { DashboardView } from './components/DashboardView';
 import { DocumentsView } from './components/DocumentsView';
 import { SemanticSearchView } from './components/SemanticSearchView';
 import { CalendarView } from './components/CalendarView';
@@ -51,6 +53,7 @@ import {
 } from './types';
 
 type NavKey =
+  | 'dashboard'
   | 'documents'
   | 'search'
   | 'calendar'
@@ -89,6 +92,7 @@ const NAV_ITEMS: Array<{
   label: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
+  { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { key: 'documents', label: 'Dokumente', icon: FileText },
   { key: 'search', label: 'KI-Suche', icon: Search },
   { key: 'calendar', label: 'Kalender', icon: Calendar },
@@ -115,7 +119,7 @@ export default function App() {
 
   const [user, setUser] = useState<AuthUser | null>(null);
   const [ssoError, setSsoError] = useState<string | null>(null);
-  const [activeNav, setActiveNav] = useState<NavKey>('documents');
+  const [activeNav, setActiveNav] = useState<NavKey>('dashboard');
   const [securityInitialSection, setSecurityInitialSection] = useState<SystemSection | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [themeMode, setThemeMode] = useState<ThemeMode>(readStoredThemeMode);
@@ -437,6 +441,8 @@ export default function App() {
     if (!user) return [];
     return NAV_ITEMS.filter((item) => {
       switch (item.key) {
+        case 'dashboard':
+          return canReadDocs || canReadCalendar;
         case 'documents':
         case 'search':
           return canReadDocs;
@@ -742,6 +748,25 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-4 sm:p-6 pb-24 md:pb-6 max-w-[1440px] w-full mx-auto">
+          {activeNav === 'dashboard' && (canReadDocs || canReadCalendar) && (
+            <DashboardView
+              currentUser={user}
+              documents={documents}
+              calendarEvents={calendarEvents}
+              jobs={jobs}
+              trashCount={trashDocuments.length}
+              loading={dataLoading && documents.length === 0}
+              canReadDocs={canReadDocs}
+              canWriteDocs={canWriteDocs}
+              canReadCalendar={canReadCalendar}
+              canReadTrash={canReadDocs || canDeleteDocs}
+              canReadJobs={canReadJobs}
+              onSelectDocument={(id) => setSelectedDocumentId(id)}
+              onOpenUpload={() => setUploadOpen(true)}
+              onNavigate={(tab) => setActiveNav(tab)}
+            />
+          )}
+
           {activeNav === 'documents' && canReadDocs && (
             <DocumentsView
               documents={documents}
@@ -857,17 +882,19 @@ export default function App() {
               const Icon = item.icon;
               const isActive = activeNav === item.key;
               const shortLabel =
-                item.key === 'documents'
-                  ? 'Dokumente'
-                  : item.key === 'search'
-                    ? 'Suche'
-                    : item.key === 'calendar'
-                      ? 'Kalender'
-                      : item.key === 'mail'
-                        ? 'E-Mail'
-                        : item.key === 'jobs'
-                          ? 'Aufgaben'
-                          : item.label;
+                item.key === 'dashboard'
+                  ? 'Dashboard'
+                  : item.key === 'documents'
+                    ? 'Dokumente'
+                    : item.key === 'search'
+                      ? 'Suche'
+                      : item.key === 'calendar'
+                        ? 'Kalender'
+                        : item.key === 'mail'
+                          ? 'E-Mail'
+                          : item.key === 'jobs'
+                            ? 'Aufgaben'
+                            : item.label;
               const count = item.key === 'jobs' ? activeJobCount : 0;
               return (
                 <button
