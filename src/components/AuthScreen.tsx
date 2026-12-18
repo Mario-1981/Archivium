@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Fingerprint, Lock, Globe } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { SetupWizard } from './SetupWizard';
+import { ArchiviumLogo } from './ArchiviumLogo';
 import type { AuthUser, DatabasePublicStatus } from '../types';
 
 interface SsoEntry {
@@ -232,7 +233,8 @@ export function AuthScreen({
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col items-center justify-center px-4 sm:px-6 py-10">
       <main className="w-full max-w-md space-y-6">
-        <div className="text-center">
+        <div className="flex flex-col items-center text-center gap-3">
+          <ArchiviumLogo size="lg" showWordmark={false} />
           <span className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
             Archivium
           </span>

@@ -15,6 +15,7 @@ export default defineConfig(() => {
         includeAssets: [
           'icon.svg',
           'apple-touch-icon.png',
+          'apple-touch-icon-precomposed.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
@@ -58,8 +59,22 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,woff,woff2}'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/pdfjs\//, /^\/assets\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/pdfjs\//, /^\/assets\//, /^\/src\/assets\//],
           runtimeCaching: [
+            {
+              urlPattern: /^\/src\/assets\//i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'brand-assets-cache',
+                expiration: {
+                  maxEntries: 20,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^\/pdfjs\//i,
               handler: 'CacheFirst',

@@ -40,6 +40,7 @@ import { DocumentScannerModal } from './components/DocumentScannerModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PullToRefresh } from './components/PullToRefresh';
+import { ArchiviumLogo } from './components/ArchiviumLogo';
 import {
   type AsyncJobRecord,
   type AuthUser,
@@ -639,7 +640,8 @@ export default function App() {
 
   if (bootLoading || ssoExchanging) {
     return (
-      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center">
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col items-center justify-center gap-4">
+        <ArchiviumLogo size="lg" showWordmark={false} />
         <p className="text-sm text-slate-500 dark:text-slate-400">
           {ssoExchanging ? 'SSO-Anmeldung wird abgeschlossen…' : 'Archivium wird geladen…'}
         </p>
@@ -738,10 +740,8 @@ export default function App() {
           mobileNavOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
         }`}
       >
-        <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
-          <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
-            Archivium
-          </span>
+        <div className="h-14 px-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
+          <ArchiviumLogo size="sm" />
           <button
             type="button"
             onClick={() => setMobileNavOpen(false)}

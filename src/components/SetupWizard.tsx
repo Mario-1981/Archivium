@@ -10,6 +10,7 @@ import {
   Sliders,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { ArchiviumLogo } from './ArchiviumLogo';
 import type { AuthUser, DatabasePublicStatus, MariaDbTestResult } from '../types';
 
 interface SetupWizardProps {
@@ -195,9 +196,7 @@ export function SetupWizard({ initialDbStatus, onCompleted }: SetupWizardProps) 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col justify-between px-6 py-8">
       <header className="max-w-4xl w-full mx-auto flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-4">
-        <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100">
-          Archivium
-        </span>
+        <ArchiviumLogo size="sm" />
         <span className="text-xs text-slate-500 dark:text-slate-400">
           Ersteinrichtungsassistent
         </span>
