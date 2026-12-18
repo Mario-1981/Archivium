@@ -15,7 +15,7 @@ import {
   inspectRowEncryptedSecret,
 } from './secretVault.ts';
 import { storeDocumentFile } from './storage.ts';
-import { resolveEffectiveAppSetting } from './systemVars.ts';
+import { getEffectiveMaxUploadBytes, resolveEffectiveAppSetting } from './systemVars.ts';
 import { enqueueDocumentPipeline } from './worker.ts';
 
 export type ImapSecurityMode = 'tls' | 'starttls' | 'none';
@@ -314,7 +314,6 @@ export interface MailPollResult {
 }
 
 const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
-const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024; // 25 MB
 const MAX_MESSAGES_PER_POLL = 50;
 
 const SUPPORTED_EXTENSIONS = new Set([
@@ -329,6 +328,16 @@ const SUPPORTED_EXTENSIONS = new Set([
   '.md',
   '.csv',
   '.html',
+  '.odt',
+  '.ods',
+  '.odp',
+  '.docx',
+  '.xlsx',
+  '.pptx',
+  '.doc',
+  '.xls',
+  '.ppt',
+  '.rtf',
 ]);
 
 const MIME_TO_EXTENSION: Record<string, string> = {
@@ -342,6 +351,20 @@ const MIME_TO_EXTENSION: Record<string, string> = {
   'text/markdown': '.md',
   'text/csv': '.csv',
   'text/html': '.html',
+  'application/vnd.oasis.opendocument.text': '.odt',
+  'application/vnd.oasis.opendocument.text-template': '.odt',
+  'application/vnd.oasis.opendocument.spreadsheet': '.ods',
+  'application/vnd.oasis.opendocument.spreadsheet-template': '.ods',
+  'application/vnd.oasis.opendocument.presentation': '.odp',
+  'application/vnd.oasis.opendocument.presentation-template': '.odp',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+  'application/msword': '.doc',
+  'application/vnd.ms-excel': '.xls',
+  'application/vnd.ms-powerpoint': '.ppt',
+  'application/rtf': '.rtf',
+  'text/rtf': '.rtf',
 };
 
 // Runtime in-memory cache paired with AES-256-GCM DB persistence in email_accounts.imap_password_enc
@@ -819,10 +842,14 @@ function sanitizeAttachmentFilename(rawName: string | undefined, fallbackMime: s
     : `anhang-${index + 1}${ext}`;
 
   const finalName = path.extname(safeBase).toLowerCase() === ext ? safeBase : `${safeBase}${ext}`;
-  const finalMime =
-    cleanMime && cleanMime !== 'application/octet-stream'
-      ? cleanMime
-      : Object.entries(MIME_TO_EXTENSION).find(([, e]) => e === ext)?.[0] || 'application/octet-stream';
+  const isGenericMime =
+    !cleanMime ||
+    cleanMime === 'application/octet-stream' ||
+    cleanMime === 'application/zip' ||
+    cleanMime === 'application/x-zip-compressed';
+  const finalMime = !isGenericMime
+    ? cleanMime
+    : Object.entries(MIME_TO_EXTENSION).find(([, e]) => e === ext)?.[0] || 'application/octet-stream';
 
   return {
     originalFilename: finalName,
@@ -1307,9 +1334,11 @@ export async function ingestMailItemAsDocuments(
   const createdDocIds: number[] = [];
   let duplicateCount = 0;
 
+  const maxAttachmentBytes = await getEffectiveMaxUploadBytes(db);
+
   const candidateAttachments = (parsed.attachments || []).filter((att) => {
     if (!att.content || att.content.length === 0) return false;
-    if (att.content.length > MAX_ATTACHMENT_BYTES) return false;
+    if (att.content.length > maxAttachmentBytes) return false;
     const isImage = (att.contentType || '').toLowerCase().startsWith('image/');
     // Skip embedded inline logos, tracking pixels, and signature images inside HTML emails
     // so inline HTML invoices without a PDF attachment are properly converted to PDF.

@@ -79,7 +79,37 @@ export type AppSettingEnvKey =
   | 'OCR_LANGUAGE'
   | 'EMAIL_LEDGER_RETENTION_DAYS'
   | 'TRASH_RETENTION_DAYS'
+  | 'MAX_UPLOAD_MB'
   | 'AUTH_LOCAL_LOGIN_ENABLED';
+
+export const DEFAULT_MAX_UPLOAD_MB = 25;
+export const MIN_MAX_UPLOAD_MB = 1;
+export const MAX_MAX_UPLOAD_MB = 500;
+
+export function parseMaxUploadMb(raw?: string | number | null): number {
+  if (raw === null || raw === undefined) return DEFAULT_MAX_UPLOAD_MB;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return DEFAULT_MAX_UPLOAD_MB;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed)) return DEFAULT_MAX_UPLOAD_MB;
+  if (parsed < MIN_MAX_UPLOAD_MB) return MIN_MAX_UPLOAD_MB;
+  if (parsed > MAX_MAX_UPLOAD_MB) return MAX_MAX_UPLOAD_MB;
+  return parsed;
+}
+
+export async function getEffectiveMaxUploadMb(db: DbAdapter): Promise<number> {
+  if (isEnvVarSet('MAX_UPLOAD_MB')) {
+    return parseMaxUploadMb(process.env.MAX_UPLOAD_MB);
+  }
+  const row = await db.get<{ value: string }>('SELECT value FROM app_settings WHERE key = ?', [
+    'max_upload_mb',
+  ]);
+  return parseMaxUploadMb(row?.value);
+}
+
+export async function getEffectiveMaxUploadBytes(db: DbAdapter): Promise<number> {
+  return (await getEffectiveMaxUploadMb(db)) * 1024 * 1024;
+}
 
 const APP_SETTING_KEY_MAP: Record<
   AppSettingEnvKey,
@@ -116,6 +146,7 @@ const APP_SETTING_KEY_MAP: Record<
   OCR_LANGUAGE: { dbKey: 'ocr_language', defaultValue: 'deu+eng' },
   EMAIL_LEDGER_RETENTION_DAYS: { dbKey: 'email_ledger_retention_days', defaultValue: '0' },
   TRASH_RETENTION_DAYS: { dbKey: 'trash_retention_days', defaultValue: '30' },
+  MAX_UPLOAD_MB: { dbKey: 'max_upload_mb', defaultValue: String(DEFAULT_MAX_UPLOAD_MB) },
   AUTH_LOCAL_LOGIN_ENABLED: { dbKey: 'auth_local_login_enabled', defaultValue: 'true' },
 };
 
@@ -270,6 +301,7 @@ export function getAllEnvLocks(): Record<string, boolean> {
     OCR_LANGUAGE: isEnvVarSet('OCR_LANGUAGE'),
     EMAIL_LEDGER_RETENTION_DAYS: isEnvVarSet('EMAIL_LEDGER_RETENTION_DAYS'),
     TRASH_RETENTION_DAYS: isEnvVarSet('TRASH_RETENTION_DAYS'),
+    MAX_UPLOAD_MB: isEnvVarSet('MAX_UPLOAD_MB'),
     OPENAI_API_KEY: isEnvVarSet('OPENAI_API_KEY'),
     OLLAMA_API_KEY: isEnvVarSet('OLLAMA_API_KEY'),
     SSO_CLIENT_SECRET: isEnvVarSet('SSO_CLIENT_SECRET'),
@@ -325,6 +357,7 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
   const ocrLang = resolveEffectiveAppSetting('OCR_LANGUAGE', settings);
   const emailLedgerRetention = resolveEffectiveAppSetting('EMAIL_LEDGER_RETENTION_DAYS', settings);
   const trashRetention = resolveEffectiveAppSetting('TRASH_RETENTION_DAYS', settings);
+  const maxUploadMb = resolveEffectiveAppSetting('MAX_UPLOAD_MB', settings);
 
   const envLockReason = 'Über Server-Umgebungsvariable (ENV) vorgegeben — schreibgeschützt.';
   const secretOnlyReason =
@@ -356,6 +389,22 @@ export async function getSystemVariablesSnapshot(db: DbAdapter): Promise<SystemV
       readOnlyReason: appUrl.lockedByEnv ? envLockReason : null,
       defaultValue: '',
       placeholder: 'https://archiv.firma.de',
+    },
+    {
+      key: 'MAX_UPLOAD_MB',
+      label: 'Maximale Upload-Dateigröße (MB)',
+      description:
+        'Maximale Dateigröße pro Dokument für Web-Upload, Kamera-Scan, HTTPS-Ingest-API, lokalen Ordner-Import und E-Mail-Anhänge (Standard: 25 MB, Bereich: 1–500 MB). Hinweis: Bei Betrieb hinter einem Reverse-Proxy (z. B. Nginx) dort ggf. ebenfalls client_max_body_size erhöhen.',
+      category: 'app',
+      inputType: 'number',
+      value: String(parseMaxUploadMb(maxUploadMb.value)),
+      isSet: true,
+      source: maxUploadMb.source,
+      lockedByEnv: maxUploadMb.lockedByEnv,
+      readOnly: maxUploadMb.lockedByEnv,
+      readOnlyReason: maxUploadMb.lockedByEnv ? envLockReason : null,
+      defaultValue: String(DEFAULT_MAX_UPLOAD_MB),
+      placeholder: '25',
     },
     {
       key: 'AUTH_LOCAL_LOGIN_ENABLED',
@@ -1159,6 +1208,7 @@ export async function updateSystemVariables(
     'OCR_LANGUAGE',
     'EMAIL_LEDGER_RETENTION_DAYS',
     'TRASH_RETENTION_DAYS',
+    'MAX_UPLOAD_MB',
     'AUTH_LOCAL_LOGIN_ENABLED',
   ];
 
@@ -1225,6 +1275,17 @@ export async function updateSystemVariables(
         );
       }
       await upsertAppSetting(db, 'trash_retention_days', String(n));
+      continue;
+    }
+
+    if (envKey === 'MAX_UPLOAD_MB') {
+      const n = strVal === '' ? DEFAULT_MAX_UPLOAD_MB : Number(strVal);
+      if (!Number.isInteger(n) || n < MIN_MAX_UPLOAD_MB || n > MAX_MAX_UPLOAD_MB) {
+        throw new Error(
+          `MAX_UPLOAD_MB muss eine ganze Zahl zwischen ${MIN_MAX_UPLOAD_MB} und ${MAX_MAX_UPLOAD_MB} MB sein.`
+        );
+      }
+      await upsertAppSetting(db, 'max_upload_mb', String(n));
       continue;
     }
 

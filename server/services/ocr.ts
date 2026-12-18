@@ -1,6 +1,11 @@
 import fs from 'node:fs/promises';
 import zlib from 'node:zlib';
 import { createWorker } from 'tesseract.js';
+import {
+  detectOfficeMimeFromBuffer,
+  extractOfficeDocumentText,
+  isOfficeDocument,
+} from './office.ts';
 
 export interface OcrExtractionOutput {
   text: string;
@@ -57,10 +62,11 @@ async function extractPdfTextWithPdfParse(buffer: Buffer): Promise<string> {
 export async function extractDocumentText(
   filePath: string,
   mimeType: string,
-  ocrLanguage = 'deu+eng'
+  ocrLanguage = 'deu+eng',
+  originalFilename?: string
 ): Promise<OcrExtractionOutput> {
   const buffer = await fs.readFile(filePath);
-  return extractDocumentTextFromBuffer(buffer, mimeType, ocrLanguage);
+  return extractDocumentTextFromBuffer(buffer, mimeType, ocrLanguage, originalFilename || filePath);
 }
 
 export interface ExtractedPdfPageImage {
@@ -380,8 +386,32 @@ export async function extractEmbeddedImagesFromPdf(
 export async function extractDocumentTextFromBuffer(
   buffer: Buffer,
   mimeType: string,
-  ocrLanguage = 'deu+eng'
+  ocrLanguage = 'deu+eng',
+  originalFilename?: string
 ): Promise<OcrExtractionOutput> {
+  const detectedOfficeMime = detectOfficeMimeFromBuffer(buffer);
+  if (detectedOfficeMime || isOfficeDocument(mimeType, originalFilename)) {
+    try {
+      const officeRes = extractOfficeDocumentText(
+        buffer,
+        detectedOfficeMime || mimeType,
+        originalFilename
+      );
+      return {
+        text: officeRes.text,
+        engine: officeRes.engine,
+        confidence: officeRes.confidence,
+      };
+    } catch (err) {
+      console.warn('Office document text extraction failed:', err);
+      return {
+        text: '',
+        engine: 'office-extract-failed',
+        confidence: 0,
+      };
+    }
+  }
+
   if (
     mimeType.startsWith('text/') ||
     mimeType === 'application/json' ||

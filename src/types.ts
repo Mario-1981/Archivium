@@ -670,6 +670,7 @@ export interface LocalLoginPolicy {
 
 export interface SystemSettingsPayload {
   restricted?: boolean;
+  maxUploadMb?: number;
   db?: DatabasePublicStatus;
   storage?: StoragePublicStatus;
   secretVault?: SecretVaultStatus;
@@ -739,6 +740,7 @@ export interface SystemSettingsPayload {
     ai_embedding_max_tokens?: number;
     ai_truncate_strategy?: 'head_tail' | 'head';
     app_url?: string;
+    max_upload_mb?: number;
     auth_local_login_enabled?: boolean;
     email_ledger_retention_days?: number;
     trash_retention_days?: number;

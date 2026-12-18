@@ -10,6 +10,7 @@ import {
   storeDocumentFile,
 } from './storage.ts';
 import { decryptPdfBufferWithPassword, inspectPdfProtection } from './pdfProtection.ts';
+import { getOfficeFormatLabel, isOfficeDocument } from './office.ts';
 
 export { ARCHIVES_DIR, UPLOADS_DIR };
 
@@ -306,9 +307,14 @@ export async function generateSearchableArchivePdf(
     let page = pdfDoc.addPage([pageWidth, pageHeight]);
     let y = pageHeight - margin;
 
+    const officeFormatLabel = isOfficeDocument(doc.mime_type, doc.original_filename)
+      ? getOfficeFormatLabel(doc.mime_type, doc.original_filename)
+      : null;
+
     // Archival Header Block
     const metaLine = [
       doc.archive_serial_number,
+      officeFormatLabel,
       doc.document_type_name || null,
       doc.correspondent_name || null,
       doc.document_date || null,
@@ -354,13 +360,17 @@ export async function generateSearchableArchivePdf(
         page = pdfDoc.addPage([pageWidth, pageHeight]);
         y = pageHeight - margin;
       }
-      if (line.trim()) {
+      const trimmedLine = line.trim();
+      if (trimmedLine) {
+        const isSectionHeader =
+          (trimmedLine.startsWith('=== ') && trimmedLine.endsWith(' ===')) ||
+          trimmedLine === '[Notizen]';
         page.drawText(line, {
           x: margin,
           y,
-          size: 10.5,
-          font: fontRegular,
-          color: rgb(0.12, 0.16, 0.23),
+          size: isSectionHeader ? 11 : 10.5,
+          font: isSectionHeader ? fontBold : fontRegular,
+          color: isSectionHeader ? rgb(0.06, 0.46, 0.43) : rgb(0.12, 0.16, 0.23),
         });
       }
       y -= lineStep;

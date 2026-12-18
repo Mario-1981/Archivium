@@ -702,6 +702,7 @@ export default function App() {
   }
 
   const aiEnabled = systemSettings?.ai.enabled ?? false;
+  const maxUploadMb = systemSettings?.maxUploadMb ?? systemSettings?.settings?.max_upload_mb ?? 25;
 
   const exactDuplicateCount = (() => {
     const counts = new Map<string, number>();
@@ -1080,6 +1081,7 @@ export default function App() {
           {activeNav === 'account' && (
             <UserSettingsView
               user={user}
+              maxUploadMb={maxUploadMb}
               onRefreshAll={() => void loadWorkspaceData()}
             />
           )}
@@ -1180,6 +1182,7 @@ export default function App() {
           currentUserId={user.id}
           canAssign={canAssignDocs}
           aiEnabled={aiEnabled}
+          maxUploadMb={maxUploadMb}
           initialFile={pendingScan?.file ?? null}
           initialTitle={pendingScan?.suggestedTitle ?? null}
           initialPageCount={pendingScan?.pageCount ?? null}

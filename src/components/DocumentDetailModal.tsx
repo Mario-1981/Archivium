@@ -92,6 +92,66 @@ function buildArchiveDownloadName(originalFilename: string, asn: string): string
   return `${base}-archiv-ocr.pdf`;
 }
 
+function getOfficeFormatLabel(mimeType?: string | null, filename?: string | null): string | null {
+  const cleanMime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  const lowerName = (filename || '').toLowerCase();
+  const extMatch = /\.([a-z0-9]+)$/.exec(lowerName);
+  const ext = extMatch ? `.${extMatch[1]}` : '';
+
+  if (
+    cleanMime === 'application/vnd.oasis.opendocument.text' ||
+    cleanMime === 'application/vnd.oasis.opendocument.text-template' ||
+    ext === '.odt'
+  ) {
+    return 'LibreOffice Writer (.odt)';
+  }
+  if (
+    cleanMime === 'application/vnd.oasis.opendocument.spreadsheet' ||
+    cleanMime === 'application/vnd.oasis.opendocument.spreadsheet-template' ||
+    ext === '.ods'
+  ) {
+    return 'LibreOffice Calc (.ods)';
+  }
+  if (
+    cleanMime === 'application/vnd.oasis.opendocument.presentation' ||
+    cleanMime === 'application/vnd.oasis.opendocument.presentation-template' ||
+    ext === '.odp'
+  ) {
+    return 'LibreOffice Impress (.odp)';
+  }
+  if (
+    cleanMime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    ext === '.docx'
+  ) {
+    return 'Microsoft Word (.docx)';
+  }
+  if (
+    cleanMime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+    ext === '.xlsx'
+  ) {
+    return 'Microsoft Excel (.xlsx)';
+  }
+  if (
+    cleanMime === 'application/vnd.openxmlformats-officedocument.presentationml.presentation' ||
+    ext === '.pptx'
+  ) {
+    return 'Microsoft PowerPoint (.pptx)';
+  }
+  if (cleanMime === 'application/msword' || ext === '.doc') {
+    return 'Microsoft Word (.doc)';
+  }
+  if (cleanMime === 'application/vnd.ms-excel' || ext === '.xls') {
+    return 'Microsoft Excel (.xls)';
+  }
+  if (cleanMime === 'application/vnd.ms-powerpoint' || ext === '.ppt') {
+    return 'Microsoft PowerPoint (.ppt)';
+  }
+  if (cleanMime === 'application/rtf' || cleanMime === 'text/rtf' || ext === '.rtf') {
+    return 'Rich Text Format (.rtf)';
+  }
+  return null;
+}
+
 export function DocumentDetailModal({
   documentId,
   isRead,
@@ -145,6 +205,7 @@ export function DocumentDetailModal({
   const activeObjectUrlRef = useRef<string | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
   const previewRequestSeqRef = useRef<number>(0);
+  const userSelectedVariantRef = useRef<boolean>(false);
 
   // Editable fields
   const [title, setTitle] = useState('');
@@ -221,6 +282,17 @@ export function DocumentDetailModal({
       setDoc(data.document);
       setJobs(data.jobs);
       setEvents(data.events);
+      const docOfficeLabel = getOfficeFormatLabel(
+        data.document.mime_type,
+        data.document.original_filename
+      );
+      if (
+        docOfficeLabel &&
+        !userSelectedVariantRef.current &&
+        (data.document.archive_filename || data.document.ocr_status !== 'pending')
+      ) {
+        setPreviewVariant('archive');
+      }
       if (!silent || tab !== 'meta') {
         setTitle(data.document.title);
         setCorrespondentId(data.document.correspondent_id ? String(data.document.correspondent_id) : '');
@@ -248,6 +320,7 @@ export function DocumentDetailModal({
   }
 
   useEffect(() => {
+    userSelectedVariantRef.current = false;
     setPreviewVariant('original');
     void loadDetail(false);
   }, [documentId]);
@@ -932,7 +1005,10 @@ export function DocumentDetailModal({
                   <div className="inline-flex items-center p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded-md shrink-0">
                     <button
                       type="button"
-                      onClick={() => setPreviewVariant('original')}
+                      onClick={() => {
+                        userSelectedVariantRef.current = true;
+                        setPreviewVariant('original');
+                      }}
                       className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
                         previewVariant === 'original'
                           ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
@@ -943,7 +1019,10 @@ export function DocumentDetailModal({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setPreviewVariant('archive')}
+                      onClick={() => {
+                        userSelectedVariantRef.current = true;
+                        setPreviewVariant('archive');
+                      }}
                       className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
                         previewVariant === 'archive'
                           ? 'bg-white dark:bg-slate-900 text-teal-800 dark:text-teal-300 shadow-xs'
@@ -968,7 +1047,9 @@ export function DocumentDetailModal({
                       {previewVariant === 'archive'
                         ? 'application/pdf · OCR-Textebene'
                         : previewHasFile
-                          ? previewMime || doc.mime_type
+                          ? getOfficeFormatLabel(previewMime || doc.mime_type, doc.original_filename) ||
+                            previewMime ||
+                            doc.mime_type
                           : 'Archivtext-Vorschau'}
                     </span>
                   </div>
@@ -1160,35 +1241,76 @@ export function DocumentDetailModal({
                   </div>
                 </div>
               ) : (
-                <div className="p-10 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-center space-y-3">
-                  <FileText className="w-8 h-8 text-slate-400 mx-auto" />
-                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                    Direkte Vorschau für diesen Dateityp nicht verfügbar
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Dateityp: {previewMime || doc.mime_type} · {formatBytes(doc.file_size)}
-                  </p>
-                  {effectiveCanDownload && (
-                    <div className="flex flex-wrap items-center justify-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleDownload('original')}
-                        className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        Originaldatei herunterladen
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDownload('archive')}
-                        className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <FileSearch className="w-3.5 h-3.5" />
-                        Archiv-PDF (OCR) herunterladen
-                      </button>
+                (() => {
+                  const officeLabel = getOfficeFormatLabel(
+                    previewMime || doc.mime_type,
+                    doc.original_filename
+                  );
+                  const isExtractingNow =
+                    doc.ocr_status === 'pending' &&
+                    jobs.some(
+                      (j) =>
+                        j.job_type === 'ocr_extract' &&
+                        (j.status === 'queued' || j.status === 'running')
+                    );
+                  return (
+                    <div className="p-8 sm:p-10 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-center space-y-3">
+                      <FileText className="w-8 h-8 text-teal-700 dark:text-teal-400 mx-auto" />
+                      <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                        {officeLabel
+                          ? isExtractingNow
+                            ? `${officeLabel} — Text & Archiv-PDF werden gerade erstellt…`
+                            : `${officeLabel} — Originaldatei`
+                          : 'Direkte Vorschau für diesen Dateityp nicht verfügbar'}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {officeLabel
+                          ? `${officeLabel} · ${formatBytes(doc.file_size)}`
+                          : `Dateityp: ${previewMime || doc.mime_type} · ${formatBytes(doc.file_size)}`}
+                      </p>
+                      {officeLabel && !isExtractingNow && (
+                        <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                          Für die direkte Ansicht im Browser und auf dem iPhone steht die automatisch erzeugte Archiv-PDF zur Verfügung.
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                        {previewVariant === 'original' && !isExtractingNow && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              userSelectedVariantRef.current = true;
+                              setPreviewVariant('archive');
+                            }}
+                            className="px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            Archiv-PDF anzeigen
+                          </button>
+                        )}
+                        {effectiveCanDownload && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleDownload('original')}
+                              className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              Originaldatei herunterladen
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDownload('archive')}
+                              className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <FileSearch className="w-3.5 h-3.5" />
+                              Archiv-PDF herunterladen
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
-                  )}
-                </div>
+                  );
+                })()
               )}
             </div>
           ) : tab === 'meta' ? (

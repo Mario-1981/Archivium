@@ -24,6 +24,12 @@ import {
   removeArchivePdfFile,
 } from './server/services/archivePdf.ts';
 import {
+  detectOfficeMimeFromBuffer,
+  OFFICE_EXT_BY_MIME,
+  OFFICE_EXTENSIONS,
+  OFFICE_MIME_BY_EXT,
+} from './server/services/office.ts';
+import {
   addUserPdfPassword,
   decryptPdfBufferWithPassword,
   deleteUserPdfPassword,
@@ -136,9 +142,14 @@ import {
 import { seedInitialWorkspaceData } from './server/seed.ts';
 import { getRustBackendStarterBundle } from './server/rustTemplate.ts';
 import {
+  MAX_MAX_UPLOAD_MB,
+  MIN_MAX_UPLOAD_MB,
   getAllEnvLocks,
+  getEffectiveMaxUploadBytes,
+  getEffectiveMaxUploadMb,
   getLocalLoginPolicy,
   getSystemVariablesSnapshot,
+  parseMaxUploadMb,
   resolveEffectiveAppSetting,
   resolveLocalLoginPolicyFromSettings,
   updateSystemVariables,
@@ -218,6 +229,7 @@ const ALLOWED_EXTENSIONS = new Set([
   '.md',
   '.csv',
   '.json',
+  ...OFFICE_EXTENSIONS,
 ]);
 
 const SAFE_INLINE_PREVIEW_MIMES = new Set([
@@ -232,20 +244,21 @@ const SAFE_INLINE_PREVIEW_MIMES = new Set([
   'application/json',
 ]);
 
-const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
-
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: {
-    fileSize: MAX_UPLOAD_BYTES,
-    files: 1,
-  },
-});
-
-const uploadMiddleware = upload.any();
+function createUploadMiddleware(maxUploadBytes: number) {
+  return multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: maxUploadBytes,
+      files: 1,
+    },
+  }).any();
+}
 
 function inferMimeFromFilename(filename: string, fallback = 'application/octet-stream'): string {
   const ext = path.extname(filename || '').toLowerCase();
+  if (OFFICE_MIME_BY_EXT[ext]) {
+    return OFFICE_MIME_BY_EXT[ext];
+  }
   switch (ext) {
     case '.pdf':
       return 'application/pdf';
@@ -273,6 +286,9 @@ function inferMimeFromFilename(filename: string, fallback = 'application/octet-s
 
 function inferExtFromMime(mime: string): string {
   const clean = (mime || '').toLowerCase().split(';')[0].trim();
+  if (OFFICE_EXT_BY_MIME[clean]) {
+    return OFFICE_EXT_BY_MIME[clean];
+  }
   switch (clean) {
     case 'application/pdf':
       return '.pdf';
@@ -330,6 +346,11 @@ function detectMimeFromMagicBytes(buf: Buffer): string | null {
     buf.subarray(8, 12).toString('ascii') === 'WEBP'
   ) {
     return 'image/webp';
+  }
+  // LibreOffice / OpenDocument (ODT/ODS/ODP), Microsoft Office OOXML (DOCX/XLSX/PPTX), RTF
+  const officeMime = detectOfficeMimeFromBuffer(buf);
+  if (officeMime) {
+    return officeMime;
   }
   return null;
 }
@@ -2527,59 +2548,76 @@ async function startServer(): Promise<void> {
     res.json({ documents });
   });
 
-  const uploadJsonParser = express.json({ limit: '36mb' });
-  const uploadRawParser = express.raw({
-    type: () => true,
-    limit: MAX_UPLOAD_BYTES,
-  });
-
   const parseDocumentUploadBody = (req: Request, res: Response, next: NextFunction): void => {
-    const ct = (req.headers['content-type'] || '').toLowerCase();
-    if (ct.includes('multipart/form-data')) {
-      uploadMiddleware(req, res, (err: unknown) => {
+    void (async () => {
+      const maxUploadMb = await getEffectiveMaxUploadMb(db);
+      const maxUploadBytes = maxUploadMb * 1024 * 1024;
+      const ct = (req.headers['content-type'] || '').toLowerCase();
+
+      if (ct.includes('multipart/form-data')) {
+        const dynamicUpload = createUploadMiddleware(maxUploadBytes);
+        dynamicUpload(req, res, (err: unknown) => {
+          if (err) {
+            if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+              res
+                .status(413)
+                .json({ error: `Datei überschreitet das Maximum von ${maxUploadMb} MB.` });
+              return;
+            }
+            if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_COUNT') {
+              res.status(400).json({ error: 'Bitte genau eine Datei pro Anfrage senden.' });
+              return;
+            }
+            res.status(400).json({
+              error: err instanceof Error ? err.message : 'Ungültiger Datei-Upload.',
+            });
+            return;
+          }
+          next();
+        });
+        return;
+      }
+
+      if (ct.includes('application/json')) {
+        const jsonLimitMb = Math.ceil(maxUploadMb * 1.4) + 2;
+        const uploadJsonParser = express.json({ limit: `${jsonLimitMb}mb` });
+        uploadJsonParser(req, res, (err: unknown) => {
+          if (err) {
+            res.status(400).json({
+              error: `Ungültiger oder zu großer JSON-Payload (max. ${maxUploadMb} MB Datei).`,
+            });
+            return;
+          }
+          next();
+        });
+        return;
+      }
+
+      const uploadRawParser = express.raw({
+        type: () => true,
+        limit: maxUploadBytes,
+      });
+      uploadRawParser(req, res, (err: unknown) => {
         if (err) {
-          if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
-            res.status(413).json({ error: 'Datei überschreitet das Maximum von 25 MB.' });
-            return;
-          }
-          if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_COUNT') {
-            res.status(400).json({ error: 'Bitte genau eine Datei pro Anfrage senden.' });
-            return;
-          }
-          res.status(400).json({
-            error: err instanceof Error ? err.message : 'Ungültiger Datei-Upload.',
+          const status =
+            typeof err === 'object' &&
+            err !== null &&
+            'status' in err &&
+            Number((err as { status?: unknown }).status) === 413
+              ? 413
+              : 400;
+          res.status(status).json({
+            error:
+              status === 413
+                ? `Datei überschreitet das Maximum von ${maxUploadMb} MB.`
+                : 'Ungültiger Datei-Payload beim Upload.',
           });
           return;
         }
         next();
       });
-      return;
-    }
-    if (ct.includes('application/json')) {
-      uploadJsonParser(req, res, (err: unknown) => {
-        if (err) {
-          res.status(400).json({ error: 'Ungültiger oder zu großer JSON-Payload (max. 25 MB Datei).' });
-          return;
-        }
-        next();
-      });
-      return;
-    }
-    uploadRawParser(req, res, (err: unknown) => {
-      if (err) {
-        const status =
-          typeof err === 'object' && err !== null && 'status' in err && Number((err as { status?: unknown }).status) === 413
-            ? 413
-            : 400;
-        res.status(status).json({
-          error:
-            status === 413
-              ? 'Datei überschreitet das Maximum von 25 MB.'
-              : 'Ungültiger Datei-Payload beim Upload.',
-        });
-        return;
-      }
-      next();
+    })().catch((err) => {
+      next(err);
     });
   };
 
@@ -2695,10 +2733,15 @@ async function startServer(): Promise<void> {
             .replace(/[\r\n\0]/g, '')
             .slice(0, 240);
           const magicMime = detectMimeFromMagicBytes(uploadedFile.buffer);
-          mimeType =
-            uploadedFile.mimetype && uploadedFile.mimetype !== 'application/octet-stream'
-              ? uploadedFile.mimetype.toLowerCase().split(';')[0].trim()
-              : magicMime || inferMimeFromFilename(originalFilename, 'application/octet-stream');
+          const uploadedMime = (uploadedFile.mimetype || '').toLowerCase().split(';')[0].trim();
+          const isGenericUploadedMime =
+            !uploadedMime ||
+            uploadedMime === 'application/octet-stream' ||
+            uploadedMime === 'application/zip' ||
+            uploadedMime === 'application/x-zip-compressed';
+          mimeType = !isGenericUploadedMime
+            ? uploadedMime
+            : magicMime || inferMimeFromFilename(originalFilename, uploadedMime || 'application/octet-stream');
           const ext = path.extname(originalFilename).toLowerCase();
           const fallbackExt = inferExtFromMime(mimeType);
           safeExt = ALLOWED_EXTENSIONS.has(ext)
@@ -2708,16 +2751,24 @@ async function startServer(): Promise<void> {
               : '.bin';
           fileBufferToStore = uploadedFile.buffer;
         } else if (rawBinaryBuffer) {
-          if (rawBinaryBuffer.length > MAX_UPLOAD_BYTES) {
-            res.status(413).json({ error: 'Datei überschreitet das Maximum von 25 MB.' });
+          const maxUploadMb = await getEffectiveMaxUploadMb(db);
+          const maxUploadBytes = maxUploadMb * 1024 * 1024;
+          if (rawBinaryBuffer.length > maxUploadBytes) {
+            res.status(413).json({ error: `Datei überschreitet das Maximum von ${maxUploadMb} MB.` });
             return;
           }
           const rawCt = (req.headers['content-type'] || '').toLowerCase().split(';')[0].trim();
           const hintedFilename = extractFilenameFromHeadersOrQuery(req);
           const magicMime = detectMimeFromMagicBytes(rawBinaryBuffer);
+          const isGenericRawCt =
+            !rawCt ||
+            rawCt === 'application/octet-stream' ||
+            rawCt === 'application/x-www-form-urlencoded' ||
+            rawCt === 'application/zip' ||
+            rawCt === 'application/x-zip-compressed';
           mimeType =
             magicMime ||
-            (rawCt && rawCt !== 'application/octet-stream' && rawCt !== 'application/x-www-form-urlencoded'
+            (!isGenericRawCt
               ? rawCt
               : inferMimeFromFilename(hintedFilename, 'application/octet-stream'));
           const extFromHint = path.extname(hintedFilename).toLowerCase();
@@ -2744,23 +2795,38 @@ async function startServer(): Promise<void> {
           res.status(400).json({ error: 'Die übermittelte Base64-Datei ist leer.' });
           return;
         }
-        if (buf.length > MAX_UPLOAD_BYTES) {
-          res.status(413).json({ error: 'Datei überschreitet das Maximum von 25 MB.' });
+        const maxUploadMb = await getEffectiveMaxUploadMb(db);
+        const maxUploadBytes = maxUploadMb * 1024 * 1024;
+        if (buf.length > maxUploadBytes) {
+          res.status(413).json({ error: `Datei überschreitet das Maximum von ${maxUploadMb} MB.` });
           return;
         }
 
+        const magicMime = detectMimeFromMagicBytes(buf);
         const requestedName =
           typeof body.filename === 'string' && body.filename.trim()
             ? path.basename(body.filename.trim()).slice(0, 240)
-            : `${titleInput || asn}.pdf`;
+            : `${titleInput || asn}${inferExtFromMime(magicMime || 'application/pdf') === '.bin' ? '.pdf' : inferExtFromMime(magicMime || 'application/pdf')}`;
         const ext = path.extname(requestedName).toLowerCase();
-        safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : '.bin';
+        const fallbackExt = magicMime ? inferExtFromMime(magicMime) : '.bin';
+        safeExt = ALLOWED_EXTENSIONS.has(ext)
+          ? ext
+          : ALLOWED_EXTENSIONS.has(fallbackExt)
+            ? fallbackExt
+            : '.bin';
         originalFilename = requestedName;
         const requestedMime =
           typeof body.mimeType === 'string' && body.mimeType.trim()
-            ? body.mimeType.trim().toLowerCase()
+            ? body.mimeType.trim().toLowerCase().split(';')[0].trim()
             : dataUriMatch?.[1]?.toLowerCase() || '';
-        mimeType = requestedMime || inferMimeFromFilename(originalFilename, 'application/octet-stream');
+        const isGenericReqMime =
+          !requestedMime ||
+          requestedMime === 'application/octet-stream' ||
+          requestedMime === 'application/zip' ||
+          requestedMime === 'application/x-zip-compressed';
+        mimeType = !isGenericReqMime
+          ? requestedMime
+          : magicMime || inferMimeFromFilename(originalFilename, 'application/octet-stream');
         fileBufferToStore = buf;
       } else {
         checksum = crypto.createHash('sha256').update(textContent).digest('hex').slice(0, 16);
@@ -3002,15 +3068,16 @@ async function startServer(): Promise<void> {
   );
 
   // Simple HTTPS Document Ingest API — always assigns incoming documents to the authenticated user
-  app.get('/api/v1/ingest/ping', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/v1/ingest/ping', requireAuth, async (req: AuthedRequest, res) => {
     const canUpload =
       hasPermission(req.user!, 'documents.write') ||
       hasPermission(req.user!, 'documents.manage_all');
+    const maxUploadMb = await getEffectiveMaxUploadMb(db);
     res.json({
       ok: true,
       endpoint: '/api/v1/ingest',
       acceptedMethods: ['POST', 'PUT'],
-      maxUploadMb: Math.round(MAX_UPLOAD_BYTES / (1024 * 1024)),
+      maxUploadMb,
       canUpload,
       user: {
         id: req.user!.id,
@@ -7469,11 +7536,13 @@ async function startServer(): Promise<void> {
     const canManageSettings = hasPermission(req.user!, 'settings.manage');
     const canManageAi = hasPermission(req.user!, 'ai.manage');
     const ai = await getAiRuntimeStatus(db);
+    const maxUploadMb = await getEffectiveMaxUploadMb(db);
 
-    // Non-admin users only receive whether AI features are enabled — no internal DB/host/URL details
+    // Non-admin users only receive whether AI features are enabled & upload limit — no internal DB/host/URL details
     if (!canManageSettings && !canManageAi) {
       res.json({
         restricted: true,
+        maxUploadMb,
         ai: {
           enabled: ai.enabled,
           provider: ai.enabled ? ai.provider : 'unconfigured',
@@ -7497,6 +7566,7 @@ async function startServer(): Promise<void> {
     const secretVault = getSecretVaultStatus();
     const localLogin = canManageSettings ? resolveLocalLoginPolicyFromSettings(settings) : undefined;
     res.json({
+      maxUploadMb,
       db: canManageSettings ? getDatabasePublicStatus() : undefined,
       storage,
       secretVault,
@@ -7537,6 +7607,7 @@ async function startServer(): Promise<void> {
         ai_embedding_max_tokens: ai.embeddingMaxTokens,
         ai_truncate_strategy: ai.truncateStrategy,
         app_url: canManageSettings ? resolveEffectiveAppSetting('APP_URL', settings).value : '',
+        max_upload_mb: parseMaxUploadMb(resolveEffectiveAppSetting('MAX_UPLOAD_MB', settings).value),
         auth_local_login_enabled: localLogin?.enabled,
         email_ledger_retention_days: canManageSettings
           ? parseEmailLedgerRetentionDays(
@@ -8029,9 +8100,10 @@ async function startServer(): Promise<void> {
     requirePermission('documents.manage_all'),
     async (_req, res) => {
       try {
+        const maxUploadBytes = await getEffectiveMaxUploadBytes(db);
         const inspection = await inspectLocalImportDirectory(db, {
           allowedExtensions: ALLOWED_EXTENSIONS,
-          maxFileBytes: MAX_UPLOAD_BYTES,
+          maxFileBytes: maxUploadBytes,
           ensureDefaultDir: true,
         });
         res.json({ inspection });
@@ -8079,9 +8151,10 @@ async function startServer(): Promise<void> {
         }
 
         await saveConfiguredLocalImportDir(db, trimmedPath);
+        const maxUploadBytes = await getEffectiveMaxUploadBytes(db);
         const inspection = await inspectLocalImportDirectory(db, {
           allowedExtensions: ALLOWED_EXTENSIONS,
-          maxFileBytes: MAX_UPLOAD_BYTES,
+          maxFileBytes: maxUploadBytes,
           ensureDefaultDir: true,
         });
         res.json({ ok: true, inspection });
@@ -8135,9 +8208,10 @@ async function startServer(): Promise<void> {
           return;
         }
 
+        const maxUploadBytes = await getEffectiveMaxUploadBytes(db);
         const inspection = await inspectLocalImportDirectory(db, {
           allowedExtensions: ALLOWED_EXTENSIONS,
-          maxFileBytes: MAX_UPLOAD_BYTES,
+          maxFileBytes: maxUploadBytes,
           ensureDefaultDir: true,
         });
 
@@ -8195,13 +8269,13 @@ async function startServer(): Promise<void> {
               errors.push(`„${entry.name}“ ist keine reguläre Datei und wurde übersprungen.`);
               continue;
             }
-            if (liveStat.size <= 0 || liveStat.size > MAX_UPLOAD_BYTES) {
+            if (liveStat.size <= 0 || liveStat.size > maxUploadBytes) {
               errors.push(`„${entry.name}“ hat eine unzulässige Dateigröße und wurde übersprungen.`);
               continue;
             }
 
             let fileBufferToStore: Buffer = await fs.promises.readFile(fullPath);
-            if (fileBufferToStore.length === 0 || fileBufferToStore.length > MAX_UPLOAD_BYTES) {
+            if (fileBufferToStore.length === 0 || fileBufferToStore.length > maxUploadBytes) {
               errors.push(`„${entry.name}“ konnte aufgrund der Dateigröße nicht importiert werden.`);
               continue;
             }
@@ -8323,7 +8397,7 @@ async function startServer(): Promise<void> {
 
         const afterInspection = await inspectLocalImportDirectory(db, {
           allowedExtensions: ALLOWED_EXTENSIONS,
-          maxFileBytes: MAX_UPLOAD_BYTES,
+          maxFileBytes: maxUploadBytes,
           ensureDefaultDir: true,
         });
 
@@ -8400,11 +8474,27 @@ async function startServer(): Promise<void> {
               'Papierkorb-Aufbewahrungsdauer muss 0 (niemals automatisch löschen) oder zwischen 1 und 3650 Tagen liegen.',
           })
           .optional(),
+        max_upload_mb: z.coerce
+          .number()
+          .int()
+          .min(MIN_MAX_UPLOAD_MB)
+          .max(MAX_MAX_UPLOAD_MB)
+          .optional(),
         auth_local_login_enabled: z.boolean().optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: 'Ungültige Einstellungen.' });
+        return;
+      }
+
+      if (
+        parsed.data.max_upload_mb !== undefined &&
+        !hasPermission(req.user!, 'settings.manage')
+      ) {
+        res.status(403).json({
+          error: 'Nur Administratoren (settings.manage) dürfen das Upload-Limit ändern.',
+        });
         return;
       }
 
@@ -8465,6 +8555,7 @@ async function startServer(): Promise<void> {
         ai_truncate_strategy: 'AI_TRUNCATE_STRATEGY',
         email_ledger_retention_days: 'EMAIL_LEDGER_RETENTION_DAYS',
         trash_retention_days: 'TRASH_RETENTION_DAYS',
+        max_upload_mb: 'MAX_UPLOAD_MB',
         auth_local_login_enabled: 'AUTH_LOCAL_LOGIN_ENABLED',
       };
       const skippedEnvLocked: string[] = [];

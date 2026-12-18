@@ -403,7 +403,12 @@ async function executeSingleJob(
 
     const settings = await getSettingMap(db);
     const ocrLang = resolveEffectiveAppSetting('OCR_LANGUAGE', settings).value;
-    const ocrOut = await extractDocumentTextFromBuffer(fileBuffer, doc.mime_type, ocrLang);
+    const ocrOut = await extractDocumentTextFromBuffer(
+      fileBuffer,
+      doc.mime_type,
+      ocrLang,
+      doc.original_filename
+    );
 
     let finalText = ocrOut.text.trim();
     let finalEngine = ocrOut.engine;

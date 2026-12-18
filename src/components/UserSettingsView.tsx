@@ -29,6 +29,7 @@ import {
 
 interface UserSettingsViewProps {
   user: AuthUser;
+  maxUploadMb?: number;
   onRefreshAll: () => void;
 }
 
@@ -50,7 +51,11 @@ function bufferToBase64Url(buf: ArrayBuffer): string {
 
 type AccountTab = 'profile' | '2fa' | 'passkeys' | 'apikeys' | 'pdf_passwords';
 
-export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) {
+export function UserSettingsView({
+  user,
+  maxUploadMb = 25,
+  onRefreshAll,
+}: UserSettingsViewProps) {
   const [tab, setTab] = useState<AccountTab>('profile');
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -1311,7 +1316,7 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
                     <label className="px-2.5 py-1.5 text-[11px] font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md flex items-center gap-1 cursor-pointer">
                       <input
                         type="file"
-                        accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,application/pdf,image/*"
+                        accept=".pdf,.odt,.ods,.odp,.docx,.xlsx,.pptx,.doc,.xls,.ppt,.rtf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,application/pdf,image/*"
                         disabled={testingIngest}
                         onChange={(e) => void handleTestFileIngest(e)}
                         className="hidden"
@@ -1445,7 +1450,7 @@ export function UserSettingsView({ user, onRefreshAll }: UserSettingsViewProps) 
                 <code className="font-mono">title</code> (<code className="font-mono">X-Document-Title</code>),{' '}
                 <code className="font-mono">documentDate</code> (JJJJ-MM-TT),{' '}
                 <code className="font-mono">pdfPassword</code> (<code className="font-mono">X-Pdf-Password</code>, einmalig),{' '}
-                <code className="font-mono">runAi</code> (true/false) · Max. 25 MB; Eigentümer ist auf{' '}
+                <code className="font-mono">runAi</code> (true/false) · Max. {maxUploadMb} MB; Eigentümer ist auf{' '}
                 <code className="font-mono">/api/v1/ingest</code> immer fest der Inhaber des API-Keys.
               </p>
             </div>

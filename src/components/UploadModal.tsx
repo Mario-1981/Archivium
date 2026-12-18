@@ -28,6 +28,7 @@ interface UploadModalProps {
   currentUserId: number;
   canAssign: boolean;
   aiEnabled: boolean;
+  maxUploadMb?: number;
   initialFile?: File | null;
   initialTitle?: string | null;
   initialPageCount?: number | null;
@@ -45,7 +46,7 @@ interface QueuedFileItem {
   errorMessage?: string;
 }
 
-const MAX_FILE_BYTES = 25 * 1024 * 1024;
+const DEFAULT_MAX_UPLOAD_MB = 25;
 
 function formatFileSize(bytes: number): string {
   if (bytes >= 1024 * 1024) {
@@ -71,6 +72,7 @@ export function UploadModal({
   currentUserId,
   canAssign,
   aiEnabled,
+  maxUploadMb = DEFAULT_MAX_UPLOAD_MB,
   initialFile = null,
   initialTitle = null,
   initialPageCount = null,
@@ -274,12 +276,17 @@ export function UploadModal({
           )
         );
 
-        if (item.file.size > MAX_FILE_BYTES) {
+        const maxFileBytes = maxUploadMb * 1024 * 1024;
+        if (item.file.size > maxFileBytes) {
           failedCount += 1;
           setQueuedFiles((prev) =>
             prev.map((q) =>
               q.id === item.id
-                ? { ...q, status: 'error', errorMessage: 'Datei überschreitet das Maximum von 25 MB.' }
+                ? {
+                    ...q,
+                    status: 'error',
+                    errorMessage: `Datei überschreitet das Maximum von ${maxUploadMb} MB.`,
+                  }
                 : q
             )
           );
@@ -427,7 +434,7 @@ export function UploadModal({
             <div className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Dokumentdateien oder Kamera-Scan (PDF, PNG, JPG, WebP, TXT — max. 25 MB je Datei)
+                  Dokumentdateien oder Kamera-Scan (PDF, LibreOffice/Office, Bilder, TXT — max. {maxUploadMb} MB je Datei)
                 </label>
                 {queuedFiles.length > 0 && !submitting && (
                   <button
@@ -462,7 +469,7 @@ export function UploadModal({
                   type="file"
                   multiple
                   disabled={submitting}
-                  accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,application/pdf,image/*"
+                  accept=".pdf,.odt,.ods,.odp,.docx,.xlsx,.pptx,.doc,.xls,.ppt,.rtf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,application/pdf,image/*,application/vnd.oasis.opendocument.text,application/vnd.oasis.opendocument.spreadsheet,application/vnd.oasis.opendocument.presentation,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/msword,application/vnd.ms-excel,application/vnd.ms-powerpoint,application/rtf"
                   onChange={(e) => {
                     if (e.target.files && e.target.files.length > 0) {
                       addFilesToQueue(e.target.files);
@@ -489,7 +496,7 @@ export function UploadModal({
               {queuedFiles.length > 0 && (
                 <div className="border border-slate-200 dark:border-slate-800 rounded-lg divide-y divide-slate-100 dark:divide-slate-800/80 max-h-48 overflow-y-auto bg-white dark:bg-slate-950/60">
                   {queuedFiles.map((item) => {
-                    const oversized = item.file.size > MAX_FILE_BYTES;
+                    const oversized = item.file.size > maxUploadMb * 1024 * 1024;
                     return (
                       <div
                         key={item.id}
@@ -521,7 +528,7 @@ export function UploadModal({
                           </div>
                           {(item.errorMessage || oversized) && (
                             <p className="text-[11px] text-red-600 dark:text-red-400 mt-0.5 pl-5">
-                              {item.errorMessage || 'Datei überschreitet das Maximum von 25 MB.'}
+                              {item.errorMessage || `Datei überschreitet das Maximum von ${maxUploadMb} MB.`}
                             </p>
                           )}
                         </div>
